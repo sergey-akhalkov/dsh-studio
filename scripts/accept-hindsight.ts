@@ -56,8 +56,11 @@ import {
 import {
   type AcceptancePorts,
   configureAcceptanceProfile,
+  type HeadlessTranscriptEvidence,
   headlessSessionSucceeded,
   parseHeadlessOutcome,
+  parseHeadlessSessionId,
+  readHeadlessSessionEvidence,
 } from './lib/hindsight-acceptance-headless.ts'
 import {
   type AcceptanceNodeHandle,
@@ -2087,25 +2090,69 @@ async function runHeadlessTask(
   cli: ReturnType<typeof resolveDshCli>,
   profile: string,
   task: string,
+  options: { readonly ports?: AcceptancePorts; readonly bankId?: string } = {},
 ): Promise<{
   exitCode: number | null
   timedOut: boolean
   text: string
   completed: boolean
+  sessionId?: string
   raw: HostProcess
 }> {
-  const proc = spawnHostProcess(pre, paths, cli, ['--profile', profile, '--json', task], {
-    keepStdinOpen: false,
-  })
+  const waitForMemory = options.ports !== undefined && options.bankId !== undefined
+  const proc = spawnHostProcess(
+    pre,
+    paths,
+    cli,
+    ['--profile', profile, '--json', ...(waitForMemory ? ['-'] : [task])],
+    {
+      keepStdinOpen: waitForMemory,
+    },
+  )
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     if (proc.pid !== undefined) killTree(proc.pid)
   }, SESSION_TIMEOUT_MS)
+  if (waitForMemory && options.ports !== undefined && options.bankId !== undefined) {
+    const ports = options.ports
+    const bankId = options.bankId
+    const ready = await waitForAsync(
+      async () => {
+        if (proc.exitCode() !== null) return true
+        if (!(await probeHindsight(`http://127.0.0.1:${String(ports.hindsightPort)}`)).healthy) {
+          return false
+        }
+        const response = await httpRequest(
+          `http://127.0.0.1:${String(ports.gatewayPort)}/v1/default/banks/${encodeURIComponent(bankId)}/documents?limit=1`,
+          {},
+          2_000,
+        ).catch(() => ({ status: 0 }))
+        return response.status === 200
+      },
+      240_000,
+      500,
+    )
+    if (!ready) {
+      timedOut = true
+      if (proc.pid !== undefined) killTree(proc.pid)
+    } else if (proc.exitCode() === null) {
+      proc.child.stdin?.write(`${task}\n`)
+      proc.closeInput()
+    }
+  }
   const exitCode = await proc.exited
   clearTimeout(timer)
-  const outcome = parseHeadlessOutcome(proc.stdout.join(''))
-  return { exitCode, timedOut, ...outcome, raw: proc }
+  const stdout = proc.stdout.join('')
+  const outcome = parseHeadlessOutcome(stdout)
+  const sessionId = parseHeadlessSessionId(stdout)
+  return {
+    exitCode,
+    timedOut,
+    ...outcome,
+    ...(sessionId === undefined ? {} : { sessionId }),
+    raw: proc,
+  }
 }
 
 function listeningAddresses(port: number): string[] {
@@ -4921,6 +4968,8 @@ async function runLive(pre: PreflightResult): Promise<{
   }
   const memoryToken = `acceptance-memory-${randomBytes(12).toString('hex')}`
   redactor.add(memoryToken)
+  const memoryRecallPrompt =
+    'Use only the Hindsight memory tools to recall the exact acceptance memory token stored in this repository memory. Reply with only the token, without reading files.'
   // The machine's live DSH owns the default Hindsight ports; this run must stay isolated.
   const gatewayPort = await freePort()
   let hindsightPort = await freePort()
@@ -5108,6 +5157,26 @@ async function runLive(pre: PreflightResult): Promise<{
     const runtimeInfo = stagedRuntime
     const client = new HindsightClient(hindsightPort)
     const bankId = 'acceptance-memory'
+    const headlessEvidence = async (session: {
+      readonly sessionId?: string
+    }): Promise<HeadlessTranscriptEvidence> => {
+      if (session.sessionId === undefined) {
+        throw new Error('fresh Harness session did not report a session id')
+      }
+      let evidence: HeadlessTranscriptEvidence | undefined
+      await waitForAsync(
+        async () => {
+          evidence = readHeadlessSessionEvidence(homePath, session.sessionId ?? '')
+          return evidence !== undefined
+        },
+        10_000,
+        250,
+      )
+      if (evidence === undefined) {
+        throw new Error('fresh Harness session transcript is unavailable')
+      }
+      return evidence
+    }
 
     await step('standalone-retain', 'standalone', async () => {
       const host = await startKeepAlive()
@@ -5156,17 +5225,18 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!recallContainsToken) {
         throw new Error('normal Harness restart lost the durable standalone store')
       }
-      const session = await runHeadlessTask(
-        pre,
-        paths,
-        harness.cli,
-        profile,
-        'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
-      )
+      const session = await runHeadlessTask(pre, paths, harness.cli, profile, memoryRecallPrompt, {
+        ports: acceptancePorts,
+        bankId,
+      })
       if (!headlessSessionSucceeded(session)) {
         throw new Error(
           `fresh Harness session failed after restart (exit ${String(session.exitCode)})${session.timedOut ? ' (timed out)' : ''}`,
         )
+      }
+      const evidence = await headlessEvidence(session)
+      if (!evidence.hindsightResults.some((text) => text.includes(memoryToken))) {
+        throw new Error('fresh Harness session recall did not come from Hindsight memory tools')
       }
       if (!session.text.includes(memoryToken)) {
         const tail = sanitizeText(redactor, session.text, 200)
@@ -5205,15 +5275,16 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!recallContainsToken) {
         throw new Error('fresh start after forced Hindsight stop lost the standalone store')
       }
-      const session = await runHeadlessTask(
-        pre,
-        paths,
-        harness.cli,
-        profile,
-        'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
-      )
+      const session = await runHeadlessTask(pre, paths, harness.cli, profile, memoryRecallPrompt, {
+        ports: acceptancePorts,
+        bankId,
+      })
       if (!headlessSessionSucceeded(session)) {
         throw new Error(`fresh session after forced stop failed (exit ${String(session.exitCode)})`)
+      }
+      const evidence = await headlessEvidence(session)
+      if (!evidence.hindsightResults.some((text) => text.includes(memoryToken))) {
+        throw new Error('fresh session after forced stop did not recall through Hindsight tools')
       }
       if (!session.text.includes(memoryToken)) {
         throw new Error('fresh session after forced Hindsight stop did not recall the token')
@@ -5435,23 +5506,20 @@ async function runLive(pre: PreflightResult): Promise<{
         } finally {
           await host.stop()
         }
-        const session = await runHeadlessTask(
-          pre,
-          paths,
-          harness.cli,
-          profile,
-          'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
-        )
+        const session = await runHeadlessTask(pre, paths, harness.cli, profile, memoryRecallPrompt)
         if (!headlessSessionSucceeded(session)) {
           throw new Error(`disabled-row session failed (exit ${String(session.exitCode)})`)
         }
-        if (session.text.includes(memoryToken)) {
-          throw new Error('disabled Hindsight row still injected the retained token')
+        const evidence = await headlessEvidence(session)
+        if (evidence.hasHindsightInjection || evidence.hindsightToolNames.length > 0) {
+          throw new Error('disabled Hindsight row still exposed memory tools or injected memory')
         }
         harness.setDetails('row-disable', {
           rowDisabledInComposition: true,
           memoryServicesStopped: true,
           toolsInjectionStopped: true,
+          hindsightToolsAbsent: true,
+          hindsightInjectionAbsent: true,
         })
         harness.timelineEvent('row', 'disabled Hindsight row stopped tools and injection', 'passed')
       } finally {

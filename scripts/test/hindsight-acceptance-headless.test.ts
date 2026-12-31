@@ -6,7 +6,9 @@ import { parse, stringify } from 'yaml'
 import {
   configureAcceptanceProfile,
   headlessSessionSucceeded,
+  inspectHeadlessTranscript,
   parseHeadlessOutcome,
+  parseHeadlessSessionId,
 } from '../lib/hindsight-acceptance-headless.ts'
 
 const tempDirs: string[] = []
@@ -77,5 +79,47 @@ describe('Hindsight acceptance headless sessions', () => {
 
   it('keeps plain-text stdout working', () => {
     expect(parseHeadlessOutcome('plain answer')).toEqual({ text: 'plain answer', completed: true })
+  })
+
+  it('reads the session id and separates Hindsight evidence in a transcript', () => {
+    expect(
+      parseHeadlessSessionId(
+        `${JSON.stringify({ type: 'session', sessionId: 'session-abc' })}\n${JSON.stringify({ type: 'final', text: 'ok' })}`,
+      ),
+    ).toBe('session-abc')
+    const transcript = [
+      JSON.stringify({
+        type: 'request/header',
+        data: { tools: [{ name: 'hindsight_reflect' }] },
+      }),
+      JSON.stringify({
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '<hindsight_pages>memory</hindsight_pages>' }] },
+      }),
+      JSON.stringify({
+        type: 'tool/call',
+        data: { callId: 'call-1', name: 'hindsight_reflect' },
+      }),
+      JSON.stringify({
+        type: 'tool/result',
+        data: {
+          message: {
+            toolCallId: 'call-1',
+            content: [{ type: 'text', text: 'token-from-memory' }],
+          },
+        },
+      }),
+      JSON.stringify({ type: 'tool/call', data: { callId: 'call-2', name: 'read' } }),
+      JSON.stringify({
+        type: 'tool/result',
+        data: {
+          message: { toolCallId: 'call-2', content: [{ type: 'text', text: 'token-from-disk' }] },
+        },
+      }),
+    ].join('\n')
+    const evidence = inspectHeadlessTranscript(transcript)
+    expect(evidence.hasHindsightInjection).toBe(true)
+    expect(evidence.hindsightToolNames).toEqual(['hindsight_reflect'])
+    expect(evidence.hindsightResults).toEqual(['token-from-memory'])
   })
 })

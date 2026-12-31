@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 import { parse, stringify } from 'yaml'
 
 // The fresh acceptance profile keeps setup's account provider, which cannot authenticate
@@ -107,4 +108,114 @@ export function headlessSessionSucceeded(session: {
   if (session.exitCode === 0) return true
   // DSH exits 1 when optional profile rows fail to activate even though the turn completed.
   return session.exitCode === 1 && session.completed
+}
+
+export function parseHeadlessSessionId(stdout: string): string | undefined {
+  for (const line of stdout.split(/\r?\n/u)) {
+    if (line.trim() === '') continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line) as unknown
+    } catch {
+      continue
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+    const body = parsed as Record<string, unknown>
+    if (body.type === 'session' && typeof body.sessionId === 'string') return body.sessionId
+  }
+  return undefined
+}
+
+export interface HeadlessTranscriptEvidence {
+  readonly hasHindsightInjection: boolean
+  readonly hindsightToolNames: readonly string[]
+  readonly hindsightResults: readonly string[]
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+export function inspectHeadlessTranscript(raw: string): HeadlessTranscriptEvidence {
+  const toolNames = new Set<string>()
+  const callNames = new Map<string, string>()
+  const results: string[] = []
+  let hasHindsightInjection = false
+  for (const line of raw.split(/\r?\n/u)) {
+    if (line.trim() === '') continue
+    for (const match of line.matchAll(/"name"\s*:\s*"(hindsight_[a-z0-9_]+)"/gu)) {
+      if (match[1] !== undefined) toolNames.add(match[1])
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line) as unknown
+    } catch {
+      continue
+    }
+    const event = asRecord(parsed)
+    if (event === undefined) continue
+    if (event.type === 'user/message') {
+      const data = asRecord(event.data)
+      const content = data !== undefined && Array.isArray(data.content) ? data.content : []
+      for (const part of content) {
+        const item = asRecord(part)
+        if (
+          item !== undefined &&
+          typeof item.text === 'string' &&
+          item.text.includes('<hindsight_pages>')
+        ) {
+          hasHindsightInjection = true
+        }
+      }
+    }
+    if (event.type === 'tool/call') {
+      const data = asRecord(event.data)
+      if (
+        data !== undefined &&
+        typeof data.name === 'string' &&
+        data.name.startsWith('hindsight_')
+      ) {
+        toolNames.add(data.name)
+        if (typeof data.callId === 'string') callNames.set(data.callId, data.name)
+      }
+    }
+    if (event.type === 'tool/result') {
+      const data = asRecord(event.data)
+      const message = data === undefined ? undefined : asRecord(data.message)
+      if (message === undefined || typeof message.toolCallId !== 'string') continue
+      if (!callNames.get(message.toolCallId)?.startsWith('hindsight_')) continue
+      const content = Array.isArray(message.content) ? message.content : []
+      results.push(
+        content
+          .map((part) => {
+            const item = asRecord(part)
+            return item !== undefined && typeof item.text === 'string' ? item.text : ''
+          })
+          .join(''),
+      )
+    }
+  }
+  return {
+    hasHindsightInjection,
+    hindsightToolNames: [...toolNames].sort(),
+    hindsightResults: results,
+  }
+}
+
+export function readHeadlessSessionEvidence(
+  dshHome: string,
+  sessionId: string,
+): HeadlessTranscriptEvidence | undefined {
+  const sessionsRoot = join(dshHome, 'sessions')
+  if (!existsSync(sessionsRoot)) return undefined
+  for (const entry of readdirSync(sessionsRoot, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || entry.name !== 'session.v4.jsonl.zstd') continue
+    const parent = entry.parentPath
+    if (basename(parent) !== `session-${sessionId}`) continue
+    const raw = zstdDecompressSync(readFileSync(join(parent, entry.name))).toString('utf8')
+    return inspectHeadlessTranscript(raw)
+  }
+  return undefined
 }
