@@ -32,11 +32,16 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 
    Alternative considered: keep accepting several RC spellings and add alpha beside them. Rejected because transition rules and installer filtering need one unambiguous channel.
 
-2. **Preparation validates channel and transition, then chooses the gate.** `scripts/release-prepare.ts` validates the target channel against the parent version and existing tags before writing versions:
-   - alpha: same base increments `N` over the previous alpha (or starts at a fresh higher base); a defect return from RC uses the next unused alpha `N`;
-   - RC: same base as the parent alpha or RC; from alpha it is a new RC number, from RC it must increment;
-   - stable: same base as the parent RC and target equals that base;
-   - legacy parent may transition only to a higher-base alpha, enabling the migration from `11.0.0-rc141` to `11.1.0-alpha.1`.
+2. **Preparation validates the full transition table, then chooses the gate.** `scripts/release-prepare.ts` validates the target channel and transition before writing versions:
+
+   | Current version on main | Allowed next release |
+   | --- | --- |
+   | stable `X0.Y0.Z0` | `alpha.1` of a strictly higher base `X.Y.Z` (new train) |
+   | `alpha.N(B)` | `alpha.N+1(B)`, or the next unused same-base RC (`rc.1` if no RC exists for `B`) when main is finalized |
+   | `rc.N(B)` | stable `B` only on owner request, or `alpha.(highest existing alpha for B + 1)` after a defect |
+   | legacy `11.0.0-rc141` | `11.1.0-alpha.1` only as the migration path |
+
+   RC→RC direct, alpha/RC→higher-base alpha before stable, and alpha→different base are refused. The alpha and RC counters for one base are never reset. For stable, `--from-rc <tag>` must resolve a published tag for the named same-base RC; before the bump the tree may differ from that tag only in `release-notes/`. After the bump and gate, the diff against the RC tag may contain only version fields, internal workspace dependency references, `pnpm-lock.yaml`, generated setup outputs and release notes. The stable gate runs with `DSH_SKIP_UPDATE=1` so `pretypecheck`/`prebuild` cannot refresh DSH pins; any DSH pin or non-internal dependency change against the RC tag fails promotion. Tests cover every allowed transition, missing/different/unpublished RC, changed product source, changed DSH pins and an attempted automatic update.
 
    Alpha runs `verify:changed:static`; RC and stable run `verify:changed`. The classifier is also used by `scripts/release-test-policy.ts` in CI so alpha alone gets `skip_tests=true`; RC and stable keep affected-module Vitest. Existing `release-prepare.test.ts`, `release-test-policy.test.ts` and `release-workflow.test.ts` fixtures are updated.
 
@@ -61,13 +66,15 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 
 6. **Guidance defers to project policy.** `packages/plugin-openspec/assets/guidance/delivery-guidance.md` and `archive-guidance.md` replace the unconditional release/direct-push prohibition with a reference to the repository's documented release-channel policy: alpha/RC allowed by policy are routine, stable releases and PR merge/auto-merge/sync/archive stay owner-owned, and prerelease does not satisfy the delivery release milestone. `src/host/rulebook.ts` summaries and their tests follow. `packages/plugin-working-principles/assets/working-principles/contract.md` changes "publication" to external publication outside the project's documented release flow. Because `delivery-guidance.md` is already 11263/11264 bytes and `contract.md` is 1836/1860 bytes, either the wording is tightened or the test budgets in `packages/plugin-openspec/test/budget.test.ts` / `packages/plugin-working-principles/test/budget.test.ts` are raised and updated; generated copies are refreshed only through `pnpm gen`/`pnpm build`.
 
-7. **Migration and single-train boundary.** `11.0.0-rc141` is legacy history; no tags are renamed. The first release under the new format is `11.1.0-alpha.1`, which sorts above all `11.0.0-rc*` versions. `main` stays on the RC until the owner decides stable; the next base's alpha starts after that stable. `release:prepare` enforces that stable's parent is the same-base RC, so a moved `main` cannot silently promote an old RC. Supporting that case requires a future release-branch workflow, explicitly out of scope.
+7. **Migration and single-train boundary.** `11.0.0-rc141` is legacy history; no tags are renamed. The first release under the new format is `11.1.0-alpha.1`, which sorts above all `11.0.0-rc*` versions. `main` stays on the RC until the owner decides stable; the transition table forbids a higher-base alpha while that RC is pending. The legacy row is the only migration exception. Supporting promotion of an old RC after `main` moved requires a future release-branch workflow, explicitly out of scope.
 
-8. **No new live-test tracker or cryptographic owner proof.** RC readiness is enforced by the full gate, passing acceptance and the preparation transition guard; the agent's behavior rules enforce "all changes finalized and no live alpha test". A stable request is an owner instruction naming the version and RC; the agent verifies the RC lineage and product-content boundary. This is a behavior policy, not an adversarial authorization boundary.
+8. **No new live-test tracker or cryptographic owner proof.** RC readiness is enforced by the full gate, passing acceptance and the preparation transition guard; the agent's behavior rules enforce "all changes finalized and no live alpha test". A stable request is an owner instruction naming the version and RC; the stable check verifies the published RC tag and allows only the metadata/product-content delta described in decision 2. This is a behavior policy, not an adversarial authorization boundary.
 
 ## Risks / Trade-offs
 
 - [Stable requested after `main` moved to a newer alpha] → `release:prepare` refuses; owner must wait or a future release-branch change is required.
+- [Automatic DSH update runs during stable promotion] → the stable gate runs with `DSH_SKIP_UPDATE=1` and the post-gate diff against the RC tag rejects any DSH pin or non-internal dependency change.
+- [Stable preparation changes product source] → the pre- and post-bump diff checks against the named published RC tag fail before commit.
 - [Alpha visible in market index] → default installer filters stable; prerelease installs are explicit only; market UI filtering is not changed or verified here.
 - [Legacy `-rc141` rejected by new validation] → allowed only as history; migration target `11.1.0-alpha.1` is a higher base; existing tags remain valid.
 - [Old owner-requested trailer tests] → remove/replace `scripts/test/hindsight-acceptance-gate.test.ts` expectations and update release task text; CI no longer accepts an owner trailer bypass.
@@ -89,3 +96,4 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 - Static and generated checks: `pnpm gen`, `pnpm build`, `pnpm gen:check`, `pnpm validate:repo`.
 - Installer validator: `pnpm validate:installer` for default stable selection and explicit prerelease pin.
 - Behavior scenarios: alpha with blocked acceptance passes; RC/stable with blocked acceptance fail; alpha skips affected Vitest and RC/stable run it; stable requires same-base RC; prerelease GitHub Release is marked prerelease; alpha/RC close no issues; installer default chooses stable.
+- Stable promotion scenarios: missing or different RC refused; changed product source refused; changed DSH pin refused; metadata-only stable bump accepted; every transition-table row accepted or refused as specified.

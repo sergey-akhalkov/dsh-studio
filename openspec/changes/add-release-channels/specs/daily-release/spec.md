@@ -40,9 +40,43 @@ The agent SHALL be permitted to publish alpha and RC releases without owner appr
 - **WHEN** live testing finds a defect in an issued RC
 - **THEN** the next publication uses a higher `alpha.N` before a later `rc.N`, and code MUST NOT change under the already issued RC
 
+### Requirement: Release channel transitions
+
+Each new publication SHALL follow one active release train: stable to a higher-base alpha.1; alpha.N to alpha.N+1 or the next unused same-base RC; RC to stable on owner request or the next unused same-base alpha on defect. No other transition is allowed, except the legacy migration path.
+
+#### Scenario: Alpha to first RC
+
+- **WHEN** `X.Y.Z-alpha.N` is current and no RC exists for base `X.Y.Z`
+- **THEN** the next allowed RC is `X.Y.Z-rc.1`
+
+#### Scenario: RC defect returns to next alpha and next RC
+
+- **WHEN** `X.Y.Z-rc.N` is followed by a defect fix
+- **THEN** preparation accepts `X.Y.Z-alpha.M` with the next unused alpha number and later accepts `X.Y.Z-rc.K` with the next unused RC number
+
+#### Scenario: No direct RC to RC publication
+
+- **WHEN** the current version is `X.Y.Z-rc.N`
+- **THEN** preparation refuses `X.Y.Z-rc.N+1` and accepts only stable `X.Y.Z` or the next unused alpha for a defect
+
+#### Scenario: No higher-base alpha before stable
+
+- **WHEN** an alpha or RC for base `X.Y.Z` is active and its stable release is not published
+- **THEN** preparation refuses a higher-base alpha
+
+#### Scenario: Stable starts the next base
+
+- **WHEN** stable `X.Y.Z` is published
+- **THEN** the next base `X.Y.(Z+1)` or greater MAY start with `alpha.1`
+
+#### Scenario: Legacy migration only
+
+- **WHEN** the current version is the legacy `11.0.0-rc141`
+- **THEN** preparation accepts only `11.1.0-alpha.1` under the new format and refuses further legacy-spelling releases
+
 ### Requirement: Owner-requested stable release
 
-A stable `X.Y.Z` release SHALL be published only on an explicit owner request that names the stable version and its source RC. The stable release SHALL preserve the verified product content of that RC and change only version, internal dependency references, lockfile, generated outputs and release metadata.
+A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. It SHALL preserve that RC's product content and change only version, internal dependency references, lockfile, generated outputs and release notes.
 
 #### Scenario: Stable without owner request
 
@@ -52,12 +86,27 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request th
 #### Scenario: Stable from the named RC
 
 - **WHEN** the owner requests stable `X.Y.Z` from a published `X.Y.Z-rc.N`
-- **THEN** the stable release preserves that RC's product content and is based on the named RC
+- **THEN** the stable release preserves that RC tag's product content and is based on the named published RC
 
 #### Scenario: No unrelated dependency update
 
 - **WHEN** a stable release promotes its source RC
 - **THEN** unrelated dependency updates, including automatic DSH pin updates, MUST NOT be included
+
+#### Scenario: Missing or different RC refused
+
+- **WHEN** the stable request names an absent, unpublished, or different-base RC tag
+- **THEN** stable preparation refuses before writing the stable version
+
+#### Scenario: Changed product content refused
+
+- **WHEN** the tree differs from the named published RC tag outside release notes before the bump or outside the stable metadata allowlist after it
+- **THEN** stable preparation refuses to publish that content as stable
+
+#### Scenario: Changed DSH pin refused
+
+- **WHEN** stable preparation or its gate changes a DSH pin or non-internal dependency relative to the named RC tag
+- **THEN** stable preparation refuses the promotion
 
 ### Requirement: Channel-specific release gates
 
