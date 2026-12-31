@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: FINDINGS (round 11); round 10 PASS is historical only
-- **Reviewer**: spec-reviewer-alpha3 (latest round); earlier `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: spec-reviewer-alpha3 (latest round)
-- **Latest verdict**: FINDINGS (round 11)
-- **Reviewed commit**: 4b857938aaf80c1042c87ee94a4eea85ebe396d8
-- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only; round 10 PASS was historical for the amended plan before the round 11 repair. **Round 11 returned FINDINGS** at `4b857938a` on a dialog scenario that forbade Configured status for either row when only one credential was missing/unreadable, contradicting independent per-field evaluation. The scenario is repaired; a fresh review is required before the current plan is approved. Tasks 2.17–2.18 are complete and lane 2 review PASS is recorded; no final conformance or live acceptance PASS is claimed.
+- **Verdict**: PASS (round 12); earlier round 10 PASS and round 7 PASS are historical only
+- **Reviewer**: spec-reviewer-r12 (latest round); earlier `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: spec-reviewer-r12 (latest round)
+- **Latest verdict**: PASS (round 12)
+- **Reviewed commit**: 02e3ece625eed107f0fff6b15f29fa375b96d0a3
+- **Current status**: **Round 12 returned PASS** at `02e3ece62`, approving the current amended plan. Round 11 FINDINGS (dialog-scenario contradiction) was repaired; round 10 and round 7 PASS remain historical for their commits only. Tasks 2.17–2.18 and lane 2 review PASS are complete; task 5.2 real Windows acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -118,6 +118,13 @@ Fresh read-only `subagent_codex` session; scope: current plan after rebase, task
 1. **P2 — Dialog scenario contradicted independent credential evaluation.** `specs/hindsight-memory/spec.md` "Missing credentials are enterable" required that when one credential was missing or unreadable, no row reports Configured, while "Unreadable credential fails closed for its own field" and host tests require the other independently readable field to keep its Configured status. Repair: the dialog scenario now limits Not configured/unreadable status to that row and explicitly preserves the readable other row's Configured status and source.
 
 Non-blocking notes: current `spec-review.md`/conformance status text still described tasks 2.17–2.18 as pending; conformance release-guard and GIF status wording needed historical/current qualification. These records were updated alongside the repair. Credential precedence/provider/source contracts and alpha/RC/stable acceptance gates were otherwise consistent; blocked real acceptance was not a plan blocker.
+## Round 12 — reviewer `spec-reviewer-r12`, commit `02e3ece62`
+
+Fresh read-only `subagent_codex` session; scope: current plan after round 11 dialog-scenario repair and evidence-record cleanup. Verdict: **PASS**.
+
+- No blocking findings remain. The repaired "Missing credentials are enterable" scenario preserves independent Configured/status/source for the other readable field while keeping masked write-only input, no secret disclosure, and wizard draft preservation.
+- Credential precedence, provider-gated DSH fallback, per-field fail-closed behavior, OneDev source scope, node-local non-replication, tasks 2.17–2.18 completion, lane 2 review PASS at `d5de4576a`, and alpha/RC/stable acceptance gates are consistent with AGENTS.md and the release guard.
+- Task 5.2 blocked real acceptance is owner-gated and does not block plan approval; it is not an acceptance PASS. Non-blocking editorial notes: stale conformance labels/scenario summary and task 2.17 "both new scenarios" wording were noted; none blocks the plan.
 ## Current status
 
-**FINDINGS (round 11)** against `4b857938aaf80c1042c87ee94a4eea85ebe396d8`; the dialog-scenario contradiction is repaired and a fresh review is pending. Round 10 PASS remains historical for the amended plan at `bf0938446`/`82ebdf249`; round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. Tasks 2.17–2.18 and lane 2 review PASS are complete; final conformance, real acceptance and tasks 5.5–5.8 remain open and no final acceptance PASS is claimed.
+**PASS (round 12)** against `02e3ece625eed107f0fff6b15f29fa375b96d0a3`. Round 10 and round 7 PASS remain historical for their recorded commits only. Tasks 2.17–2.18 and lane 2 review PASS are complete; final conformance, real acceptance and tasks 5.5–5.8 remain open because task 5.2 is BLOCKED on owner-supplied resources, and no final acceptance PASS is claimed.
