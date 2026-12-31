@@ -54,6 +54,11 @@ import {
   runTwoVoterFailover,
 } from './lib/hindsight-acceptance-failover.ts'
 import {
+  configureAcceptanceChatProvider,
+  headlessSessionSucceeded,
+  parseHeadlessOutcome,
+} from './lib/hindsight-acceptance-headless.ts'
+import {
   type AcceptanceNodeHandle,
   type AcceptanceNodeStatus,
   startAcceptanceNode,
@@ -2076,32 +2081,19 @@ function cleanNonSecretEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return { ...env, ...extra }
 }
 
-function headlessFinalText(proc: HostProcess): string {
-  const lines = proc.stdout
-    .join('')
-    .split(/\r?\n/u)
-    .filter((line) => line.trim() !== '')
-  let final = ''
-  for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line) as unknown
-      const body = record(parsed)
-      if (body.type === 'final' && typeof body.text === 'string') final = body.text
-      else if (typeof body.final === 'string') final = body.final
-    } catch {
-      // Non-JSON stdout is handled by the raw fallback below.
-    }
-  }
-  return final !== '' ? final : proc.stdout.join('').trim()
-}
-
 async function runHeadlessTask(
   pre: PreflightResult,
   paths: ResolvedPaths,
   cli: ReturnType<typeof resolveDshCli>,
   profile: string,
   task: string,
-): Promise<{ exitCode: number | null; timedOut: boolean; text: string; raw: HostProcess }> {
+): Promise<{
+  exitCode: number | null
+  timedOut: boolean
+  text: string
+  completed: boolean
+  raw: HostProcess
+}> {
   const proc = spawnHostProcess(pre, paths, cli, ['--profile', profile, '--json', task], {
     keepStdinOpen: false,
   })
@@ -2112,7 +2104,8 @@ async function runHeadlessTask(
   }, SESSION_TIMEOUT_MS)
   const exitCode = await proc.exited
   clearTimeout(timer)
-  return { exitCode, timedOut, text: headlessFinalText(proc), raw: proc }
+  const outcome = parseHeadlessOutcome(proc.stdout.join(''))
+  return { exitCode, timedOut, ...outcome, raw: proc }
 }
 
 function listeningAddresses(port: number): string[] {
@@ -5041,6 +5034,7 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!bundles.includes('@dsh-studio/setup')) {
         throw new Error('the setup bundle is not selected in the installed profile')
       }
+      configureAcceptanceChatProvider(profileDir)
       harness.setDetails('candidate-install', {
         build: 'passed',
         generate: 'passed',
@@ -5164,7 +5158,7 @@ async function runLive(pre: PreflightResult): Promise<{
         profile,
         'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
       )
-      if (session.timedOut || session.exitCode !== 0) {
+      if (!headlessSessionSucceeded(session)) {
         throw new Error(
           `fresh Harness session failed after restart (exit ${String(session.exitCode)})${session.timedOut ? ' (timed out)' : ''}`,
         )
@@ -5213,7 +5207,7 @@ async function runLive(pre: PreflightResult): Promise<{
         profile,
         'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
       )
-      if (session.timedOut || session.exitCode !== 0) {
+      if (!headlessSessionSucceeded(session)) {
         throw new Error(`fresh session after forced stop failed (exit ${String(session.exitCode)})`)
       }
       if (!session.text.includes(memoryToken)) {
@@ -5441,7 +5435,7 @@ async function runLive(pre: PreflightResult): Promise<{
           profile,
           'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
         )
-        if (session.timedOut || session.exitCode !== 0) {
+        if (!headlessSessionSucceeded(session)) {
           throw new Error(`disabled-row session failed (exit ${String(session.exitCode)})`)
         }
         if (session.text.includes(memoryToken)) {
