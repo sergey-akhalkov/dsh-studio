@@ -110,7 +110,7 @@ function Copy-VerifiedDirectory(
   if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
     throw "legacy source is not a directory: $Source"
   }
-  $sourceRoot = (Resolve-Path -LiteralPath $Source).ProviderPath.TrimEnd('\', '/')
+  $sourceRoot = (Get-Item -LiteralPath $Source -ErrorAction Stop).FullName.TrimEnd('\', '/')
   $entries = @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -File -Force -ErrorAction Stop)
   foreach ($file in $entries) {
     $relative = $file.FullName.Substring($sourceRoot.Length).TrimStart('\', '/').Replace('\', '/')
