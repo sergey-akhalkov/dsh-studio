@@ -739,6 +739,64 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
     ).rejects.toMatchObject({ code: 'unknown-operation-field' })
   })
 
+  it('classifies current Hindsight operation types and their safe result metadata', async () => {
+    const h = sidecar()
+    const result = await sanitizeTransferBackup({
+      entries: fullArchive({
+        webhooks: [],
+        operations: [
+          operationRow('completed', {
+            operation_id: 'op-refresh',
+            operation_type: 'refresh_mental_model',
+            task_payload: { type: 'refresh_mental_model', bank_id: 'bank-1' },
+            result_metadata: {
+              name: 'Page',
+              outcome: 'content_written',
+              content_len: 10,
+              based_on_counts: { world: 0, 'mental-models': 0 },
+              delta_ops_applied: 1,
+              delta_ops_skipped: 0,
+              populated_content: 'safe page content',
+            },
+          }),
+          operationRow('completed', {
+            operation_id: 'op-retain',
+            operation_type: 'retain',
+            task_payload: { type: 'retain', bank_id: 'bank-1', contents: [] },
+            result_metadata: {
+              progress: { stage: 'storing', processed: 1, detail: { facts_committed: 2 } },
+              document_events: [
+                {
+                  kind: 'consolidation',
+                  observations_created: { ids: ['obs-1'], count: 1 },
+                },
+              ],
+              original_filename: 'note.md',
+            },
+          }),
+          operationRow('completed', {
+            operation_id: 'op-file',
+            operation_type: 'file_convert_retain',
+            task_payload: { type: 'file_convert_retain', bank_id: 'bank-1' },
+            result_metadata: { document_id: 'doc-1', original_filename: 'note.md' },
+          }),
+        ],
+      }),
+      bankId: 'bank-1',
+      clusterId: 'home',
+      sidecar: h.sidecar,
+    })
+    const ops = JSON.parse(
+      new TextDecoder().decode(result.entries.get('data/async_operations.json')),
+    ) as Array<Record<string, unknown>>
+    expect(ops.map((row) => row.operation_id)).toEqual(['op-refresh', 'op-retain', 'op-file'])
+    expect(ops.every((row) => row.task_payload === undefined)).toBe(true)
+    expect(ops[1]?.result_metadata).toMatchObject({
+      progress: { stage: 'storing', detail: { facts_committed: 2 } },
+      original_filename: 'note.md',
+    })
+  })
+
   it('collects secrets from non-webhook operation payloads and keeps them out of the generation guard path', async () => {
     const h = sidecar()
     const payloadSecret = 'sentinel-retain-task-secret'

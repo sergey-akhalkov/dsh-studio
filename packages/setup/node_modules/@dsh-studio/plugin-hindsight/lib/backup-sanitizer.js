@@ -53,15 +53,25 @@ const ASYNC_OPERATION_KEYS = new Set([
 const KNOWN_OPERATION_TYPES = new Set([
     'webhook_delivery',
     'export_bank',
+    'export_documents',
     'import_bank',
+    'import_documents',
+    'clone_bank',
+    'delete_documents',
     'consolidation',
     'mental_model_refresh',
+    'refresh_mental_model',
     'observation_recompute',
     'recompute_observations',
+    'graph_maintenance',
+    'vector_index_maintenance',
     'retain',
+    'batch_retain',
+    'file_convert_retain',
     'reflect',
     'document_import',
     'bank_config_update',
+    'knowledge_ingest',
     'knowledge_page_refresh',
     'refresh_mental_models',
     'run_consolidation',
@@ -102,6 +112,40 @@ export const OPERATION_RESULT_KEYS = new Set([
     'bank_id',
     'operation_id',
     'duration_ms',
+    'progress',
+    'at',
+    'stage',
+    'facts_committed',
+    'document_events',
+    'kind',
+    'fact_id',
+    'created_at',
+    'document_id',
+    'document_ids',
+    'facts_added',
+    'facts_removed',
+    'observations_created',
+    'observations_removed',
+    'observations_updated',
+    'ids',
+    'unit_ids_count',
+    'original_filename',
+    'extraction_errors_count',
+    'name',
+    'outcome',
+    'content_len',
+    'failure_reason',
+    'based_on_counts',
+    'world',
+    'opinion',
+    'directives',
+    'experience',
+    'observation',
+    'mental-models',
+    'mental_model_id',
+    'delta_ops_applied',
+    'delta_ops_skipped',
+    'populated_content',
 ]);
 export const ERROR_JSON_KEYS = new Set([
     'message',
@@ -387,10 +431,15 @@ function sanitizeStrictJson(raw, path, sensitive, opaqueRef, allowedKeys, what) 
                 }
                 continue;
             }
-            if (typeof entry !== 'string' && typeof entry !== 'number' && typeof entry !== 'boolean') {
-                throw new SanitizerError('unknown-operation-field', `${fieldPath} has an unclassified nested structure`, { path: fieldPath, opaqueRef });
+            if (entry === null || typeof entry === 'number' || typeof entry === 'boolean') {
+                output[key] = entry;
+                continue;
             }
-            output[key] = typeof entry === 'string' ? walk(entry, fieldPath) : entry;
+            if (typeof entry === 'string') {
+                output[key] = walk(entry, fieldPath);
+                continue;
+            }
+            output[key] = walk(entry, fieldPath);
         }
         return output;
     };
