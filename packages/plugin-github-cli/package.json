@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-github-cli",
-  "version": "11.1.0-rc.7",
+  "version": "11.1.0-rc.8",
   "description": "GitHub CLI workflow: managed gh runtime, sanitized auth status, bounded argv execution and on-demand upstream capability guidance",
   "license": "MIT",
   "icon": "./icon.svg",
