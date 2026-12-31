@@ -1902,8 +1902,15 @@ class HindsightClient {
       `/v1/default/banks/${encodeURIComponent(bankId)}/webhooks`,
     )
     const body = this.ensure(result, `webhook list in bank ${bankId}`).json
-    const items = recordValue(body, 'webhooks')
-    const list = Array.isArray(items) ? items : Array.isArray(body) ? body : []
+    const items = recordValue(body, 'items')
+    const legacy = recordValue(body, 'webhooks')
+    const list = Array.isArray(items)
+      ? items
+      : Array.isArray(legacy)
+        ? legacy
+        : Array.isArray(body)
+          ? body
+          : []
     return list.filter(
       (entry): entry is Record<string, unknown> =>
         typeof entry === 'object' && entry !== null && !Array.isArray(entry),
