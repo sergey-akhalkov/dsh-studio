@@ -166,12 +166,24 @@ function validateTransition(prevVersion: string, target: string, fromRc: string 
   }
 
   if (targetChannel === 'rc') {
-    if (previous !== 'alpha' || targetBase !== prevBase) {
-      throw new Error(`rc ${target} must follow an alpha on the same base, not ${prevVersion}`)
-    }
-    const nextRc = Math.max(0, ...numericTags(tags, prevBase, 'rc')) + 1
-    if (prereleaseNumber(target, 'rc') !== nextRc) {
-      throw new Error(`rc after ${prevVersion} must be rc.${nextRc} on the same base`)
+    const targetNumber = prereleaseNumber(target, 'rc')
+    if (previous === 'stable') {
+      if (compareBase(targetBase, prevBase) <= 0 || targetNumber !== 1) {
+        throw new Error(
+          `rc ${target} must start at .1 on a strictly higher base than ${prevVersion}`,
+        )
+      }
+    } else if (previous === 'alpha' || previous === 'rc') {
+      if (targetBase !== prevBase) {
+        throw new Error(`rc ${target} must stay on base ${prevBase} after ${prevVersion}`)
+      }
+      const previousRc = previous === 'rc' ? prereleaseNumber(prevVersion, 'rc') : 0
+      const nextRc = Math.max(previousRc, ...numericTags(tags, prevBase, 'rc')) + 1
+      if (targetNumber !== nextRc) {
+        throw new Error(`rc after ${prevVersion} must be rc.${nextRc} on the same base`)
+      }
+    } else {
+      throw new Error(`rc ${target} is not allowed after ${prevVersion}`)
     }
     if (fromRc !== undefined) throw new Error('--from-rc is only valid for a stable release')
     return

@@ -74,7 +74,12 @@ describe('always-on change-delegation pointer budget', () => {
     expect(delivery).not.toContain('Apply/Archive')
     expect(delivery).toContain('Done-Done')
     expect(delivery).toContain("project's documented release policy")
-    expect(delivery).toContain('do not count as delivery release')
+    expect(delivery).toContain(
+      "alpha releases under the project's documented release policy are optional internal test builds",
+    )
+    expect(delivery).toContain(
+      "a verified RC release completes the agent's delivery work and counts as the delivery release",
+    )
     expect(delivery).not.toContain('never merge/auto-merge/release/direct-push')
     expect(explore).toContain('Capture hands off to Propose')
     expect(explore).toContain('references/create-change.md')
@@ -99,6 +104,9 @@ describe('always-on change-delegation pointer budget', () => {
     expect(archiveText).toContain('resume')
     expect(archiveText).toContain('reopen')
     expect(archiveText).toContain("project's documented release policy")
+    expect(archiveText).toContain(
+      "a verified RC release under that policy completes the agent's delivery work and counts as this confirmed release",
+    )
     expect(archiveText).toContain('owner-requested stable releases remain owner-owned')
   })
 })

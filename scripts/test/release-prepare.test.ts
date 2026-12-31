@@ -296,6 +296,27 @@ describe('release transitions', () => {
     expect(result.code).toBe(0)
   })
 
+  it('allows stable to start a higher base rc.1 without alpha', async () => {
+    await createRepo('11.1.0', { tags: ['v11.1.0'] })
+    const result = await runPrepare(['--version', '11.2.0-rc.1'])
+    expect(result.code).toBe(0)
+  })
+
+  it('allows an rc defect fix to the next rc on the same base', async () => {
+    await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const result = await runPrepare(['--version', '11.1.0-rc.2'])
+    expect(result.code).toBe(0)
+  })
+
+  it('uses the committed rc number when local tags are missing or incomplete', async () => {
+    await createRepo('11.1.0-rc.3', { tags: ['v11.1.0-rc.1'] })
+    const lower = await runPrepare(['--version', '11.1.0-rc.2'])
+    expect(lower.code).toBe(1)
+    expect(lower.errors).toContain('must be rc.4 on the same base')
+    const next = await runPrepare(['--version', '11.1.0-rc.4'])
+    expect(next.code).toBe(0)
+  })
+
   it('migrates legacy 11.0.0-rc141 to 11.1.0-alpha.1', async () => {
     await createRepo('11.0.0-rc141')
     const result = await runPrepare(['--version', '11.1.0-alpha.1'])
@@ -317,7 +338,13 @@ describe('release transitions', () => {
   })
 
   it.each([
-    ['direct rc to rc', '11.1.0-rc.1', ['--version', '11.1.0-rc.2'], 'must follow an alpha'],
+    [
+      'rc on a different base',
+      '11.1.0-rc.1',
+      ['--version', '11.2.0-rc.2'],
+      'must stay on base 11.1.0',
+    ],
+    ['rc.2 directly after stable', '11.1.0', ['--version', '11.2.0-rc.2'], 'must start at .1'],
     [
       'higher-base alpha before stable',
       '11.1.0-alpha.1',
