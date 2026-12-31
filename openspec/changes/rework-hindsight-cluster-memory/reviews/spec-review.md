@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS (round 10); round 7 PASS is historical only
-- **Reviewer**: spec-reviewer-r10 (latest round); earlier `spec-reviewer-hindsight-r7`
-- **Session**: spec-reviewer-r10 (latest round)
-- **Latest verdict**: PASS (round 10)
-- **Reviewed commit**: 82ebdf24937be8649b3721b17efcf30e73859ef9 (rebased equivalent of `bf0938446` after target-branch refresh; plan inputs identical)
-- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan changed after the owner-requested credential-reuse amendment and main release-channel update; **round 8 returned FINDINGS** at `cdbc0814d` and **round 9 returned FINDINGS** at `8c5d65289`; both were repaired, and **round 10 returned PASS** at `bf0938446`. Implementation of task 2.17 and its lane review remain pending, and no implementation or live acceptance PASS is claimed.
+- **Verdict**: FINDINGS (round 11); round 10 PASS is historical only
+- **Reviewer**: spec-reviewer-alpha3 (latest round); earlier `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: spec-reviewer-alpha3 (latest round)
+- **Latest verdict**: FINDINGS (round 11)
+- **Reviewed commit**: 4b857938aaf80c1042c87ee94a4eea85ebe396d8
+- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only; round 10 PASS was historical for the amended plan before the round 11 repair. **Round 11 returned FINDINGS** at `4b857938a` on a dialog scenario that forbade Configured status for either row when only one credential was missing/unreadable, contradicting independent per-field evaluation. The scenario is repaired; a fresh review is required before the current plan is approved. Tasks 2.17–2.18 are complete and lane 2 review PASS is recorded; no final conformance or live acceptance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -109,6 +109,15 @@ Fresh read-only `subagent_codex` session; scope: amended plan after round 9 repa
 - Non-blocking editorial notes: replace `both new scenarios` in task 2.17 with wording covering all credential-reuse scenarios, and mark historical PASS/unconditional-exit-1 statements in conformance as historical. These do not block the plan.
 
 This PASS approves the plan contract only, not implementation or live acceptance. Tasks 2.17–2.18 and final delivery checks remain open.
+## Round 11 — reviewer `spec-reviewer-alpha3`, commit `4b857938a`
+
+Fresh read-only `subagent_codex` session; scope: current plan after rebase, task 2.17–2.18 completion, lane 2 review PASS and alpha.3 release-channel policy. Verdict: **FINDINGS**.
+
+### Blocking finding
+
+1. **P2 — Dialog scenario contradicted independent credential evaluation.** `specs/hindsight-memory/spec.md` "Missing credentials are enterable" required that when one credential was missing or unreadable, no row reports Configured, while "Unreadable credential fails closed for its own field" and host tests require the other independently readable field to keep its Configured status. Repair: the dialog scenario now limits Not configured/unreadable status to that row and explicitly preserves the readable other row's Configured status and source.
+
+Non-blocking notes: current `spec-review.md`/conformance status text still described tasks 2.17–2.18 as pending; conformance release-guard and GIF status wording needed historical/current qualification. These records were updated alongside the repair. Credential precedence/provider/source contracts and alpha/RC/stable acceptance gates were otherwise consistent; blocked real acceptance was not a plan blocker.
 ## Current status
 
-**PASS (round 10)** against `bf0938446253d54163f158339817744d67b88841` (rebased as `82ebdf24937be8649b3721b17efcf30e73859ef9` with identical plan inputs). Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. This approves the amended plan only; task 2.17 implementation, task 2.18 fresh lane review, final conformance, real acceptance and tasks 5.5–5.8 remain open and no implementation/acceptance PASS is claimed.
+**FINDINGS (round 11)** against `4b857938aaf80c1042c87ee94a4eea85ebe396d8`; the dialog-scenario contradiction is repaired and a fresh review is pending. Round 10 PASS remains historical for the amended plan at `bf0938446`/`82ebdf249`; round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. Tasks 2.17–2.18 and lane 2 review PASS are complete; final conformance, real acceptance and tasks 5.5–5.8 remain open and no final acceptance PASS is claimed.

@@ -948,7 +948,7 @@ Open DSH Credentials SHALL report DeepSeek API key and Git access as Configured 
 #### Scenario: Missing credentials are enterable
 
 - **WHEN** one or both credentials are Not configured or unreadable
-- **THEN** each missing row shows its cause and a masked write-only input with Save, and no row reports Configured
+- **THEN** each missing or unreadable row shows its cause and a masked write-only input with Save; any other readable row independently keeps its Configured status and source, and no secret value appears
 
 #### Scenario: Blank credential submission is rejected inline
 
