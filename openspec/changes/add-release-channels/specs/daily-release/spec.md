@@ -1,0 +1,222 @@
+# daily-release Delta Spec
+
+## ADDED Requirements
+
+### Requirement: Release channel formats
+
+New published setup versions SHALL use exactly one of `X.Y.Z-alpha.N`, `X.Y.Z-rc.N`, or `X.Y.Z`, with positive integer `N` and one shared version across all packages. New releases MUST NOT use legacy prerelease spellings such as `-rc141`; existing legacy tags and versions remain readable history only.
+
+#### Scenario: Strict alpha format
+
+- **WHEN** a new alpha version is prepared
+- **THEN** it MUST match `X.Y.Z-alpha.N` with a positive integer `N`, for example `11.1.0-alpha.1`
+
+#### Scenario: Strict RC format
+
+- **WHEN** a new RC version is prepared
+- **THEN** it MUST match `X.Y.Z-rc.N` with a positive integer `N`, for example `11.1.0-rc.1`
+
+#### Scenario: Legacy prerelease is history only
+
+- **WHEN** the current or an earlier tag uses a legacy spelling such as `11.0.0-rc141`
+- **THEN** it remains readable history and MUST NOT be used for a new publication
+
+### Requirement: Agent alpha and RC release authority
+
+The agent SHALL be permitted to publish alpha and RC releases without owner approval. An alpha release serves live testing of unfinished work on one or more PCs. An RC release SHALL require at least one completed change, all changes included in `main` finalized, and no active live alpha test of the released content.
+
+#### Scenario: Alpha test release
+
+- **WHEN** the agent needs a published build to test unfinished work on one or more PCs
+- **THEN** the agent MAY publish an `X.Y.Z-alpha.N` release without owner approval
+
+#### Scenario: RC after finalized main
+
+- **WHEN** at least one change is complete, all changes included in `main` are finalized, and no live alpha test is active
+- **THEN** the agent MAY publish an `X.Y.Z-rc.N` release without owner approval
+
+#### Scenario: RC defect returns to alpha
+
+- **WHEN** live testing finds a defect in an issued RC
+- **THEN** the next publication uses a higher `alpha.N` before a later `rc.N`, and code MUST NOT change under the already issued RC
+
+### Requirement: Release channel transitions
+
+Each new publication SHALL follow one active release train: stable to a higher-base alpha.1; alpha.N to alpha.N+1 or the next unused same-base RC; RC to stable on owner request or the next unused same-base alpha on defect. No other transition is allowed, except the legacy migration path.
+
+#### Scenario: Alpha to first RC
+
+- **WHEN** `X.Y.Z-alpha.N` is current and no RC exists for base `X.Y.Z`
+- **THEN** the next allowed RC is `X.Y.Z-rc.1`
+
+#### Scenario: RC defect returns to next alpha and next RC
+
+- **WHEN** `X.Y.Z-rc.N` is followed by a defect fix
+- **THEN** preparation accepts `X.Y.Z-alpha.M` with the next unused alpha number and later accepts `X.Y.Z-rc.K` with the next unused RC number
+
+#### Scenario: No direct RC to RC publication
+
+- **WHEN** the current version is `X.Y.Z-rc.N`
+- **THEN** preparation refuses `X.Y.Z-rc.N+1` and accepts only stable `X.Y.Z` or the next unused alpha for a defect
+
+#### Scenario: No higher-base alpha before stable
+
+- **WHEN** an alpha or RC for base `X.Y.Z` is active and its stable release is not published
+- **THEN** preparation refuses a higher-base alpha
+
+#### Scenario: Stable starts the next base
+
+- **WHEN** stable `X.Y.Z` is published
+- **THEN** the next base `X.Y.(Z+1)` or greater MAY start with `alpha.1`
+
+#### Scenario: Legacy migration only
+
+- **WHEN** the current version is the legacy `11.0.0-rc141`
+- **THEN** preparation accepts only `11.1.0-alpha.1` under the new format and refuses further legacy-spelling releases
+
+### Requirement: Retry-safe release preparation
+
+Release preparation SHALL derive the source version from committed `HEAD`, not from an uncommitted working tree, and SHALL make a failed preparation rerunnable for the same target. A rerun MUST preserve unrelated working-tree changes and MUST NOT reset, stash or revert them; a working tree carrying a different target version is refused without writes.
+
+#### Scenario: Generator failure then retry
+
+- **WHEN** version preparation fails during generation after writing target versions
+- **THEN** rerunning the same release command from the same committed HEAD succeeds and preserves unrelated working-tree files
+
+#### Scenario: Gate failure then retry
+
+- **WHEN** the release gate fails after version preparation
+- **THEN** rerunning the same release command for the target version validates the transition from `HEAD`, reruns the gate, and succeeds without resetting the tree
+
+#### Scenario: Different working-tree target refused
+
+- **WHEN** the working tree carries a version different from committed `HEAD` and from the requested target
+- **THEN** preparation refuses before writing any file
+
+#### Scenario: Stable retry after failure
+
+- **WHEN** stable preparation fails during generation or the gate after writing target versions and the same command with the same source RC is rerun
+- **THEN** preparation skips the first-attempt pre-bump check, validates the transition from `HEAD`, regenerates, rechecks content equivalence and succeeds
+
+#### Scenario: Change between stable attempts refused
+
+- **WHEN** a vendored runtime file or unrelated lockfile content changes between two stable preparation attempts
+- **THEN** the successful-generation equivalence check against the transformed RC tag tree refuses the stable promotion
+
+### Requirement: Owner-requested stable release
+
+A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after applying the deterministic version transforms, except for release notes; unrelated lockfile content or vendored runtime changes MUST NOT pass.
+
+#### Scenario: Stable without owner request
+
+- **WHEN** no explicit owner request naming the stable version and source RC exists
+- **THEN** the agent MUST NOT publish the stable release
+
+#### Scenario: Stable from the named RC
+
+- **WHEN** the owner requests stable `X.Y.Z` from a published `X.Y.Z-rc.N`
+- **THEN** the stable release preserves that RC tag's product content and is based on the named published RC
+
+#### Scenario: No unrelated dependency update
+
+- **WHEN** a stable release promotes its source RC
+- **THEN** unrelated dependency updates, including automatic DSH pin updates, MUST NOT be included
+
+#### Scenario: Missing or different RC refused
+
+- **WHEN** the stable request names an absent, unpublished, or different-base RC tag
+- **THEN** stable preparation refuses before writing the stable version
+
+#### Scenario: Changed product content refused
+
+- **WHEN** the tree differs from the named published RC tag outside release notes on the first attempt before the bump or outside the deterministic version transforms after generation
+- **THEN** stable preparation refuses to publish that content as stable
+
+#### Scenario: Changed DSH pin refused
+
+- **WHEN** stable preparation or its gate changes a DSH pin or non-internal dependency relative to the named RC tag
+- **THEN** stable preparation refuses the promotion
+
+#### Scenario: Changed vendored runtime refused
+
+- **WHEN** a vendored runtime file under `packages/setup/node_modules` differs from the transformed RC tag tree
+- **THEN** stable preparation refuses the promotion
+
+#### Scenario: Unrelated lockfile content refused
+
+- **WHEN** `pnpm-lock.yaml` contains a content change beyond the expected internal workspace version transforms
+- **THEN** stable preparation refuses the promotion
+
+#### Scenario: Normal regeneration accepted
+
+- **WHEN** the version bump and normal generation produce only the deterministic transformed tree and release notes
+- **THEN** stable preparation accepts the promotion
+
+### Requirement: Channel-specific release gates
+
+Alpha releases SHALL run the static release gate, skip affected-module Vitest, and MAY publish with a blocked Hindsight acceptance report. RC and stable releases SHALL run the full affected-module gate and require a passing Hindsight acceptance report.
+
+#### Scenario: Alpha with blocked acceptance
+
+- **WHEN** an alpha release is prepared while the Hindsight acceptance report is blocked
+- **THEN** the release gate MUST allow publication without an owner-requested trailer
+
+#### Scenario: RC requires full verification
+
+- **WHEN** an RC release is prepared with skipped affected-module Vitest or a blocked Hindsight acceptance report
+- **THEN** the release gate MUST refuse publication
+
+#### Scenario: Stable requires full verification
+
+- **WHEN** a stable release is prepared with skipped affected-module Vitest or a blocked Hindsight acceptance report
+- **THEN** the release gate MUST refuse publication
+
+### Requirement: Prerelease publication status
+
+Alpha and RC releases SHALL be published as prereleases and MUST NOT be marked latest. Stable releases SHALL be published as normal releases eligible to be latest.
+
+#### Scenario: Alpha or RC GitHub Release
+
+- **WHEN** the release workflow creates a GitHub Release for an alpha or RC version
+- **THEN** the Release MUST be marked prerelease and MUST NOT be marked latest
+
+#### Scenario: Stable GitHub Release
+
+- **WHEN** the release workflow creates a GitHub Release for a stable version
+- **THEN** the Release is a normal release eligible to be latest
+
+## MODIFIED Requirements
+
+### Requirement: CI-owned issue closure
+
+The existing CI `close-issues` job SHALL own automated issue closure only after a stable `X.Y.Z` publication and confirmation of its GitHub Release, including a verified stable recovery dispatch. Alpha and RC releases MUST NOT close issues, post closeout comments, or record closeout completion. It SHALL close eligible open issues as completed, preserve comment-marker idempotency, skip closed, `wontfix`, and `invalid` issues, and verify its own outcome.
+
+#### Scenario: Successful release closeout
+
+- **WHEN** a stable release is published with eligible open issues
+- **THEN** CI posts the release reference once per eligible issue and closes each as completed
+
+#### Scenario: Prerelease does not close issues
+
+- **WHEN** an alpha or RC release is published with eligible open issues
+- **THEN** CI closes no issue, posts no closeout comment, and records no completed closeout for it
+
+#### Scenario: Stable recovery retains closeout
+
+- **WHEN** a verified stable recovery dispatch resumes `publish`, `release`, or `close-issues`
+- **THEN** the gate exposes the stable channel and eligible issues are closed idempotently once
+
+#### Scenario: Publication fails
+
+- **WHEN** publication fails or the expected GitHub Release is absent
+- **THEN** automated issue closure does not run
+
+#### Scenario: Closeout resumes after commenting
+
+- **WHEN** an interrupted closeout has already posted its marked comment on an otherwise eligible open issue
+- **THEN** the resumed closeout completes the outstanding closure without posting another comment
+
+#### Scenario: An issue is excluded before closeout
+
+- **WHEN** an issue is already closed or carries `wontfix` or `invalid` at closeout time
+- **THEN** CI skips that issue without reopening or commenting on it
