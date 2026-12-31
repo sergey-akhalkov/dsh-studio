@@ -74,10 +74,29 @@ export function createDshHindsightCredentialStore(
               cause: 'LLM credential status is unavailable.',
             }
           }
-          return normalizeDescriptor(
+          const own = normalizeDescriptor(
             await service.describe(HINDSIGHT_LLM_CREDENTIAL_REF),
             'LLM credential is not configured.',
           )
+          if (own.configured) return own
+          try {
+            if (typeof service.resolve === 'function') {
+              const resolved = await service.resolve('DEEPSEEK_API_KEY')
+              const value = typeof resolved === 'string' ? resolved : resolved?.value
+              if (typeof value === 'string' && value !== '') {
+                return { configured: true, writable: own.writable, source: 'dsh-deepseek' }
+              }
+            }
+            if (typeof service.get === 'function') {
+              const value = await service.get('DEEPSEEK_API_KEY')
+              if (typeof value === 'string' && value !== '') {
+                return { configured: true, writable: own.writable, source: 'dsh-deepseek' }
+              }
+            }
+          } catch {
+            // Fall back to the Hindsight-specific credential status.
+          }
+          return own
         }
         if (typeof service.describeRecord === 'function') {
           return normalizeDescriptor(

@@ -621,6 +621,54 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('reuses the existing DSH DeepSeek key when Hindsight has no dedicated LLM key', async () => {
+    const root = tempDir()
+    const { ctx, disposers } = fakeContext()
+    const resolve = vi.fn(async (reference: string) =>
+      reference === 'DEEPSEEK_API_KEY'
+        ? { value: 'sentinel-dsh-deepseek-key', source: 'stored' }
+        : undefined,
+    )
+    const resolvedContext = {
+      ...ctx,
+      get(name: string) {
+        return name === 'credentials'
+          ? {
+              resolve,
+              describe: async (reference: string) => ({
+                configured: reference === 'DEEPSEEK_API_KEY',
+                writable: true,
+              }),
+            }
+          : ctx.get(name)
+      },
+    }
+    const controller = new HindsightHostController(resolvedContext, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_122,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(settings: typeof VALID_SETTINGS): Promise<Record<string, string>>
+        credentialStore: {
+          status(kind: 'llm' | 'git'): Promise<Record<string, unknown>>
+        }
+      }
+      const env = await raw.runtimeEnvironment(VALID_SETTINGS)
+      expect(env).toMatchObject({ HINDSIGHT_API_LLM_API_KEY: 'sentinel-dsh-deepseek-key' })
+      expect(await raw.credentialStore.status('llm')).toMatchObject({
+        configured: true,
+        source: 'dsh-deepseek',
+      })
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('activates the verified current runtime during emergency ownership without consulting the catalog', async () => {
     const root = tempDir()
     const cluster = fakeCluster({ settings: VALID_SETTINGS })

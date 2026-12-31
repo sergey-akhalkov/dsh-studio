@@ -13,6 +13,7 @@ import { effectiveConfigPath, writeEffectiveHindsightConfig } from './effective-
 import { FollowerMirror, GenerationPublisher } from './export-generations.js';
 import { gitOutput } from './export-git.js';
 import { createLoopbackForwarder, LoopbackMemoryGateway, MemoryGateway, registerGatewayRpcHandler, } from './gateway.js';
+import { ghCliTokenForHost, onedevCliTokenForRemote } from './git-auth-discovery.js';
 import { createGitCredentialEnv } from './git-credentials.js';
 import { RuntimeError, RuntimeManager } from './runtime-manager.js';
 import { registerHindsightSettingsRoutesWhenAvailable, } from './settings-routes.js';
@@ -93,6 +94,7 @@ export class HindsightHostController {
     transitionQueue = Promise.resolve();
     disposed = false;
     localGitAccessCache;
+    gitCliTokenCache = new Map();
     lastPublished;
     mirrorLastSyncedAt;
     outageSince;
@@ -388,7 +390,7 @@ export class HindsightHostController {
         this.transitionQueue = run.then(() => undefined, () => undefined);
         return await run;
     }
-    async credentialValue(kind) {
+    async credentialValue(kind, remoteUrl) {
         if (kind === 'llm') {
             try {
                 const credentials = this.credentialsService();
@@ -405,6 +407,23 @@ export class HindsightHostController {
                 }
                 if (typeof credentials?.get === 'function') {
                     const value = await credentials.get(HINDSIGHT_LLM_CREDENTIAL_REF);
+                    if (typeof value === 'string' && value !== '')
+                        return value;
+                }
+                // Reuse the DeepSeek key that Settings -> Models already configured for DSH.
+                if (typeof credentials?.resolve === 'function') {
+                    const resolved = await credentials.resolve('DEEPSEEK_API_KEY');
+                    if (typeof resolved === 'string' && resolved !== '')
+                        return resolved;
+                    if (typeof resolved === 'object' &&
+                        resolved !== null &&
+                        typeof resolved.value === 'string' &&
+                        resolved.value !== '') {
+                        return resolved.value;
+                    }
+                }
+                if (typeof credentials?.get === 'function') {
+                    const value = await credentials.get('DEEPSEEK_API_KEY');
                     if (typeof value === 'string' && value !== '')
                         return value;
                 }
@@ -436,7 +455,50 @@ export class HindsightHostController {
         catch {
             // No readable Git token; node-local Git helper/SSH may still work.
         }
+        const url = remoteUrl ??
+            this.activationSettings?.remote.url ??
+            this.workflowSettingsStore?.get().settings.remote.url;
+        if (url != null) {
+            const token = await this.discoverGitCliToken(url);
+            if (token !== undefined)
+                return token;
+        }
         return undefined;
+    }
+    profileDirectory() {
+        try {
+            const profile = this.ctx.get('profileContext');
+            return typeof profile?.dir === 'string' && profile.dir !== '' ? profile.dir : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    async discoverGitCliToken(remoteUrl) {
+        let remote;
+        try {
+            remote = new URL(remoteUrl);
+        }
+        catch {
+            return undefined;
+        }
+        if (remote.protocol !== 'https:' && remote.protocol !== 'http:')
+            return undefined;
+        const key = remote.origin;
+        const now = Date.now();
+        const cached = this.gitCliTokenCache.get(key);
+        if (cached !== undefined && cached.expiresAt > now)
+            return cached.token;
+        let token;
+        token = ghCliTokenForHost(remote.hostname);
+        if (token === undefined) {
+            token = await onedevCliTokenForRemote(this.credentialsService(), remoteUrl, this.profileDirectory());
+        }
+        this.gitCliTokenCache.set(key, {
+            expiresAt: now + (token === undefined ? 15_000 : 60_000),
+            token,
+        });
+        return token;
     }
     async runtimeEnvironment(settingsOverride) {
         const settings = settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings;
@@ -466,10 +528,13 @@ export class HindsightHostController {
         let value = { configured: false, source: 'none' };
         try {
             mkdirSync(join(this.dataRoot, 'state'), { recursive: true });
+            const token = await this.credentialValue('git', url);
+            const gitEnv = token === undefined ? {} : createGitCredentialEnv(join(this.dataRoot, 'state'), token);
             const result = await gitOutput(['ls-remote', '--heads', url, branch], {
                 cwd: join(this.dataRoot, 'state'),
                 timeoutMs: 10_000,
                 allowFailure: true,
+                env: gitEnv,
             });
             if (result.code === 0) {
                 value = {
@@ -576,7 +641,7 @@ export class HindsightHostController {
             return undefined;
         const remote = settings.remote.url;
         const branch = settings.remote.branch;
-        const gitEnv = createGitCredentialEnv(join(this.dataRoot, 'state'), await this.credentialValue('git'));
+        const gitEnv = createGitCredentialEnv(join(this.dataRoot, 'state'), await this.credentialValue('git', remote));
         const mirror = new FollowerMirror({
             repoDir: join(this.dataRoot, 'mirror.git'),
             remote,
@@ -878,7 +943,7 @@ export class HindsightHostController {
             verifyRepository: async (input) => {
                 try {
                     mkdirSync(join(this.dataRoot, 'state'), { recursive: true });
-                    const gitEnv = createGitCredentialEnv(join(this.dataRoot, 'state'), await this.credentialValue('git'));
+                    const gitEnv = createGitCredentialEnv(join(this.dataRoot, 'state'), await this.credentialValue('git', input.url));
                     const result = await gitOutput(['ls-remote', '--heads', input.url, input.branch], {
                         cwd: join(this.dataRoot, 'state'),
                         timeoutMs: 10_000,

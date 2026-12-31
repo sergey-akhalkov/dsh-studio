@@ -57,6 +57,7 @@ export declare class HindsightHostController {
     private transitionQueue;
     private disposed;
     private localGitAccessCache;
+    private readonly gitCliTokenCache;
     private lastPublished;
     private mirrorLastSyncedAt;
     private outageSince;
@@ -97,6 +98,8 @@ export declare class HindsightHostController {
     private resumeGatewayMutations;
     private withTransition;
     private credentialValue;
+    private profileDirectory;
+    private discoverGitCliToken;
     private runtimeEnvironment;
     private probeLocalGitAccess;
     private activationReadiness;
