@@ -62,3 +62,20 @@
 - Fetched `origin/main` at `263fe276f` (includes Hindsight fixes and version `11.0.0-rc140`) and merged it into `implement-archive-command` with merge commit `638e73c4e`; merge completed without conflicts; `git status` clean.
 - Reran checks on the merged base: `DSH_SKIP_UPDATE=1 pnpm check` — exit 0 (`340 passed | 1 skipped` files, `4304 passed | 5 skipped` tests, build 27 packages/12 client bundles); `DSH_SKIP_UPDATE=1 pnpm verify:changed` — exit 0 (`29 passed` files, `777 passed` tests); `DSH_SKIP_UPDATE=1 pnpm gen:check` — exit 0 (999 generated files match); `DSH_SKIP_UPDATE=1 pnpm validate:repo` — exit 0 (2472 files, 27 plugin packages, no problems); `git diff --exit-code` — clean; `openspec validate --specs` — exit 0 (33 passed, 0 failed); `openspec validate archive-command-third-pr --strict` — exit 0 (`Change 'archive-command-third-pr' is valid`).
 - Pushed `implement-archive-command` to `origin` at `1b028f339`; no OpenSpec production code changed after integration PASS `a16d48f93`, only the GIF/README evidence commit and merge of already-green main.
+
+## 3.8 Implementation PR with evidence
+
+- Opened implementation PR **#127**: https://github.com/sergey-akhalkov/dsh-studio/pull/127 (base `main`, head `implement-archive-command`, title “Archive command third PR: draft-only Archive and /openspec-archive-change completion”).
+- PR body includes the change/plan/delta-spec links, task link, lane 1/lane 2/integration review links, conformance matrix link, rendered evidence README, full post-merge gate results, deferred non-blocking Host regression parameterization note, and owner follow-up instructions.
+- Uploaded the sanitized GIF as a real PR attachment: body contains the uploaded attachment `https://github.com/user-attachments/assets/bdb58b7e-4bc1-4d6d-9021-5364fa141de4` for `archive-lifecycle.gif` (not just a local path).
+- `gh pr view 127 --json mergeable,mergeStateStatus,...` — `mergeable: MERGEABLE`, `mergeStateStatus: UNSTABLE`; no merge conflicts. `gh pr checks 127` showed 0 failing, 0 successful, 1 pending (`release/versions`), so UNSTABLE reflected the pending CI job at verification time, not conflicts.
+- Did not merge, enable auto-merge, release or archive.
+
+## 3.9 PR handoff verification
+
+- PR URL https://github.com/sergey-akhalkov/dsh-studio/pull/127 is accessible via `gh pr view` (state `OPEN`, base `main`, head `implement-archive-command`).
+- GIF attachment verified in the PR body as an uploaded `user-attachments/assets/...` URL.
+- PR reports `mergeable: MERGEABLE` (no conflicts); `mergeStateStatus: UNSTABLE` due the pending CI check noted above.
+- Worktree remains available and clean at `D:\sa-gh\dsh-setup\.agents\worktrees\explore-sync-archive\.agents\worktrees\archive-command-third-pr\.agents\worktrees\implement-archive-command`, branch `implement-archive-command`.
+- Deferred finding reported: optional parameterization of the Host warmed-cache regression over no-gate/`ReviewGate` variants (non-blocking; both paths currently covered).
+- No merge, auto-merge, release or archive performed by this task; owner merges the PR and verifies the release, then invokes `/openspec-archive-change archive-command-third-pr`.
