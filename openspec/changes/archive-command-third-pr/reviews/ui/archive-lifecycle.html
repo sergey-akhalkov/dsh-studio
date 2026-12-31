@@ -1104,6 +1104,63 @@ body[data-theme="light"] {
   font: var(--dsw-font-xxs-12);
 }
 .fixture-done-wrap { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 692px; }
+.fixture-command-wrap { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 692px; }
+.fixture-transcript { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 692px; }
+.fixture-message {
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.fixture-message p { margin: 0; overflow-wrap: anywhere; }
+.fixture-message code { font: var(--dsw-font-xxs-12); color: var(--dsw-alias-label-primary); }
+.fixture-role {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.fixture-pr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+.fixture-pr-card strong { color: var(--dsw-alias-label-primary); font: var(--dsw-font-s-strong-14); }
+.fixture-note {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.fixture-sim {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 692px;
+}
+.fixture-sim-label { color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
+.fixture-sim-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.fixture-sim-button {
+  box-sizing: border-box;
+  padding: 4px 10px;
+  border: 1px dashed var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+  cursor: pointer;
+}
+.fixture-sim-button:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 </style>
 </head>
 <body data-theme="dark">
@@ -1111,7 +1168,7 @@ body[data-theme="light"] {
 <section class="fixture-state" data-state="active">
   <div class="preview"><div class="dsh-openspec-panel">
     <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
-      <span class="fixture-tab-active">Changes 1</span>
+      <span class="fixture-tab-active">Changes 2</span>
       <span>Specs 4</span>
       <span class="">Archive 2</span>
     </div>
@@ -1132,7 +1189,7 @@ body[data-theme="light"] {
         <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
         <span class="dsh-openspec-change-actions">
           <button type="button" class="button outline sm" >Apply</button>
-          <button type="button" class="button ghost sm" data-action="archive">Archive</button>
+          <button type="button" class="button ghost sm" data-action="archive" data-change="archive-command-third-pr">Archive</button>
         </span>
       </span>
     </span>
@@ -1155,7 +1212,7 @@ body[data-theme="light"] {
         <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
         <span class="dsh-openspec-change-actions">
           <button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button>
-          <button type="button" class="button outline sm" data-action="archive">Archive</button>
+          <button type="button" class="button outline sm" data-action="archive" data-change="polish-openspec-change-cards">Archive</button>
         </span>
       </span>
     </span>
@@ -1165,10 +1222,10 @@ body[data-theme="light"] {
   </div></div>
   <div class="fixture-composer" aria-label="Composer draft">
     <div class="fixture-composer-box">
-      <span class="fixture-composer-input" data-empty="true">Message OpenSpec…</span>
+      <span class="fixture-composer-input fixture-draft-text" data-empty="true">Message OpenSpec…</span>
       <span class="fixture-composer-meta">
         <span>Full access</span>
-        <button type="button" class="button outline sm">Send ↵</button>
+        <button type="button" class="button outline sm" disabled>Send ↵</button>
       </span>
     </div>
     <p class="fixture-caption">Click Archive on any active change to fill the archive command draft.</p>
@@ -1176,7 +1233,7 @@ body[data-theme="light"] {
 <section class="fixture-state" data-state="drafted">
   <div class="preview"><div class="dsh-openspec-panel">
     <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
-      <span class="fixture-tab-active">Changes 1</span>
+      <span class="fixture-tab-active">Changes 2</span>
       <span>Specs 4</span>
       <span class="">Archive 2</span>
     </div>
@@ -1197,7 +1254,7 @@ body[data-theme="light"] {
         <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
         <span class="dsh-openspec-change-actions">
           <button type="button" class="button outline sm" >Apply</button>
-          <button type="button" class="button ghost sm" data-action="archive">Archive</button>
+          <button type="button" class="button ghost sm" data-action="archive" data-change="archive-command-third-pr">Archive</button>
         </span>
       </span>
     </span>
@@ -1220,7 +1277,7 @@ body[data-theme="light"] {
         <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
         <span class="dsh-openspec-change-actions">
           <button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button>
-          <button type="button" class="button outline sm" data-action="archive">Archive</button>
+          <button type="button" class="button outline sm" data-action="archive" data-change="polish-openspec-change-cards">Archive</button>
         </span>
       </span>
     </span>
@@ -1230,18 +1287,18 @@ body[data-theme="light"] {
   </div></div>
   <div class="fixture-composer" aria-label="Composer draft">
     <div class="fixture-composer-box">
-      <span class="fixture-composer-input" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
       <span class="fixture-composer-meta">
         <span>Full access</span>
-        <button type="button" class="button outline sm">Send ↵</button>
+        <button type="button" class="button outline sm" data-next="working">Send ↵</button>
       </span>
     </div>
-    <p class="fixture-caption">Draft inserted into the composer, not submitted. The panel never archives or mutates project files.</p>
+    <p class="fixture-caption">Draft inserted into the composer, not submitted. Fixture simulation: Send moves to Working; the panel itself never archives or mutates project files.</p>
   </div></section>
 <section class="fixture-state" data-state="archived">
   <div class="preview"><div class="dsh-openspec-panel">
     <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
-      <span class="">Changes 1</span>
+      <span class="">Changes 2</span>
       <span>Specs 4</span>
       <span class="fixture-tab-active">Archive 2</span>
     </div>
@@ -1265,10 +1322,194 @@ body[data-theme="light"] {
   </div></div>
     </section></div>
   </div></div></section>
-<section class="fixture-state" data-state="done"><div class="fixture-done-wrap">
+<section class="fixture-state" data-state="entry"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Release verification for archive-command-third-pr is complete locally. Enter <code>/openspec-archive-change archive-command-third-pr</code> — the agent will verify the merge and release, audit the remaining closeout task, sync the delta specs, archive the change, write final schema-1 delivery facts and prepare PR #3.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="true">Message OpenSpec…</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" disabled>Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Owner enters the archive command in the composer; main keeps the previous committed state until PR #3 merges.</p>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: owner sends /openspec-archive-change archive-command-third-pr</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="working"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Verifying the merged implementation PR and confirmed release, auditing closeout evidence, synchronizing delta specs, archiving the change and writing final schema-1 delivery facts on a fresh branch from origin/main. Main and the panel stay at the previous committed state until the owner merges PR #3.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="prReady">Simulate: agent prepared PR #3</button><button type="button" class="fixture-sim-button" data-next="error">Simulate: preflight stops on unevidenced task</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="prReady"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>PR #3 is prepared: the implementation merge and confirmed release are verified, the evidenced closeout task is closed, delta specs are synced, the change is archived and the final schema-1 delivery facts are recorded.</p>
+  </div><div class="fixture-pr-card">
+    <strong>#3 Archive archive-command-third-pr</strong>
+    <span>specs synced · 6/6 tasks closed with evidence · final schema-1 delivery record</span>
+    <span>Owner merges PR #3 · main remains unchanged until merge</span>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="done">Simulate: owner merges PR #3</button><button type="button" class="fixture-sim-button" data-next="cancel">Simulate: owner closes PR #3 without merge</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="error"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Stopped before changing main: task 2.8 “Release verification” is not evidenced in the confirmed release. Nothing was ticked, synced, archived or pushed. Verify the release and repeat <code>/openspec-archive-change archive-command-third-pr</code>; the prepared branch or PR can be resumed without duplication.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" data-next="working">Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Command remains available to retry. Main is unchanged; nothing was archived or pushed.</p>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: verify release and retry</button><button type="button" class="fixture-sim-button" data-next="cancel">Simulate: postpone</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="cancel"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>PR #3 was closed without merge. Main is unchanged and archive-command-third-pr remains active. Repeat <code>/openspec-archive-change archive-command-third-pr</code> to resume or reopen the existing branch/PR without creating a duplicate.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" data-next="working">Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Repeat the archive command to resume or reopen the existing branch/PR; main is unchanged.</p>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: retry command (resume PR #3)</button><button type="button" class="fixture-sim-button" data-next="entry">Simulate: start over</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="done"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>PR #3 merged. Specs are synced, closeout tasks are evidenced, the change is archived and final schema-1 delivery facts are in main.</p>
+  </div></div><div class="fixture-done-wrap">
   <div class="preview"><div class="dsh-openspec-panel">
     <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
-      <span class="">Changes 1</span>
+      <span class="">Changes 2</span>
       <span>Specs 4</span>
       <span class="fixture-tab-active">Archive 2</span>
     </div>
@@ -1305,6 +1546,10 @@ body[data-theme="light"] {
       <p>Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.</p>
       <div class="dsh-openspec-lifeline-actions"><button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button></div>
     </div>
+  </div><p class="fixture-note">Rendered scenario: archived schema-1 record from the historical two-PR cycle (merged plan PR + merged implementation PR + confirmed release + sync: true + archived folder; no third-PR field). The neutral Done-Done copy is identical for the new three-PR cycle.</p></div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="entry">Simulate: start a new archive command</button></div>
   </div></div></section>
 </main>
 <script>
@@ -1316,7 +1561,20 @@ body[data-theme="light"] {
   }
   show(params.get('state') || 'active')
   for (const button of document.querySelectorAll('[data-action="archive"]')) {
-    button.addEventListener('click', () => show('drafted'))
+    button.addEventListener('click', () => {
+      const name = button.dataset.change || 'archive-command-third-pr'
+      const draft = document.querySelector(
+        '.fixture-state[data-state="drafted"] .fixture-draft-text',
+      )
+      if (draft) {
+        draft.textContent = '/openspec-archive-change ' + name
+        draft.dataset.empty = 'false'
+      }
+      show('drafted')
+    })
+  }
+  for (const button of document.querySelectorAll('[data-next]')) {
+    button.addEventListener('click', () => show(button.dataset.next))
   }
 </script>
 </body>
