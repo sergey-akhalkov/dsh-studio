@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { valid } from 'semver'
 import { type ReleaseChannel, releaseChannel } from './lib/release-channel.ts'
@@ -218,11 +218,46 @@ function validateTransition(prevVersion: string, target: string, fromRc: string 
   }
 }
 
-function changedPaths(tag: string): string[] {
-  return git(['diff', '--name-only', '--no-renames', tag, '--'])
+interface StableChange {
+  readonly status: string
+  readonly path: string
+}
+
+function stableChanges(tag: string): StableChange[] {
+  return git(['diff', '--name-status', '--no-renames', tag, '--'])
     .split(/\r?\n/u)
-    .map((path) => path.trim())
-    .filter((path) => path !== '')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => {
+      const [status = '', ...path] = line.split('\t')
+      return { status, path: path.join('\t') }
+    })
+}
+
+function archivedCounterpart(name: string, rest: string): boolean {
+  const archiveRoot = join(rootDir, 'openspec', 'changes', 'archive')
+  if (!existsSync(archiveRoot)) return false
+  return readdirSync(archiveRoot, { withFileTypes: true }).some(
+    (entry) =>
+      entry.isDirectory() &&
+      entry.name.endsWith(`-${name}`) &&
+      existsSync(join(archiveRoot, entry.name, rest)),
+  )
+}
+
+function archiveOnlyChange(change: StableChange): boolean {
+  if (change.path.startsWith('release-notes/')) return true
+  if (change.status === 'A' || change.status === 'M') {
+    return (
+      change.path.startsWith('openspec/specs/') ||
+      change.path.startsWith('openspec/changes/archive/')
+    )
+  }
+  if (change.status !== 'D') return false
+  const match = /^openspec\/changes\/([^/]+)\/(.+)$/u.exec(change.path)
+  return match?.[1] !== undefined && match[1] !== 'archive' && match[2] !== undefined
+    ? archivedCounterpart(match[1], match[2])
+    : false
 }
 
 function gitShow(tag: string, path: string): string {
@@ -235,15 +270,12 @@ function gitShow(tag: string, path: string): string {
   }
 }
 
-function stablePreservedPath(path: string): boolean {
-  // Release notes and OpenSpec records are not product content; archive PRs touch only openspec/.
-  return path.startsWith('release-notes/') || path.startsWith('openspec/')
-}
-
 function validateStablePreBump(tag: string): void {
-  const foreign = changedPaths(tag).filter((path) => !stablePreservedPath(path))
+  const foreign = stableChanges(tag).filter((change) => !archiveOnlyChange(change))
   if (foreign.length > 0) {
-    throw new Error(`stable source tree differs from ${tag}: ${foreign.join(', ')}`)
+    throw new Error(
+      `stable source tree differs from ${tag}: ${foreign.map((change) => change.path).join(', ')}`,
+    )
   }
 }
 
@@ -252,8 +284,9 @@ function validateStableContent(
   target: string,
   workspaceNames: ReadonlySet<string>,
 ): void {
-  for (const path of changedPaths(tag)) {
-    if (stablePreservedPath(path)) continue
+  for (const change of stableChanges(tag)) {
+    if (archiveOnlyChange(change)) continue
+    const path = change.path
     const workingPath = join(rootDir, path)
     if (!existsSync(workingPath)) {
       throw new Error(`stable content removes ${path} relative to ${tag}`)

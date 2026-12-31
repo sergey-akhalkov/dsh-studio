@@ -113,7 +113,7 @@ Release preparation SHALL derive the source version from committed `HEAD`, not f
 
 ### Requirement: Owner-requested stable release
 
-A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after applying the deterministic version transforms, except for release notes and archive-only OpenSpec records under `openspec/`; unrelated lockfile content or vendored runtime changes MUST NOT pass.
+A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after deterministic version transforms, except release notes and archive-only `openspec/` records (specs or archive additions/edits, and active-change deletions matched in the archive). Other `openspec/` edits, unrelated lockfile content or vendored runtime changes MUST NOT pass.
 
 #### Scenario: Stable without owner request
 
@@ -137,7 +137,7 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 #### Scenario: Changed product content refused
 
-- **WHEN** the tree differs from the named published RC tag outside release notes and archive-only OpenSpec records under `openspec/` on the first attempt before the bump, or outside the deterministic version transforms and those preserved records after generation
+- **WHEN** the tree differs from the named published RC tag outside release notes and archive-only `openspec/` records as defined above on the first attempt before the bump, or outside the deterministic version transforms and those preserved records after generation
 - **THEN** stable preparation refuses to publish that content as stable
 
 #### Scenario: Changed DSH pin refused
@@ -157,9 +157,13 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 #### Scenario: Archive merged after RC before stable
 
-- **WHEN** a verified RC has been archived and only OpenSpec records under `openspec/` changed before the owner requests stable
+- **WHEN** a verified RC has been archived and only archive-only `openspec/` records changed (spec edits, archived files and removed active files matched in the archive) before the owner requests stable
 - **THEN** stable preparation accepts the promotion while preserving the RC product content
 
+#### Scenario: Non-archive OpenSpec change refused
+
+- **WHEN** `openspec/config.yaml`, an active change or another `openspec/` path changes outside the archive-only boundary after the RC
+- **THEN** stable preparation refuses the promotion
 #### Scenario: Normal regeneration accepted
 
 - **WHEN** the version bump and normal generation produce only the deterministic transformed tree and release notes or archive-only OpenSpec records

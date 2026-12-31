@@ -442,7 +442,10 @@ describe('stable content equivalence', () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
       publishedTags: ['v11.1.0-rc.1'],
-      extraFiles: { 'openspec/specs/demo/spec.md': '# Demo' },
+      extraFiles: {
+        'openspec/specs/demo/spec.md': '# Demo',
+        'openspec/changes/demo/proposal.md': '# Demo proposal\n',
+      },
     })
     await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-12-31-demo'), {
       recursive: true,
@@ -457,6 +460,7 @@ describe('stable content equivalence', () => {
       '# Demo\n\nSynced spec\n',
       'utf8',
     )
+    await rm(join(root, 'openspec', 'changes', 'demo'), { recursive: true, force: true })
     git(root, ['add', '-A'])
     git(root, ['commit', '-m', 'archive: demo'])
     const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
@@ -464,6 +468,21 @@ describe('stable content equivalence', () => {
     expect(await versionFile(root)).toBe('11.1.0')
   })
 
+  it('refuses non-archive OpenSpec changes merged after the source rc', async () => {
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+      extraFiles: { 'openspec/config.yaml': 'context: old\n' },
+    })
+    await writeFile(join(root, 'openspec', 'config.yaml'), 'context: changed\n', 'utf8')
+    git(root, ['add', '-A'])
+    git(root, ['commit', '-m', 'edit openspec config'])
+    const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
+    expect(result.code).toBe(1)
+    expect(result.errors).toContain(
+      'stable source tree differs from v11.1.0-rc.1: openspec/config.yaml',
+    )
+  })
   it('accepts normal stable regeneration with only version transforms and release notes', async () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
