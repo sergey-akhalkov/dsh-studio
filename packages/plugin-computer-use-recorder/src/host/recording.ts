@@ -37,6 +37,7 @@ import {
   type RecordingPaths,
   recordingPaths,
   recoverAbandonedStaging,
+  removeLosslessMaster,
   writeMetadata,
 } from './storage.js'
 
@@ -414,9 +415,8 @@ export class RecordingManager {
         : Math.max(2, Math.floor(geometry.crop.height / 2) * 2)
       const encoded = await this.#deps.encoder.encode({
         ffmpeg: record.runtime.ffmpeg,
-        gifski: record.runtime.gifski,
         stagePath: stage,
-        outputPath: record.paths.gif,
+        outputPath: record.paths.video,
         sourceWidth: Math.round(geometry.crop.width),
         sourceHeight: Math.round(geometry.crop.height),
         expectedDurationMs,
@@ -434,16 +434,17 @@ export class RecordingManager {
       }
       record.attempts = encoded.attempts
       const metadata: RecordingMetadata = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         recordingId: record.id,
         captureMethod: CAPTURE_METHOD,
-        artifact: 'recording.gif',
-        mimeType: 'image/gif',
+        artifact: 'recording.mp4',
+        mimeType: 'video/mp4',
+        codec: 'h264',
         width: encoded.width,
         height: encoded.height,
         fps: record.config.frameRate,
         logicalFrames: Math.max(1, Math.round(encoded.durationMs / frameMs)),
-        imageBlocks: encoded.imageBlocks,
+        frames: encoded.frames,
         durationMs: encoded.durationMs,
         bytes: encoded.bytes,
         maxOutputBytes: record.config.maxOutputBytes,
@@ -456,7 +457,8 @@ export class RecordingManager {
         dshVersion: this.#deps.dshVersion ?? 'unknown',
       }
       await writeMetadata(record.paths, metadata)
-      const gif = await publishRecording(record.paths)
+      await removeLosslessMaster(record.paths)
+      const video = await publishRecording(record.paths)
       record.state = 'saved'
       record.finishedAt = this.#now()
       record.view = {
@@ -465,13 +467,13 @@ export class RecordingManager {
         operation: 'stop',
         elapsedMs: encoded.durationMs,
         output: {
-          gif,
+          video,
           metadata: join(record.paths.finalDir, 'recording.json'),
           bytes: encoded.bytes,
           width: encoded.width,
           height: encoded.height,
           durationMs: encoded.durationMs,
-          imageBlocks: encoded.imageBlocks,
+          frames: encoded.frames,
           attempts: encoded.attempts,
         },
       }

@@ -25,6 +25,8 @@ export const DEFAULT_MAX_CAPTURE_PIXELS = 8_294_400
 export const DEFAULT_PREFLIGHT_TIMEOUT_MS = 10_000
 export const DEFAULT_FINALIZATION_TIMEOUT_MS = 120_000
 export const DEFAULT_MAX_ENCODE_ATTEMPTS = 18
+export const DEFAULT_CRF = 18
+export const CRF_CANDIDATES = [18, 20, 22] as const
 export const REPORT_LEASE_MS = 1_000
 export const MIN_PREFLIGHT_MS = 2_000
 export const RUNTIME_MAX_BYTES = 16 * 1024 * 1024
@@ -114,7 +116,6 @@ export interface RecordingConfig {
   finalizationTimeoutMs: number
   maxEncodeAttempts: number
   ffmpegPath?: string
-  gifskiPath?: string
 }
 
 export const DEFAULT_CONFIG: Readonly<RecordingConfig> = Object.freeze({
@@ -148,22 +149,23 @@ export interface RecordingToolArgs {
 export interface AdaptationAttempt {
   width: number
   height: number
-  quality: number
+  crf: number
   bytes?: number
   accepted: boolean
 }
 
 export interface RecordingMetadata {
-  schemaVersion: 1
+  schemaVersion: 2
   recordingId: string
   captureMethod: typeof CAPTURE_METHOD
-  artifact: 'recording.gif'
-  mimeType: 'image/gif'
+  artifact: 'recording.mp4'
+  mimeType: 'video/mp4'
+  codec: 'h264'
   width: number
   height: number
   fps: number
   logicalFrames: number
-  imageBlocks: number
+  frames: number
   durationMs: number
   bytes: number
   maxOutputBytes: number
@@ -197,13 +199,13 @@ export interface RecordingView {
   }>
   elapsedMs?: number
   output?: {
-    gif?: string
+    video?: string
     metadata?: string
     bytes?: number
     width?: number
     height?: number
     durationMs?: number
-    imageBlocks?: number
+    frames?: number
     attempts?: AdaptationAttempt[]
   }
   error?: { code: string; message: string }
@@ -213,18 +215,16 @@ export interface RecordingView {
 
 export interface RuntimePaths {
   ffmpeg: string
-  gifski: string
 }
 
 export interface EncoderCandidate {
   width: number
   height: number
-  quality: number
+  crf: number
 }
 
 export interface EncodeRequest {
   ffmpeg: string
-  gifski: string
   stagePath: string
   outputPath: string
   sourceWidth: number
@@ -244,7 +244,7 @@ export interface EncodeResult {
   width: number
   height: number
   durationMs: number
-  imageBlocks: number
+  frames: number
   attempts: AdaptationAttempt[]
 }
 

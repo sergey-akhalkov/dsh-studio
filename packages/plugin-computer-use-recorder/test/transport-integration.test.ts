@@ -42,7 +42,6 @@ function report(sessionId: string, rendererId: string, selector: string) {
 
 const savedEnvironment = {
   ffmpeg: process.env.DSH_RECORDER_FFMPEG,
-  gifski: process.env.DSH_RECORDER_GIFSKI,
 }
 
 function authorizationOf(request: {
@@ -65,10 +64,7 @@ interface RecorderTool {
 }
 
 afterEach(() => {
-  for (const [key, value] of [
-    ['DSH_RECORDER_FFMPEG', savedEnvironment.ffmpeg],
-    ['DSH_RECORDER_GIFSKI', savedEnvironment.gifski],
-  ] as const) {
+  for (const [key, value] of [['DSH_RECORDER_FFMPEG', savedEnvironment.ffmpeg]] as const) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
@@ -77,7 +73,6 @@ afterEach(() => {
 describe('recorder Host transport integration', () => {
   it('serves the authenticated report route on the real DSH WebServer and isolates session reports', async () => {
     process.env.DSH_RECORDER_FFMPEG = join(tmpdir(), 'recorder-missing-ffmpeg.exe')
-    process.env.DSH_RECORDER_GIFSKI = join(tmpdir(), 'recorder-missing-gifski.exe')
     const root = new Context()
     await root.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     const webServer = root.webServer

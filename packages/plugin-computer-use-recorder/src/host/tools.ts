@@ -64,7 +64,7 @@ export function createRecorderTool(manager: RecordingManager): ToolDefinition {
   return {
     name: TOOL_NAME,
     description:
-      'Record the visible Windows DSH Desktop window of the invoking session natively at the window pixel size as a GIF, including the DSH interface, preview and pointer/click drag feedback. Use status first to check eligibility, then start with a unique requestId, perform the demonstration in the same turn, and stop with the returned recordingId. No recording-consent dialog is shown. A visible, unobstructed, stable, streaming preview for the invoking session is required. Output defaults to native window size at 24 fps and at most 20,000,000 bytes; plugin settings may instead request a fixed width x height. There is no default duration cutoff, so record until stop. Saving does not authorize upload or PR changes.',
+      'Record the visible Windows DSH Desktop window of the invoking session natively at the window pixel size as an MP4/H.264 video, including the DSH interface, preview and pointer/click drag feedback. Use status first to check eligibility, then start with a unique requestId, perform the demonstration in the same turn, and stop with the returned recordingId. No recording-consent dialog is shown. A visible, unobstructed, stable, streaming preview for the invoking session is required. Output defaults to native window size at 24 fps and at most 20,000,000 bytes; plugin settings may instead request a fixed width x height. There is no default duration cutoff, so record until stop. The lossless capture.mkv is removed after a successful save. Saving does not authorize upload or PR changes.',
     parameters: {
       type: 'object',
       properties: {
@@ -97,7 +97,7 @@ export function createRecorderTool(manager: RecordingManager): ToolDefinition {
           type: 'integer',
           minimum: 65536,
           maximum: 20_000_000,
-          description: 'Optional lower GIF byte limit; cannot exceed 20,000,000.',
+          description: 'Optional lower MP4 byte limit; cannot exceed 20,000,000.',
         },
       },
       required: ['operation'],

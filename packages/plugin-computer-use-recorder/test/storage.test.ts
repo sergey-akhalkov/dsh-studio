@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -8,8 +8,10 @@ import {
   publishRecording,
   recordingPaths,
   recoverAbandonedStaging,
+  removeLosslessMaster,
   writeMetadata,
 } from '../src/host/storage.js'
+import { makeMp4 } from './mp4-fixture.js'
 
 describe('recording storage', () => {
   it('keeps staging under the workspace and refuses unsafe identifiers', async () => {
@@ -20,18 +22,19 @@ describe('recording storage', () => {
     expect(paths.stagingDir.startsWith(paths.recordingsRoot)).toBe(true)
     expect(paths.finalDir.startsWith(paths.recordingsRoot)).toBe(true)
     await prepareRecordingDirs(paths)
-    await writeFile(paths.gif, Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00'))
+    await writeFile(paths.video, makeMp4({ width: 2, height: 2, durationMs: 40 }))
     await writeMetadata(paths, {
-      schemaVersion: 1,
+      schemaVersion: 2,
       recordingId: id,
       captureMethod: 'wgc-dsh-window',
-      artifact: 'recording.gif',
-      mimeType: 'image/gif',
-      width: 1,
-      height: 1,
+      artifact: 'recording.mp4',
+      mimeType: 'video/mp4',
+      codec: 'h264',
+      width: 2,
+      height: 2,
       fps: 25,
       logicalFrames: 1,
-      imageBlocks: 1,
+      frames: 1,
       durationMs: 40,
       bytes: 13,
       maxOutputBytes: 20_000_000,
@@ -44,8 +47,8 @@ describe('recording storage', () => {
       dshVersion: 'test',
     })
     const final = await publishRecording(paths)
-    expect(final).toBe(join(paths.finalDir, 'recording.gif'))
-    expect((await readFile(final)).subarray(0, 3).toString()).toBe('GIF')
+    expect(final).toBe(join(paths.finalDir, 'recording.mp4'))
+    expect((await readFile(final)).subarray(4, 8).toString()).toBe('ftyp')
     expect(await discardStaging(paths)).toEqual([])
   })
 
@@ -54,11 +57,42 @@ describe('recording storage', () => {
     const id = '22222222-2222-4222-8222-222222222222'
     const paths = recordingPaths(workspace, id)
     await prepareRecordingDirs(paths)
-    await writeFile(paths.gif, Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00'))
+    await writeFile(paths.video, makeMp4({ width: 2, height: 2, durationMs: 40 }))
     await writeFile(paths.metadata, '{}')
     await publishRecording(paths)
     const next = recordingPaths(workspace, id)
     await expect(prepareRecordingDirs(next)).rejects.toThrow(/already exists/)
+  })
+
+  it('removes only the owned lossless master before publication and reports failure with its path', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-master-'))
+    const paths = recordingPaths(workspace, '12121212-1212-4212-8212-121212121212')
+    await prepareRecordingDirs(paths)
+    await writeFile(join(paths.stagingDir, 'capture.mkv'), Buffer.from('lossless'))
+    await writeFile(paths.video, makeMp4({ width: 2, height: 2, durationMs: 80 }))
+    await writeFile(join(workspace, 'unrelated.txt'), 'keep me')
+    await removeLosslessMaster(paths)
+    await expect(access(join(paths.stagingDir, 'capture.mkv'))).rejects.toThrow()
+    expect(await readFile(join(workspace, 'unrelated.txt'), 'utf8')).toBe('keep me')
+    expect((await readFile(paths.video)).subarray(4, 8).toString()).toBe('ftyp')
+
+    const locked = recordingPaths(workspace, '34343434-3434-4434-8434-343434343434')
+    await prepareRecordingDirs(locked)
+    await mkdir(join(locked.stagingDir, 'capture.mkv'))
+    await expect(removeLosslessMaster(locked)).rejects.toMatchObject({
+      code: 'master_cleanup_failed',
+      message: expect.stringContaining('capture.mkv'),
+    })
+  })
+
+  it('refuses to publish an MP4 without an ftyp box', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-ftyp-'))
+    const paths = recordingPaths(workspace, '56565656-5656-4656-8656-565656565656')
+    await prepareRecordingDirs(paths)
+    await writeFile(paths.video, makeMp4({ width: 2, height: 2, durationMs: 40, omitFtyp: true }))
+    await writeFile(paths.metadata, '{}')
+    await expect(publishRecording(paths)).rejects.toMatchObject({ code: 'invalid_mp4' })
+    await expect(access(paths.finalDir)).rejects.toThrow()
   })
 
   it('refuses a recordings root that is a symlink or junction', async () => {
