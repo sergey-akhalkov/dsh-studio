@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/mesh-core",
-  "version": "11.1.0-rc.5",
+  "version": "11.1.0-rc.6",
   "description": "Shared authenticated LAN mesh library for DSH cluster plugins",
   "license": "MIT",
   "type": "module",
