@@ -53,4 +53,33 @@ describe.skipIf(process.platform !== 'win32')('Windows process cleanup', () => {
       if (childPid > 0 && alive(childPid)) process.kill(childPid, 'SIGKILL')
     }
   })
+
+  it('aborts a running command and resolves only after the process exits', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'recorder-run-abort-'))
+    const pidFile = join(directory, 'run.pid')
+    const script = [
+      "const fs=require('node:fs')",
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))`,
+      'setInterval(()=>{},1000)',
+    ].join(';')
+    const runner = new NodeProcessRunner()
+    const controller = new AbortController()
+    const pending = runner.run(process.execPath, ['-e', script], {
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    })
+    let pid = 0
+    for (let attempt = 0; attempt < 100 && pid === 0; attempt += 1) {
+      try {
+        pid = Number(await readFile(pidFile, 'utf8'))
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+    }
+    expect(pid).toBeGreaterThan(0)
+    controller.abort()
+    const result = await pending
+    expect(result.code).toBeNull()
+    expect(alive(pid)).toBe(false)
+  })
 })

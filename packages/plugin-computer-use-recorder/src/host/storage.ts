@@ -229,6 +229,12 @@ export async function recoverAbandonedStaging(
   const workspace = resolve(workspaceInput)
   const root = join(workspace, '.dsh', 'design', 'recordings')
   const result: StagingRecoveryResult = { removed: [], preserved: [], errors: [] }
+  try {
+    await assertSafeParents(workspace, root)
+  } catch (error) {
+    result.errors.push(`${root}: ${error instanceof Error ? error.message : String(error)}`)
+    return result
+  }
   let entries: string[]
   try {
     entries = await readdir(root)

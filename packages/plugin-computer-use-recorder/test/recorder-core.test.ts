@@ -1,5 +1,5 @@
-import { access, mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { access, mkdir, mkdtemp, readFile, symlink, unlink, writeFile } from 'node:fs/promises'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
@@ -1126,6 +1126,220 @@ describe('RecordingManager lifecycle', () => {
         ),
       ),
     ).rejects.toThrow()
+  })
+
+  it('cancels finalization while stage inspection is running', async () => {
+    let inspectionStarted = false
+    let inspectionSettled = false
+    let inspectionSignal: AbortSignal | undefined
+    const run: ProcessRunner['run'] = async (_file, args, options) => {
+      if (args.includes('filter=gfxcapture')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+          timedOut: false,
+        }
+      }
+      if (args.includes('encoder=libx264')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'libx264 H.264 / AVC',
+          timedOut: false,
+        }
+      }
+      if (args.includes('muxer=mp4')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'Muxer mp4 MP4', timedOut: false }
+      }
+      if (args.some((arg) => arg.startsWith('blackdetect='))) {
+        inspectionStarted = true
+        inspectionSignal = options?.signal
+        await new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) resolve()
+          else options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        inspectionSettled = true
+        return { code: null, signal: null, stderr: '', timedOut: false }
+      }
+      return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
+    }
+    const harness = await makeHarness({ run })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'inspect-cancel' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !inspectionStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(inspectionStarted).toBe(true)
+    expect(inspectionSignal).toBeDefined()
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+    expect(inspectionSettled).toBe(true)
+    expect(inspectionSignal?.aborted).toBe(true)
+    expect((await stopping).state).toBe('cancelled')
+    await expect(
+      access(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.mp4',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
+  it('cancels every finalizing record before awaiting any of them on dispose', async () => {
+    let calls = 0
+    let firstStarted = false
+    let secondStarted = false
+    let firstSettled = false
+    let releaseSecond: (() => void) | undefined
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    const encoder: Encoder = {
+      async encode(request) {
+        const index = calls
+        calls += 1
+        if (index === 0) {
+          firstStarted = true
+          await new Promise<void>((resolve) => {
+            if (request.signal?.aborted) return resolve()
+            request.signal?.addEventListener('abort', () => resolve(), { once: true })
+          })
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          firstSettled = true
+          throw new Error('cancelled')
+        }
+        secondStarted = true
+        await secondGate
+        const mp4 = makeMp4({
+          width: request.outputWidth,
+          height: request.outputHeight,
+          durationMs: request.expectedDurationMs,
+        })
+        await writeFile(request.outputPath, mp4)
+        return {
+          bytes: mp4.length,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          durationMs: request.expectedDurationMs,
+          frames: 2,
+          attempts: [],
+        }
+      },
+    }
+    const harness = await makeHarness({ maxConcurrentRecordings: 2, encoder })
+    const secondReport: ClientReport = {
+      ...harness.report,
+      sessionId: 'session-2',
+      rendererId: 'renderer-2',
+      previews: harness.report.previews.map((preview) => ({
+        ...preview,
+        selector: 'preview-2',
+        label: 'Second · Window',
+      })),
+    }
+    const reports = harness.reports
+    reports.latest = (sessionId, _maxAgeMs, currentNow) => {
+      if (sessionId === 'session-1') return [{ report: harness.report, receivedAt: currentNow }]
+      if (sessionId === 'session-2') return [{ report: secondReport, receivedAt: currentNow }]
+      return []
+    }
+    const secondAgent = {
+      id: 'session-2',
+      session: { id: 'session-2', header: { cwd: harness.workspace } },
+    } as never
+    const first = await harness.manager.execute(
+      { operation: 'start', requestId: 'dispose-one' },
+      { agent: harness.agent },
+    )
+    const second = await harness.manager.execute(
+      { operation: 'start', requestId: 'dispose-two' },
+      { agent: secondAgent },
+    )
+    const firstStop = harness.manager.execute(
+      { operation: 'stop', recordingId: first.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !firstStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const secondStop = harness.manager.execute(
+      { operation: 'stop', recordingId: second.recordingId },
+      { agent: secondAgent },
+    )
+    for (let attempt = 0; attempt < 100 && !secondStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(firstStarted && secondStarted).toBe(true)
+    const disposing = harness.manager.dispose()
+    releaseSecond?.()
+    await disposing
+    expect(firstSettled).toBe(true)
+    expect((await firstStop).state).toBe('cancelled')
+    expect((await secondStop).state).toBe('cancelled')
+    for (const recording of [first, second]) {
+      await expect(
+        access(
+          join(
+            harness.workspace,
+            '.dsh',
+            'design',
+            'recordings',
+            recording.recordingId!,
+            'recording.mp4',
+          ),
+        ),
+      ).rejects.toThrow()
+    }
+  })
+
+  it('refuses a redirected workspace before abandoned-staging recovery can delete outside data', async () => {
+    const harness = await makeHarness()
+    const outside = await mkdtemp(join(tmpdir(), 'recorder-recovery-outside-'))
+    const deadId = 'abababab-abab-4bab-8bab-abababababab'
+    const staging = join(outside, 'design', 'recordings', `.${deadId}.staging`)
+    await mkdir(staging, { recursive: true })
+    const marker = join(staging, '.owner.json')
+    await writeFile(
+      marker,
+      JSON.stringify({
+        schemaVersion: 1,
+        recordingId: deadId,
+        pid: 999999,
+        hostname: hostname(),
+      }),
+    )
+    await symlink(
+      outside,
+      join(harness.workspace, '.dsh'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'redirected' },
+        {
+          agent: harness.agent,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'unsafe_output' })
+    expect(await readFile(marker, 'utf8')).toContain(deadId)
+    await expect(access(staging)).resolves.toBeUndefined()
   })
 
   it('evicts terminal results after the retention window while preserving active records', async () => {

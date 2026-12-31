@@ -332,15 +332,21 @@ export class RecordingManager {
       throw new RecorderError('access_denied', 'Recording is unknown or owned by another session.')
     if (record.state === 'saved') return this.#view(record)
     if (record.state === 'cancelled' || record.state === 'failed') return this.#view(record)
-    await this.#cancelRecord(record)
+    this.#requestCancel(record)
+    await this.#awaitCancel(record)
     this.#prune(this.#now())
     return this.#view(record)
   }
 
-  async #cancelRecord(record: RecordingRecord): Promise<void> {
+  #requestCancel(record: RecordingRecord): boolean {
+    if (record.state === 'saved') return false
     record.state = 'cancelled'
     record.finalizeAbort?.abort()
     if (record.monitor) clearInterval(record.monitor)
+    return true
+  }
+
+  async #awaitCancel(record: RecordingRecord): Promise<void> {
     const pending = record.stopPromise
     await this.#stopCapture(record)
     if (pending) await pending.catch(() => undefined)
@@ -410,7 +416,10 @@ export class RecordingManager {
         record.runtime.ffmpeg,
         stage,
         record.config.frameRate,
+        abort.signal,
       )
+      if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted)
+        return await this.#discardCancelled(record)
       if (inspection.allBlack) {
         throw new RecorderError(
           'capture_invalid',
@@ -856,16 +865,20 @@ export class RecordingManager {
   }
 
   async cancelSession(sessionId: string): Promise<void> {
+    const records: RecordingRecord[] = []
     for (const record of this.#active()) {
       if (record.sessionId !== sessionId && record.ownerId !== sessionId) continue
-      await this.#cancelRecord(record)
+      if (this.#requestCancel(record)) records.push(record)
     }
+    await Promise.all(records.map((record) => this.#awaitCancel(record)))
   }
 
   async dispose(): Promise<void> {
     this.#disposed = true
+    const records: RecordingRecord[] = []
     for (const record of this.#active()) {
-      await this.#cancelRecord(record)
+      if (this.#requestCancel(record)) records.push(record)
     }
+    await Promise.all(records.map((record) => this.#awaitCancel(record)))
   }
 }

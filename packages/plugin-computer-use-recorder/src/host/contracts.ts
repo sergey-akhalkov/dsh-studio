@@ -279,7 +279,7 @@ export interface ProcessRunner {
   run(
     file: string,
     args: string[],
-    options?: { cwd?: string; timeoutMs?: number },
+    options?: { cwd?: string; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<ProcessResult>
 }
 

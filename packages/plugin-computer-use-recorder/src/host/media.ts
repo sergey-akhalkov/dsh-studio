@@ -167,13 +167,19 @@ export function parseBlackIntervals(stderr: string): Array<{ startMs: number; en
 
 export async function inspectStage(
   runner: {
-    run(file: string, args: string[], options?: { timeoutMs?: number }): Promise<{ stderr: string }>
+    run(
+      file: string,
+      args: string[],
+      options?: { timeoutMs?: number; signal?: AbortSignal },
+    ): Promise<{ stderr: string }>
   },
   ffmpeg: string,
   stagePath: string,
   fps: number = OUTPUT_FPS,
+  signal?: AbortSignal,
 ): Promise<StageInspection> {
   const frameMs = frameDurationMs(fps)
+  if (signal?.aborted) return { trimStartMs: 0, allBlack: false }
   let stderr: string
   try {
     const result = await runner.run(
@@ -189,12 +195,13 @@ export async function inspectStage(
         'null',
         '-',
       ],
-      { timeoutMs: 30_000 },
+      { timeoutMs: 30_000, signal },
     )
     stderr = result.stderr
   } catch {
     return { trimStartMs: 0, allBlack: false }
   }
+  if (signal?.aborted) return { trimStartMs: 0, allBlack: false }
   const durationMs = parseFfmpegDurationMs(stderr)
   const leading = parseBlackIntervals(stderr).find((item) => item.startMs <= 20)
   if (!leading || leading.endMs <= 0) return { durationMs, trimStartMs: 0, allBlack: false }
@@ -434,7 +441,7 @@ export class DecoderDiagnosticScanner {
   }
 }
 
-function runProcess(
+export function runProcess(
   file: string,
   args: string[],
   timeoutMs: number,
@@ -456,6 +463,7 @@ function runProcess(
     let stderrLength = 0
     const scanner = new DecoderDiagnosticScanner()
     let settled = false
+    let stopped = false
     let abortListener: (() => void) | undefined
     const finish = (code: number | null): void => {
       if (settled) return
@@ -468,13 +476,14 @@ function runProcess(
       resolve({ code, stderr, stdout: stdout.slice(-64 * 1024), diagnostic: scanner.found })
     }
     abortListener = () => {
+      stopped = true
       child.kill()
     }
     signal?.addEventListener('abort', abortListener, { once: true })
     const timer = setTimeout(
       () => {
+        stopped = true
         child.kill()
-        finish(null)
       },
       Math.max(1, timeoutMs),
     )
@@ -491,10 +500,10 @@ function runProcess(
       scanner.push(text)
     })
     child.once('error', (error) => {
+      stopped = true
       stderrHead += `\n${error.message}`
-      finish(null)
     })
-    child.once('close', (code) => finish(signal?.aborted ? null : code))
+    child.once('close', (code) => finish(stopped ? null : code))
   })
 }
 
