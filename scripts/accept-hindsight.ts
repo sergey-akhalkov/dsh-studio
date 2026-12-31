@@ -2575,13 +2575,7 @@ async function runClusterPipeline(
         context: 'acceptance webhook delivery',
       },
     ])
-    const deliveredOld = await waitForAsync(
-      async () => sink.requests.length > beforeOld,
-      90_000,
-      500,
-    )
-    if (!deliveredOld) throw new Error('old webhook delivery did not reach the local sink')
-    const oldRequest = sink.requests.slice(beforeOld).find((request) =>
+    const oldMatches = (request: SinkRequest): boolean =>
       hookMatches(
         request,
         oldPath,
@@ -2591,8 +2585,14 @@ async function runClusterPipeline(
           header: { name: 'x-acceptance-header', value: oldAuth },
         },
         oldSecret,
-      ),
+      )
+    const deliveredOld = await waitForAsync(
+      async () => sink.requests.slice(beforeOld).some(oldMatches),
+      90_000,
+      500,
     )
+    if (!deliveredOld) throw new Error('old webhook delivery did not reach the local sink')
+    const oldRequest = sink.requests.slice(beforeOld).find(oldMatches)
     if (oldRequest === undefined) {
       throw new Error(
         'old webhook delivery did not carry the expected signature, header and URL values',
@@ -2619,17 +2619,15 @@ async function runClusterPipeline(
         context: 'acceptance webhook delivery',
       },
     ])
+    const newMatches = (request: SinkRequest): boolean =>
+      hookMatches(request, newPath, newQuery, { authorization: newAuth }, newSecret)
     const deliveredNew = await waitForAsync(
-      async () => sink.requests.length > beforeNew,
+      async () => sink.requests.slice(beforeNew).some(newMatches),
       90_000,
       500,
     )
     if (!deliveredNew) throw new Error('rotated webhook delivery did not reach the local sink')
-    const newRequest = sink.requests
-      .slice(beforeNew)
-      .find((request) =>
-        hookMatches(request, newPath, newQuery, { authorization: newAuth }, newSecret),
-      )
+    const newRequest = sink.requests.slice(beforeNew).find(newMatches)
     if (newRequest === undefined) {
       throw new Error(
         'rotated webhook delivery did not carry the expected signature, header and URL values',
