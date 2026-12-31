@@ -51,10 +51,10 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 
    Alternative considered: keep an owner trailer bypass for RC. Rejected because RC now means fully verified candidate.
 
-4. **Workflow publishes prerelease status and skips closeout for prereleases.** `scripts/check-automated-release.ts` emits a `channel` output alongside `version` (classifier-derived), and the manual release path continues to publish a valid version-changing commit. `.github/workflows/release.yml`:
+4. **Workflow publishes prerelease status and skips closeout for prereleases.** `scripts/check-automated-release.ts` and `scripts/release-recover.ts` emit the same classifier-derived `channel` output alongside `version`, so the gate exposes one channel for both normal pushes and verified recovery dispatches. The manual release path continues to publish a valid version-changing commit; recovery stays stable-only because prerelease recovery is out of scope. `.github/workflows/release.yml`:
    - the versions job classifies the alpha test policy; affected Vitest is skipped only for alpha;
    - the release job passes `--prerelease` for alpha and RC, and uses the normal latest-eligible path for stable, including the existing generated-notes and v2.0.0 paths;
-   - the `close-issues` job runs only when `gate` reports a stable channel; alpha and RC write no closeout comment and no closeout status.
+   - the `close-issues` job runs only when `gate` reports a stable channel; alpha and RC write no closeout comment and no closeout status; a recovered stable `publish`, `release` or `close-issues` dispatch retains stable channel and the existing idempotent closeout behavior.
 
    Automated `Backlog-Release` trailers, `release-commit.ts`, `release-notes.ts` and `release-recover.ts` remain stable-only. Alpha/RC use the manual `release:prepare` version-bump path already used by `rc139`/`rc141`. Workflow tests cover output wiring, prerelease flag, skipped closeout and the unchanged stable path.
 
@@ -82,6 +82,7 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 - [Workflow closeout status on skipped jobs] → close-issues job is conditionally skipped for prerelease; test that no `dsh-studio/closeout` status is recorded.
 - [Installer fixture drift] → update `scripts/validate-installer.ts` prerelease cases and run the validator.
 - [Branch protection or GitHub environment rules unknown] → direct release-commit push to `main` is the existing documented assumption; no protection settings are changed by this plan.
+- [Recovery dispatch has no channel] → `release-recover.ts` emits `channel=stable` for the stable-only recovery path and tests cover each resume stage.
 
 ## Migration Plan
 
@@ -96,4 +97,5 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 - Static and generated checks: `pnpm gen`, `pnpm build`, `pnpm gen:check`, `pnpm validate:repo`.
 - Installer validator: `pnpm validate:installer` for default stable selection and explicit prerelease pin.
 - Behavior scenarios: alpha with blocked acceptance passes; RC/stable with blocked acceptance fail; alpha skips affected Vitest and RC/stable run it; stable requires same-base RC; prerelease GitHub Release is marked prerelease; alpha/RC close no issues; installer default chooses stable.
+- Stable recovery scenarios: `workflow_dispatch` for `publish`, `release` and `close-issues` emits `channel=stable` and still closes eligible issues once.
 - Stable promotion scenarios: missing or different RC refused; changed product source refused; changed DSH pin refused; metadata-only stable bump accepted; every transition-table row accepted or refused as specified.

@@ -145,7 +145,7 @@ Alpha and RC releases SHALL be published as prereleases and MUST NOT be marked l
 
 ### Requirement: CI-owned issue closure
 
-The existing CI `close-issues` job SHALL own automated issue closure only after a stable `X.Y.Z` publication and confirmation of its GitHub Release. Alpha and RC releases MUST NOT close issues, post closeout comments, or record closeout completion. It SHALL close eligible open issues as completed, preserve comment-marker idempotency, skip closed, `wontfix`, and `invalid` issues, and verify its own outcome.
+The existing CI `close-issues` job SHALL own automated issue closure only after a stable `X.Y.Z` publication and confirmation of its GitHub Release, including a verified stable recovery dispatch. Alpha and RC releases MUST NOT close issues, post closeout comments, or record closeout completion. It SHALL close eligible open issues as completed, preserve comment-marker idempotency, skip closed, `wontfix`, and `invalid` issues, and verify its own outcome.
 
 #### Scenario: Successful release closeout
 
@@ -156,6 +156,11 @@ The existing CI `close-issues` job SHALL own automated issue closure only after 
 
 - **WHEN** an alpha or RC release is published with eligible open issues
 - **THEN** CI closes no issue, posts no closeout comment, and records no completed closeout for it
+
+#### Scenario: Stable recovery retains closeout
+
+- **WHEN** a verified stable recovery dispatch resumes `publish`, `release`, or `close-issues`
+- **THEN** the gate exposes the stable channel and eligible issues are closed idempotently once
 
 #### Scenario: Publication fails
 
