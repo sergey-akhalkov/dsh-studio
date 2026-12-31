@@ -996,15 +996,20 @@ window.__ModuleLoader__.load({
     }
     function apply(ctx) {
       ctx.effect?.(() => ctx.locale.register(NS, { en: EN, ru: RU }), "session tools: dictionaries");
-      const remote = ctx.get?.("remote");
-      const sessions = ctx.get?.("sessions");
-      const uiSession = ctx.get?.("uiSession");
-      if (typeof remote?.$on === "function" && typeof sessions?.scopeOf === "function" && typeof uiSession?.registerPendingInteraction === "function") {
-        const publish = uiSession.registerPendingInteraction(() => 1);
-        remote.$on("user-questions/request", function(request, next) {
-          return answerOwnerConsent(sessions, this, request, next, publish);
-        });
-      }
+      const registerOwnerConsent = (scope) => {
+        const remote = scope.get?.("remote");
+        const sessions = scope.get?.("sessions");
+        const uiSession = scope.get?.("uiSession");
+        if (typeof remote?.$on === "function" && typeof sessions?.scopeOf === "function" && typeof uiSession?.registerPendingInteraction === "function") {
+          const publish = uiSession.registerPendingInteraction(() => 1);
+          remote.$on("user-questions/request", function(request, next) {
+            return answerOwnerConsent(sessions, this, request, next, publish);
+          });
+        }
+      };
+      if (typeof ctx.inject === "function")
+        ctx.inject(["remote", "sessions", "uiSession"], registerOwnerConsent);
+      else registerOwnerConsent(ctx);
       const resolveWorkspaceNavigation = () => {
         const workspace = typeof ctx.get === "function" ? ctx.get("uiWorkspace") : void 0;
         if (typeof workspace !== "object" || workspace === null) return void 0;
@@ -1018,8 +1023,8 @@ window.__ModuleLoader__.load({
         };
       };
       const resolveSessionTitle = (targetSessionId) => {
-        const sessions2 = typeof ctx.get === "function" ? ctx.get("sessions") : void 0;
-        const list = sessions2?.list;
+        const sessions = typeof ctx.get === "function" ? ctx.get("sessions") : void 0;
+        const list = sessions?.list;
         const title = list?.getSnapshot?.()?.byId?.[targetSessionId]?.title;
         return typeof title === "string" && title.trim() !== "" ? title : void 0;
       };

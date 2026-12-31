@@ -128,17 +128,22 @@ function loadClient(): LoaderRegistration {
   return registration
 }
 
-function applyClient(services?: Record<string, unknown>): {
+function applyClient(
+  services?: Record<string, unknown>,
+  options?: { readonly deferInject?: boolean },
+): {
   readonly module: ClientModule
   readonly slots: SlotRegistration[]
   readonly dictionaries: Record<string, Record<string, string>>
   readonly injected: string[]
+  readonly pendingInject: readonly (() => void)[]
 } {
   const registration = loadClient()
   const module = registration.factory(() => ({}))
   const slots: SlotRegistration[] = []
   const dictionaries: Record<string, Record<string, string>> = {}
   const injected: string[] = []
+  const pendingInject: Array<() => void> = []
   const ctx = {
     get(name: string) {
       return services?.[name]
@@ -174,8 +179,13 @@ function applyClient(services?: Record<string, unknown>): {
       },
     },
   }
-  module.apply?.(ctx)
-  return { module, slots, dictionaries, injected }
+  const inject = (_services: readonly string[], callback: (scope: typeof ctx) => void) => {
+    const run = () => callback(ctx)
+    if (options?.deferInject === true) pendingInject.push(run)
+    else run()
+  }
+  module.apply?.({ ...ctx, inject })
+  return { module, slots, dictionaries, injected, pendingInject }
 }
 
 const ownerConsentQuestion = {
@@ -203,7 +213,7 @@ type OwnerConsentListener = (
   next: () => Promise<unknown>,
 ) => unknown
 
-function setupOwnerConsentFallback() {
+function setupOwnerConsentFallback(options?: { readonly deferInject?: boolean }) {
   const owner = {}
   const published = new Map<
     string,
@@ -238,8 +248,8 @@ function setupOwnerConsentFallback() {
       }
     },
   }
-  const { module } = applyClient({ remote, sessions, uiSession })
-  return { module, owner, published, getListener: () => listener }
+  const { module, pendingInject } = applyClient({ remote, sessions, uiSession }, options)
+  return { module, owner, published, pendingInject, getListener: () => listener }
 }
 
 async function flush(): Promise<void> {
@@ -304,6 +314,14 @@ describe('owner consent Client registration', () => {
     expect(next).not.toHaveBeenCalled()
     expect(published.size).toBe(0)
     expect(entry?.pending.snapshot()).toMatchObject({ channel: 'none', closed: false })
+  })
+
+  it('subscribes to owner consent only after the injected remote services are ready', () => {
+    const { getListener, pendingInject } = setupOwnerConsentFallback({ deferInject: true })
+    expect(getListener()).toBeUndefined()
+    expect(pendingInject).toHaveLength(1)
+    pendingInject[0]?.()
+    expect(getListener()).toBeTypeOf('function')
   })
 
   it('delegates foreign owner questions and removes a cancelled owner consent', async () => {

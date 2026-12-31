@@ -89,6 +89,10 @@ interface ClientSlotOptions {
 interface ClientContext {
   readonly effect?: (callback: () => () => void, label?: string) => unknown
   readonly get?: (name: string) => unknown
+  readonly inject?: (
+    services: readonly string[],
+    callback: (scope: ClientContext) => void,
+  ) => unknown
   readonly locale: {
     register(
       namespace: string,
@@ -1323,20 +1327,25 @@ export function OwnerAccessDock({
 
 export function apply(ctx: ClientContext): void {
   ctx.effect?.(() => ctx.locale.register(NS, { en: EN, ru: RU }), 'session tools: dictionaries')
-  const remote = ctx.get?.('remote') as OwnerConsentRemote | undefined
-  const sessions = ctx.get?.('sessions') as OwnerConsentSessions | undefined
-  const uiSession = ctx.get?.('uiSession') as OwnerConsentUiSession | undefined
-  // DSH's built-in question listener can disappear after client hot reloads; keep owner consent reachable.
-  if (
-    typeof remote?.$on === 'function' &&
-    typeof sessions?.scopeOf === 'function' &&
-    typeof uiSession?.registerPendingInteraction === 'function'
-  ) {
-    const publish = uiSession.registerPendingInteraction(() => 1)
-    remote.$on('user-questions/request', function (request, next) {
-      return answerOwnerConsent(sessions, this, request, next, publish)
-    })
+  const registerOwnerConsent = (scope: ClientContext): void => {
+    const remote = scope.get?.('remote') as OwnerConsentRemote | undefined
+    const sessions = scope.get?.('sessions') as OwnerConsentSessions | undefined
+    const uiSession = scope.get?.('uiSession') as OwnerConsentUiSession | undefined
+    // DSH's built-in question listener can disappear after client hot reloads; keep owner consent reachable.
+    if (
+      typeof remote?.$on === 'function' &&
+      typeof sessions?.scopeOf === 'function' &&
+      typeof uiSession?.registerPendingInteraction === 'function'
+    ) {
+      const publish = uiSession.registerPendingInteraction(() => 1)
+      remote.$on('user-questions/request', function (request, next) {
+        return answerOwnerConsent(sessions, this, request, next, publish)
+      })
+    }
   }
+  if (typeof ctx.inject === 'function')
+    ctx.inject(['remote', 'sessions', 'uiSession'], registerOwnerConsent)
+  else registerOwnerConsent(ctx)
   const resolveWorkspaceNavigation = ():
     | { openSession: (sessionId: string) => void }
     | undefined => {
