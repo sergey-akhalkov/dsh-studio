@@ -573,24 +573,38 @@ export class HindsightHostController {
     remoteUrl?: string,
   ): Promise<string | undefined> {
     if (kind === 'llm') {
+      let ownKey: string | undefined
       try {
         const credentials = this.credentialsService()
         if (typeof credentials?.resolve === 'function') {
           const resolved = await credentials.resolve(HINDSIGHT_LLM_CREDENTIAL_REF)
-          if (typeof resolved === 'string' && resolved !== '') return resolved
+          if (typeof resolved === 'string' && resolved !== '') ownKey = resolved
           if (
+            ownKey === undefined &&
             typeof resolved === 'object' &&
             resolved !== null &&
             typeof resolved.value === 'string' &&
             resolved.value !== ''
           ) {
-            return resolved.value
+            ownKey = resolved.value
           }
         }
-        if (typeof credentials?.get === 'function') {
+        if (ownKey === undefined && typeof credentials?.get === 'function') {
           const value = await credentials.get(HINDSIGHT_LLM_CREDENTIAL_REF)
-          if (typeof value === 'string' && value !== '') return value
+          if (typeof value === 'string' && value !== '') ownKey = value
         }
+        if (ownKey !== undefined) return ownKey
+      } catch {
+        // Fall through to delivered secret storage.
+      }
+      try {
+        const delivered = await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.llmApiKey)
+        if (typeof delivered === 'string' && delivered !== '') return delivered
+      } catch {
+        // Fall through to the shared DSH DeepSeek key.
+      }
+      try {
+        const credentials = this.credentialsService()
         // Reuse the DeepSeek key that Settings -> Models already configured for DSH.
         if (typeof credentials?.resolve === 'function') {
           const resolved = await credentials.resolve('DEEPSEEK_API_KEY')
@@ -609,13 +623,9 @@ export class HindsightHostController {
           if (typeof value === 'string' && value !== '') return value
         }
       } catch {
-        // Fall through to delivered secret storage.
+        // No shared DSH DeepSeek key is readable.
       }
-      try {
-        return await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.llmApiKey)
-      } catch {
-        return undefined
-      }
+      return undefined
     }
     try {
       const delivered = await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.gitAccessToken)
@@ -2116,6 +2126,13 @@ export class HindsightHostController {
       secretValues: this.secretValueReader,
       localGitAccess: async (remoteOverride) =>
         await this.probeLocalGitAccess(undefined, false, remoteOverride),
+      localLlmAccess: async () => {
+        const status = await this.credentialStore.status('llm')
+        return {
+          configured: status.configured,
+          source: status.source === 'dsh-deepseek' ? 'dsh-deepseek' : 'local',
+        }
+      },
       runtimeReady: () => this.clusterMemoryServing(),
       repositoryReady: async () => ({ ok: this.clusterMemoryServing() }),
     })

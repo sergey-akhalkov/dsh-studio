@@ -105,11 +105,16 @@ export interface LocalGitAccess {
   readonly source: 'helper' | 'ssh' | 'local' | 'none'
 }
 
+export interface LocalLlmAccess {
+  readonly configured: boolean
+  readonly source: 'dsh-deepseek' | 'local'
+}
+
 export interface HindsightCredentialStatus {
   readonly configured: boolean
   readonly required: boolean
   readonly secretId: string
-  readonly source: 'cluster' | 'local-helper' | 'missing'
+  readonly source: 'cluster' | 'local-helper' | 'dsh-deepseek' | 'local' | 'missing'
   readonly revision?: number
   readonly digest?: string
   readonly state: 'ready' | 'missing' | 'non-exportable'
@@ -161,6 +166,7 @@ export interface HindsightClusterSettingsOptions {
     readonly url: string
     readonly branch: string
   }) => Promise<LocalGitAccess> | LocalGitAccess
+  readonly localLlmAccess?: () => Promise<LocalLlmAccess> | LocalLlmAccess
   readonly runtimeReady?: () => Promise<boolean> | boolean
   readonly repositoryReady?: () => Promise<
     { readonly ok: boolean; readonly reason?: string } | boolean
@@ -419,6 +425,19 @@ export class HindsightClusterSettings {
     }
     const entryMap = new Map(readiness.entries.map((entry) => [entry.secretId, entry]))
     const llm = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.llmApiKey)
+    let llmStatus = llm
+    if (!llm.configured) {
+      const localLlm = await this.options.localLlmAccess?.()
+      if (localLlm?.configured === true) {
+        llmStatus = {
+          configured: true,
+          required: true,
+          secretId: HINDSIGHT_SECRET_IDS.llmApiKey,
+          source: localLlm.source,
+          state: 'ready',
+        }
+      }
+    }
     const git = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.gitAccessToken)
     let gitStatus = git
     if (!git.configured) {
@@ -492,7 +511,7 @@ export class HindsightClusterSettings {
         : true
     const missing: string[] = []
     if (!settingsReady) missing.push('settings')
-    if (!llm.configured) missing.push('llm')
+    if (!llmStatus.configured) missing.push('llm')
     if (!gitStatus.configured) missing.push('git')
     if (!runtimeReady) missing.push('runtime')
     if (!repositoryReady) missing.push('repository')
@@ -500,7 +519,7 @@ export class HindsightClusterSettings {
     const coreReady =
       !revoked &&
       settingsReady &&
-      llm.configured &&
+      llmStatus.configured &&
       gitStatus.configured &&
       runtimeReady &&
       repositoryReady
@@ -511,14 +530,14 @@ export class HindsightClusterSettings {
       settings: settingsView.settings,
       settingsRevision: settingsView.revision,
       settingsInitialized: settingsView.initialized,
-      credentials: { llm, git: gitStatus },
+      credentials: { llm: llmStatus, git: gitStatus },
       webhookDeliveries,
       webhookDiagnostics,
       retainedWebhookRefs,
       unreferencedWebhookRefs,
       required: {
         settings: settingsReady,
-        llm: llm.configured,
+        llm: llmStatus.configured,
         git: gitStatus.configured,
         runtime: runtimeReady,
         repository: repositoryReady,

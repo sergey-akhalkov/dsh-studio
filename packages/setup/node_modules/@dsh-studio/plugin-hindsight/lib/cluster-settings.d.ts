@@ -69,11 +69,15 @@ export interface LocalGitAccess {
     readonly configured: boolean;
     readonly source: 'helper' | 'ssh' | 'local' | 'none';
 }
+export interface LocalLlmAccess {
+    readonly configured: boolean;
+    readonly source: 'dsh-deepseek' | 'local';
+}
 export interface HindsightCredentialStatus {
     readonly configured: boolean;
     readonly required: boolean;
     readonly secretId: string;
-    readonly source: 'cluster' | 'local-helper' | 'missing';
+    readonly source: 'cluster' | 'local-helper' | 'dsh-deepseek' | 'local' | 'missing';
     readonly revision?: number;
     readonly digest?: string;
     readonly state: 'ready' | 'missing' | 'non-exportable';
@@ -121,6 +125,7 @@ export interface HindsightClusterSettingsOptions {
         readonly url: string;
         readonly branch: string;
     }) => Promise<LocalGitAccess> | LocalGitAccess;
+    readonly localLlmAccess?: () => Promise<LocalLlmAccess> | LocalLlmAccess;
     readonly runtimeReady?: () => Promise<boolean> | boolean;
     readonly repositoryReady?: () => Promise<{
         readonly ok: boolean;

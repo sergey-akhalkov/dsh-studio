@@ -699,12 +699,17 @@ After fetch, if a local unpublished generation wins conflict against remote, the
 
 ### Requirement: Cluster-wide settings and credentials
 
-Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL be configured once per cluster and delivered to new nodes via cluster plugin settings. Exportable Git/LLM credentials and webhook sidecar entries MUST travel through the separate secret channel into each node's protected store; no secret enters Raft, Git, logs, or configs. Required settings, credentials, runtime, and verified repository readiness gate readiness; missing webhook secrets only disable webhooks.
+Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL be configured once per cluster and delivered to new nodes via cluster plugin settings. Exportable Git/LLM credentials and webhook sidecar entries MUST travel through the separate secret channel into each node's protected store; no secret enters Raft, Git, logs, or configs. When no dedicated Hindsight credential is available, a node MAY satisfy LLM readiness with the DEEPSEEK_API_KEY already configured in DSH Settings and Git readiness with a verified local Git helper/SSH or the token already configured in the GitHub CLI for the matching host or OneDev CLI for the configured OneDev origin; such node-local sources are not replicated. Required settings, credentials, runtime, and verified repository readiness gate readiness; missing webhook secrets only disable webhooks.
 
 #### Scenario: New PC inherits Hindsight configuration
 
 - **WHEN** a new PC joins a configured cluster
 - **THEN** it receives current Hindsight settings, exportable LLM/Git credentials, and matching webhook delivery sidecar entries without manual retyping
+
+#### Scenario: Existing node-local credentials are reused
+
+- **WHEN** a node has no dedicated Hindsight LLM or Git credential but has the DSH DEEPSEEK_API_KEY configured and the backup remote is reachable through a local Git helper/SSH or the matching GitHub CLI or OneDev CLI token
+- **THEN** the node uses those node-local credentials without asking the owner to retype them, and they are not replicated through the secret channel
 
 #### Scenario: Secret update propagates
 

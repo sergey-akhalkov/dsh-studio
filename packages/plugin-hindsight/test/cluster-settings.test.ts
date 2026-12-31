@@ -11,6 +11,7 @@ import {
   type HindsightSecretValueReader,
   type HindsightWebhookReference,
   type LocalGitAccess,
+  type LocalLlmAccess,
   type PluginSecretDescriptorLike,
   type PluginSecretReadinessLike,
 } from '../lib/index.js'
@@ -213,6 +214,7 @@ function makeNode(
     nodeId?: string
     isRevoked?: () => boolean
     localGitAccess?: () => LocalGitAccess
+    localLlmAccess?: () => LocalLlmAccess
     runtimeReady?: () => boolean
     repositoryReady?: () => Promise<{ ok: boolean }>
   } = {},
@@ -231,6 +233,7 @@ function makeNode(
     repositoryReady: options.repositoryReady ?? (async () => ({ ok: true })),
     ...(options.isRevoked === undefined ? {} : { isRevoked: options.isRevoked }),
     ...(options.localGitAccess === undefined ? {} : { localGitAccess: options.localGitAccess }),
+    ...(options.localLlmAccess === undefined ? {} : { localLlmAccess: options.localLlmAccess }),
     statePath: join(root, options.nodeId ?? 'pc-2', 'settings.json'),
   })
   return { coordinator, secrets }
@@ -419,6 +422,29 @@ describe('replicated Hindsight settings and secret readiness', () => {
     expect(freshSnapshot.credentials.git.configured).toBe(false)
     expect(freshSnapshot.required.missing).toContain('git')
     expect(freshSnapshot.required.coreReady).toBe(false)
+  })
+
+  it('accepts the shared DSH DeepSeek key as node-local LLM readiness', async () => {
+    const root = tempDir()
+    const hub = new SecretHub()
+    const cluster = initialCluster()
+    const owner = makeNode(root, hub, cluster, { nodeId: 'pc-1' })
+    await owner.coordinator.publishCredential('git', 'synthetic-git')
+    const localNode = makeNode(root, hub, cluster, {
+      nodeId: 'pc-local-llm',
+      localLlmAccess: () => ({ configured: true, source: 'dsh-deepseek' }),
+    })
+    const localSnapshot = await localNode.coordinator.evaluate()
+    expect(localSnapshot.credentials.llm).toMatchObject({
+      configured: true,
+      source: 'dsh-deepseek',
+      state: 'ready',
+    })
+    expect(localSnapshot.required).toMatchObject({ coreReady: true, missing: [] })
+    const freshNode = makeNode(root, hub, cluster, { nodeId: 'pc-fresh' })
+    const freshSnapshot = await freshNode.coordinator.evaluate()
+    expect(freshSnapshot.credentials.llm.configured).toBe(false)
+    expect(freshSnapshot.required.missing).toContain('llm')
   })
 
   it('stops new secret revisions and readiness on a revoked node', async () => {

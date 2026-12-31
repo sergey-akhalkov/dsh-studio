@@ -234,6 +234,19 @@ export class HindsightClusterSettings {
         }
         const entryMap = new Map(readiness.entries.map((entry) => [entry.secretId, entry]));
         const llm = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.llmApiKey);
+        let llmStatus = llm;
+        if (!llm.configured) {
+            const localLlm = await this.options.localLlmAccess?.();
+            if (localLlm?.configured === true) {
+                llmStatus = {
+                    configured: true,
+                    required: true,
+                    secretId: HINDSIGHT_SECRET_IDS.llmApiKey,
+                    source: localLlm.source,
+                    state: 'ready',
+                };
+            }
+        }
         const git = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.gitAccessToken);
         let gitStatus = git;
         if (!git.configured) {
@@ -305,7 +318,7 @@ export class HindsightClusterSettings {
         const missing = [];
         if (!settingsReady)
             missing.push('settings');
-        if (!llm.configured)
+        if (!llmStatus.configured)
             missing.push('llm');
         if (!gitStatus.configured)
             missing.push('git');
@@ -317,7 +330,7 @@ export class HindsightClusterSettings {
             missing.push('node-revoked');
         const coreReady = !revoked &&
             settingsReady &&
-            llm.configured &&
+            llmStatus.configured &&
             gitStatus.configured &&
             runtimeReady &&
             repositoryReady;
@@ -327,14 +340,14 @@ export class HindsightClusterSettings {
             settings: settingsView.settings,
             settingsRevision: settingsView.revision,
             settingsInitialized: settingsView.initialized,
-            credentials: { llm, git: gitStatus },
+            credentials: { llm: llmStatus, git: gitStatus },
             webhookDeliveries,
             webhookDiagnostics,
             retainedWebhookRefs,
             unreferencedWebhookRefs,
             required: {
                 settings: settingsReady,
-                llm: llm.configured,
+                llm: llmStatus.configured,
                 git: gitStatus.configured,
                 runtime: runtimeReady,
                 repository: repositoryReady,
