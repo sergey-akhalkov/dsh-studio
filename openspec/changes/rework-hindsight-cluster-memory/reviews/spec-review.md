@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: FINDINGS (round 13); round 12 PASS is historical only
-- **Reviewer**: pending round 13 reviewer (latest recorded round: `spec-reviewer-r12`)
-- **Session**: pending round 13 reviewer
-- **Latest verdict**: round 12 PASS historical; round 13 review pending after task 2.19 plan amendment
-- **Reviewed commit**: pending round 13 review; round 12 PASS was at `02e3ece625eed107f0fff6b15f29fa375b96d0a3`
-- **Current status**: **Round 12 returned PASS** at `02e3ece62` for the credential-reuse plan. A later owner-requested UX amendment (task 2.19: first-run `main` branch default; explicit Approved/applying owner progress) changed the plan inputs, so round 12 PASS is historical and **fresh round 13 plan review is pending**. Tasks 2.17–2.19 are implemented and lane review task 2.20 is pending; task 5.2 real acceptance remains BLOCKED and final conformance/live acceptance and tasks 5.5–5.8 remain open.
+- **Verdict**: PASS (round 13); round 12 and round 10 PASS are historical only
+- **Reviewer**: spec-reviewer-r13 (latest round); earlier `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: spec-reviewer-r13 (latest round)
+- **Latest verdict**: PASS (round 13)
+- **Reviewed commit**: 510ce6512d347bb58e1ddfd43a03f6309eab2037
+- **Current status**: **Round 13 returned PASS** at `510ce6512`, approving the branch-default and approved-progress plan amendments. Round 12 and round 10 PASS remain historical for their commits only. Tasks 2.17–2.19 are implemented and lane review task 2.20 is pending; task 5.2 real acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -125,6 +125,13 @@ Fresh read-only `subagent_codex` session; scope: current plan after round 11 dia
 - No blocking findings remain. The repaired "Missing credentials are enterable" scenario preserves independent Configured/status/source for the other readable field while keeping masked write-only input, no secret disclosure, and wizard draft preservation.
 - Credential precedence, provider-gated DSH fallback, per-field fail-closed behavior, OneDev source scope, node-local non-replication, tasks 2.17–2.18 completion, lane 2 review PASS at `d5de4576a`, and alpha/RC/stable acceptance gates are consistent with AGENTS.md and the release guard.
 - Task 5.2 blocked real acceptance is owner-gated and does not block plan approval; it is not an acceptance PASS. Non-blocking editorial notes: stale conformance labels/scenario summary and task 2.17 "both new scenarios" wording were noted; none blocks the plan.
+## Round 13 — reviewer `spec-reviewer-r13`, commit `510ce6512`
+
+Fresh read-only `subagent_codex` session; scope: owner-requested first-run `main` branch default and explicit Approved/applying owner-confirmation progress amendment. Verdict: **PASS**.
+
+- No blocking findings. Default `main` applies only when no saved branch exists and remains editable/validated; Back/Cancel behavior is unchanged. Applying shows Approved plus the multi-minute first-start explanation, hides the two-minute expiry note and verification link, and keeps Cancel disabled. Single-use proof, no-mutation-before-approval, deny/expiry/retry and standalone/cluster boundaries are unaffected.
+- Tasks 2.19/2.20 contain concrete RED expectations and lane review traceability. Non-blocking test suggestion: assert the verification link is hidden while applying; added to `settings-journey.test.ts`.
+
 ## Current status
 
-**PASS (round 12)** against `02e3ece625eed107f0fff6b15f29fa375b96d0a3`. Round 10 and round 7 PASS remain historical for their recorded commits only. Tasks 2.17–2.18 and lane 2 review PASS are complete; final conformance, real acceptance and tasks 5.5–5.8 remain open because task 5.2 is BLOCKED on owner-supplied resources, and no final acceptance PASS is claimed.
+**PASS (round 13)** against `510ce6512d347bb58e1ddfd43a03f6309eab2037`. Round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is pending; final conformance, real acceptance and tasks 5.5–5.8 remain open because task 5.2 is BLOCKED on owner-supplied resources, and no final acceptance PASS is claimed.
