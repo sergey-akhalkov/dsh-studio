@@ -128,6 +128,7 @@ export function parseHeadlessSessionId(stdout: string): string | undefined {
 
 export interface HeadlessTranscriptEvidence {
   readonly hasHindsightInjection: boolean
+  readonly hindsightInjectedTexts: readonly string[]
   readonly hindsightToolNames: readonly string[]
   readonly hindsightResults: readonly string[]
 }
@@ -142,6 +143,7 @@ export function inspectHeadlessTranscript(raw: string): HeadlessTranscriptEviden
   const toolNames = new Set<string>()
   const callNames = new Map<string, string>()
   const results: string[] = []
+  const injectedTexts: string[] = []
   let hasHindsightInjection = false
   for (const line of raw.split(/\r?\n/u)) {
     if (line.trim() === '') continue
@@ -161,12 +163,15 @@ export function inspectHeadlessTranscript(raw: string): HeadlessTranscriptEviden
       const content = data !== undefined && Array.isArray(data.content) ? data.content : []
       for (const part of content) {
         const item = asRecord(part)
-        if (
-          item !== undefined &&
-          typeof item.text === 'string' &&
-          item.text.includes('<hindsight_pages>')
-        ) {
+        const text = item !== undefined && typeof item.text === 'string' ? item.text : undefined
+        const source = data === undefined ? undefined : asRecord(data.source)
+        const isHindsight =
+          source?.kind === 'plugin:hindsight' ||
+          (text !== undefined &&
+            (text.includes('<hindsight_pages>') || text.includes('<hindsight_memory>')))
+        if (isHindsight && text !== undefined) {
           hasHindsightInjection = true
+          injectedTexts.push(text)
         }
       }
     }
@@ -199,6 +204,7 @@ export function inspectHeadlessTranscript(raw: string): HeadlessTranscriptEviden
   }
   return {
     hasHindsightInjection,
+    hindsightInjectedTexts: injectedTexts,
     hindsightToolNames: [...toolNames].sort(),
     hindsightResults: results,
   }
@@ -213,7 +219,8 @@ export function readHeadlessSessionEvidence(
   for (const entry of readdirSync(sessionsRoot, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || entry.name !== 'session.v4.jsonl.zstd') continue
     const parent = entry.parentPath
-    if (basename(parent) !== `session-${sessionId}`) continue
+    const directoryName = sessionId.startsWith('session-') ? sessionId : `session-${sessionId}`
+    if (basename(parent) !== directoryName) continue
     const raw = zstdDecompressSync(readFileSync(join(parent, entry.name))).toString('utf8')
     return inspectHeadlessTranscript(raw)
   }

@@ -5235,8 +5235,13 @@ async function runLive(pre: PreflightResult): Promise<{
         )
       }
       const evidence = await headlessEvidence(session)
-      if (!evidence.hindsightResults.some((text) => text.includes(memoryToken))) {
-        throw new Error('fresh Harness session recall did not come from Hindsight memory tools')
+      if (
+        !evidence.hindsightResults.some((text) => text.includes(memoryToken)) &&
+        !evidence.hindsightInjectedTexts.some((text) => text.includes(memoryToken))
+      ) {
+        throw new Error(
+          'fresh Harness session recall did not come from Hindsight tools or injected memory',
+        )
       }
       if (!session.text.includes(memoryToken)) {
         const tail = sanitizeText(redactor, session.text, 200)
@@ -5283,8 +5288,13 @@ async function runLive(pre: PreflightResult): Promise<{
         throw new Error(`fresh session after forced stop failed (exit ${String(session.exitCode)})`)
       }
       const evidence = await headlessEvidence(session)
-      if (!evidence.hindsightResults.some((text) => text.includes(memoryToken))) {
-        throw new Error('fresh session after forced stop did not recall through Hindsight tools')
+      if (
+        !evidence.hindsightResults.some((text) => text.includes(memoryToken)) &&
+        !evidence.hindsightInjectedTexts.some((text) => text.includes(memoryToken))
+      ) {
+        throw new Error(
+          'fresh session after forced stop did not recall through Hindsight tools or injected memory',
+        )
       }
       if (!session.text.includes(memoryToken)) {
         throw new Error('fresh session after forced Hindsight stop did not recall the token')

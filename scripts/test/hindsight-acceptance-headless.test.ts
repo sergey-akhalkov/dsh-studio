@@ -1,6 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse, stringify } from 'yaml'
 import {
@@ -9,6 +10,7 @@ import {
   inspectHeadlessTranscript,
   parseHeadlessOutcome,
   parseHeadlessSessionId,
+  readHeadlessSessionEvidence,
 } from '../lib/hindsight-acceptance-headless.ts'
 
 const tempDirs: string[] = []
@@ -94,7 +96,10 @@ describe('Hindsight acceptance headless sessions', () => {
       }),
       JSON.stringify({
         type: 'user/message',
-        data: { content: [{ type: 'text', text: '<hindsight_pages>memory</hindsight_pages>' }] },
+        data: {
+          content: [{ type: 'text', text: '<hindsight_memory>memory-token</hindsight_memory>' }],
+          source: { kind: 'plugin:hindsight', form: 'recall' },
+        },
       }),
       JSON.stringify({
         type: 'tool/call',
@@ -119,7 +124,30 @@ describe('Hindsight acceptance headless sessions', () => {
     ].join('\n')
     const evidence = inspectHeadlessTranscript(transcript)
     expect(evidence.hasHindsightInjection).toBe(true)
+    expect(evidence.hindsightInjectedTexts).toEqual([
+      '<hindsight_memory>memory-token</hindsight_memory>',
+    ])
     expect(evidence.hindsightToolNames).toEqual(['hindsight_reflect'])
     expect(evidence.hindsightResults).toEqual(['token-from-memory'])
+  })
+
+  it('reads a compressed transcript from the session directory named by the emitted id', () => {
+    const directory = tempDir()
+    const transcriptDirectory = join(directory, 'sessions', 'encoded-project', 'session-abc')
+    mkdirSync(transcriptDirectory, { recursive: true })
+    const raw = JSON.stringify({
+      type: 'tool/call',
+      data: { callId: 'call-1', name: 'hindsight_reflect' },
+    })
+    writeFileSync(
+      join(transcriptDirectory, 'session.v4.jsonl.zstd'),
+      zstdCompressSync(Buffer.from(raw, 'utf8')),
+    )
+    expect(readHeadlessSessionEvidence(directory, 'session-abc')?.hindsightToolNames).toEqual([
+      'hindsight_reflect',
+    ])
+    expect(readHeadlessSessionEvidence(directory, 'abc')?.hindsightToolNames).toEqual([
+      'hindsight_reflect',
+    ])
   })
 })
