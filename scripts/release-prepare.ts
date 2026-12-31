@@ -237,10 +237,12 @@ function stableChanges(tag: string): StableChange[] {
 function archivedCounterpart(name: string, rest: string): boolean {
   const archiveRoot = join(rootDir, 'openspec', 'changes', 'archive')
   if (!existsSync(archiveRoot)) return false
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const archivedName = new RegExp('^\\d{4}-\\d{2}-\\d{2}-' + escaped + '$', 'u')
   return readdirSync(archiveRoot, { withFileTypes: true }).some(
     (entry) =>
       entry.isDirectory() &&
-      entry.name.endsWith(`-${name}`) &&
+      archivedName.test(entry.name) &&
       existsSync(join(archiveRoot, entry.name, rest)),
   )
 }

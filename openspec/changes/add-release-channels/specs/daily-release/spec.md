@@ -157,7 +157,7 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 #### Scenario: Archive merged after RC before stable
 
-- **WHEN** a verified RC has been archived and only archive-only `openspec/` records changed (spec edits, archived files and removed active files matched in the archive) before the owner requests stable
+- **WHEN** a verified RC has been archived and only archive-only `openspec/` records changed (spec edits, archived files and removed active files matched in the exact `YYYY-MM-DD-<name>` archive) before the owner requests stable
 - **THEN** stable preparation accepts the promotion while preserving the RC product content
 
 #### Scenario: Non-archive OpenSpec change refused

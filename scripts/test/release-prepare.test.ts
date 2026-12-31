@@ -483,6 +483,22 @@ describe('stable content equivalence', () => {
       'stable source tree differs from v11.1.0-rc.1: openspec/config.yaml',
     )
   })
+  it('refuses deleting an active change when only a different archived change matches the suffix', async () => {
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+      extraFiles: {
+        'openspec/changes/demo/proposal.md': '# Demo\n',
+        'openspec/changes/archive/2026-12-31-other-demo/proposal.md': '# Other\n',
+      },
+    })
+    await rm(join(root, 'openspec', 'changes', 'demo'), { recursive: true, force: true })
+    git(root, ['add', '-A'])
+    git(root, ['commit', '-m', 'delete demo without archive'])
+    const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
+    expect(result.code).toBe(1)
+    expect(result.errors).toContain('openspec/changes/demo/proposal.md')
+  })
   it('accepts normal stable regeneration with only version transforms and release notes', async () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
