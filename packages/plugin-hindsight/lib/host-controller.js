@@ -392,6 +392,17 @@ export class HindsightHostController {
         if (kind === 'llm') {
             try {
                 const credentials = this.credentialsService();
+                if (typeof credentials?.resolve === 'function') {
+                    const resolved = await credentials.resolve(HINDSIGHT_LLM_CREDENTIAL_REF);
+                    if (typeof resolved === 'string' && resolved !== '')
+                        return resolved;
+                    if (typeof resolved === 'object' &&
+                        resolved !== null &&
+                        typeof resolved.value === 'string' &&
+                        resolved.value !== '') {
+                        return resolved.value;
+                    }
+                }
                 if (typeof credentials?.get === 'function') {
                     const value = await credentials.get(HINDSIGHT_LLM_CREDENTIAL_REF);
                     if (typeof value === 'string' && value !== '')

@@ -587,6 +587,40 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('resolves the local LLM credential through the DSH resolve() API', async () => {
+    const root = tempDir()
+    const { ctx, disposers } = fakeContext()
+    const resolve = vi.fn(async (reference: string) =>
+      reference === 'HINDSIGHT_API_LLM_API_KEY'
+        ? { value: 'sentinel-resolved-llm', source: 'stored' }
+        : undefined,
+    )
+    const resolvedContext = {
+      ...ctx,
+      get(name: string) {
+        return name === 'credentials' ? { resolve } : ctx.get(name)
+      },
+    }
+    const controller = new HindsightHostController(resolvedContext, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_121,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(settings: typeof VALID_SETTINGS): Promise<Record<string, string>>
+      }
+      const env = await raw.runtimeEnvironment(VALID_SETTINGS)
+      expect(resolve).toHaveBeenCalledWith('HINDSIGHT_API_LLM_API_KEY')
+      expect(env).toMatchObject({ HINDSIGHT_API_LLM_API_KEY: 'sentinel-resolved-llm' })
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('activates the verified current runtime during emergency ownership without consulting the catalog', async () => {
     const root = tempDir()
     const cluster = fakeCluster({ settings: VALID_SETTINGS })
