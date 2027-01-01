@@ -5,7 +5,7 @@
 - **Session**: `plan-review-3` (final PASS round)
 - **Preferred reviewer**: Codex (`subagent_codex`) for every round
 - **Actual reviewer**: Codex (`subagent_codex`) for every round; each prior reviewer was a completed one-shot context that cannot receive follow-up, so each repair got a fresh non-author Codex reviewer
-- **Reviewed commit**: `f5bb58e2b`
+- **Reviewed commit**: f5bb58e2b
 - **Verdict**: PASS
 - **Findings**: none remaining; all must-fix findings from rounds 1 and 2 are closed
 - **Redaction**: reviewer requests contained no credentials, tokens, keys or other secret values; no redaction was required
