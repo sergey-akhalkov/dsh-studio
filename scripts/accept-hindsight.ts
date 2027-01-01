@@ -731,7 +731,6 @@ function runPreflight(options: CliOptions, redactor: Redactor): PreflightResult 
   if (pcs.pcs === undefined) {
     set('cluster-pcs', 'preflight', 'blocked', pcs.reason)
   } else {
-    for (const pc of pcs.pcs) redactor.add(pc)
     set('cluster-pcs', 'preflight', 'passed', undefined, { count: pcs.pcs.length })
   }
 
