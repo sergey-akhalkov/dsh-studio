@@ -283,7 +283,7 @@ function validateClassifiedJson(value, path, allowedKeys, what) {
         if (typeof entry === 'string') {
             const nested = parseJsonEncoded(entry);
             if (nested !== entry) {
-                if (key === 'last_response_body') {
+                if (key === 'last_response_body' || key === 'last_retry_error') {
                     validateClassifiedJson(nested, fieldPath, ERROR_JSON_KEYS, 'operation error');
                 }
                 else {

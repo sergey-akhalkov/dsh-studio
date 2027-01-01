@@ -783,6 +783,16 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
             task_payload: { type: 'file_convert_retain', bank_id: 'bank-1' },
             result_metadata: { document_id: 'doc-1', original_filename: 'note.md' },
           }),
+          operationRow('completed', {
+            operation_id: 'op-webhook-retry',
+            operation_type: 'webhook_delivery',
+            result_metadata: {
+              last_status_code: 0,
+              last_response_body: '',
+              last_attempt_at: '2026-12-30T09:10:00Z',
+              last_retry_error: 'request timed out',
+            },
+          }),
         ],
       }),
       bankId: 'bank-1',
@@ -792,7 +802,12 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
     const ops = JSON.parse(
       new TextDecoder().decode(result.entries.get('data/async_operations.json')),
     ) as Array<Record<string, unknown>>
-    expect(ops.map((row) => row.operation_id)).toEqual(['op-refresh', 'op-retain', 'op-file'])
+    expect(ops.map((row) => row.operation_id)).toEqual([
+      'op-refresh',
+      'op-retain',
+      'op-file',
+      'op-webhook-retry',
+    ])
     expect(ops.every((row) => row.task_payload === undefined)).toBe(true)
     expect(ops[1]?.result_metadata).toMatchObject({
       progress: { stage: 'storing', detail: { facts_committed: 2 } },
@@ -801,6 +816,10 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
     expect(ops[0]?.result_metadata).toMatchObject({
       filename: 'page.md',
       detail: { custom_runtime_field: { nested: true } },
+    })
+    expect(ops[3]?.result_metadata).toMatchObject({
+      last_retry_error: 'request timed out',
+      last_attempt_at: '2026-12-30T09:10:00Z',
     })
   })
 

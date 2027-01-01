@@ -82,6 +82,7 @@ export const WEBHOOK_RESULT_KEYS = new Set([
     'last_status_code',
     'last_response_body',
     'last_attempt_at',
+    'last_retry_error',
 ]);
 export const OPERATION_RESULT_KEYS = new Set([
     'documents_imported',
@@ -416,6 +417,23 @@ function sanitizeStrictJson(raw, path, sensitive, opaqueRef, allowedKeys, what) 
                 continue;
             }
             if (key === 'last_response_body') {
+                if (typeof entry !== 'string') {
+                    throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
+                        path: fieldPath,
+                        opaqueRef,
+                    });
+                }
+                const nested = parseMaybeJson(entry);
+                if (nested !== entry && (isRecord(nested) || Array.isArray(nested))) {
+                    output[key] = JSON.stringify(sanitizeStrictJson(nested, fieldPath, sensitive, opaqueRef, ERROR_JSON_KEYS, 'operation error'));
+                }
+                else {
+                    extractUrlsFromText(entry, sensitive);
+                    output[key] = entry;
+                }
+                continue;
+            }
+            if (key === 'last_retry_error') {
                 if (typeof entry !== 'string') {
                     throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
                         path: fieldPath,
