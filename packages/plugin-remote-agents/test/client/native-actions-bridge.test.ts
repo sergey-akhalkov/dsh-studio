@@ -25,7 +25,9 @@ interface ActionCall {
   readonly [key: string]: unknown
 }
 
-function makeHarness(options: { readonly accessors?: boolean } = {}) {
+function makeHarness(
+  options: { readonly accessors?: boolean; readonly prototypeEvents?: boolean } = {},
+) {
   let localSnapshot = {
     ids: ['local-1'],
     byId: {
@@ -328,6 +330,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
   })
   vi.stubGlobal('fetch', fetchMock)
 
+  const remoteEventTargets: unknown[] = []
   const remote = {
     $on: vi.fn((_event: unknown, _listener: unknown) => () => undefined),
     session: {
@@ -431,6 +434,16 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
       })),
     },
   }
+  if (options.prototypeEvents === true) {
+    const ownOn = remote.$on
+    const prototype: Record<string, unknown> = Object.create(Object.getPrototypeOf(remote))
+    prototype.$on = vi.fn(function (this: unknown, event: unknown, listener: unknown): () => void {
+      remoteEventTargets.push(this)
+      return (ownOn as (event: unknown, listener: unknown) => () => void)(event, listener)
+    })
+    Object.setPrototypeOf(remote, prototype)
+    delete (remote as unknown as Record<string, unknown>).$on
+  }
   if (options.accessors === true) {
     for (const namespace of [remote.session, remote.workspace]) {
       for (const [key, value] of Object.entries(namespace)) {
@@ -516,6 +529,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     remoteAccess,
     workspaces,
     remote,
+    remoteEventTargets,
     calls,
     fetchMock,
     spies,
@@ -534,6 +548,18 @@ afterEach(() => {
 })
 
 describe('native remote actions and workspaces bridge', () => {
+  it('keeps the caller context when wrapping remote event subscriptions', () => {
+    const h = makeHarness({ prototypeEvents: true })
+    try {
+      const caller = { tag: 'caller' }
+      const dispose = h.remote.$on.call(caller, 'approval/request', () => undefined)
+      expect(h.remoteEventTargets).toEqual([caller])
+      dispose()
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
   it('merges remote workspaces, environments, blank sessions and cloud cue into native sources', () => {
     const h = makeHarness()
     try {

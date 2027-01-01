@@ -130,6 +130,70 @@ describe('RemoteSessionReadModel', () => {
     expect(h.readTitle).toHaveBeenCalledWith('cold-log')
   })
 
+  it('coalesces concurrent cold title reads and reuses them across catalog and openSession', async () => {
+    const h = harness()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    h.readTitle.mockImplementation(async (id: string) => {
+      await gate
+      return { title: `Cold ${id}` }
+    })
+    const first = h.readModel.catalog()
+    const second = h.readModel.catalog()
+    const opened = h.readModel.openSession('session-2')
+    await vi.waitFor(() => expect(h.readTitle).toHaveBeenCalled())
+    release()
+    const [firstCatalog, secondCatalog, result] = await Promise.all([first, second, opened])
+    expect(h.readTitle).toHaveBeenCalledTimes(3)
+    expect(firstCatalog.sessions.find((row) => row.sessionId === 'session-2')?.title).toBe(
+      'Cold session-2',
+    )
+    expect(secondCatalog.sessions.find((row) => row.sessionId === 'session-2')?.title).toBe(
+      'Cold session-2',
+    )
+    expect(result.title).toBe('Cold session-2')
+    await h.readModel.catalog()
+    expect(h.readTitle).toHaveBeenCalledTimes(3)
+  })
+
+  it('refreshes a cached cold title when the session updates or is renamed', async () => {
+    const h = harness()
+    await h.readModel.catalog()
+    expect(h.readTitle).toHaveBeenCalledTimes(3)
+    h.controller.list.mockResolvedValueOnce({
+      items: [{ sessionId: 'session-2', running: false, updatedAt: 21 }],
+    })
+    h.readTitle.mockResolvedValueOnce({ title: 'Updated cold title' })
+    const updated = await h.readModel.catalog()
+    expect(updated.sessions.find((row) => row.sessionId === 'session-2')?.title).toBe(
+      'Updated cold title',
+    )
+    expect(h.readTitle).toHaveBeenCalledTimes(4)
+
+    Object.assign(h.controller, {
+      rename: vi.fn(async ({ title }: { title: string }) => ({ title })),
+    })
+    h.controller.list.mockResolvedValueOnce({
+      items: [{ sessionId: 'session-2', running: false, updatedAt: 21 }],
+    })
+    h.readTitle.mockResolvedValueOnce({ title: 'Renamed cold title' })
+    await expect(
+      h.readModel.action({
+        action: 'rename',
+        sessionId: 'session-2',
+        title: 'New name',
+        requestId: 'rename-1',
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    const renamed = await h.readModel.catalog()
+    expect(renamed.sessions.find((row) => row.sessionId === 'session-2')?.title).toBe(
+      'Renamed cold title',
+    )
+    expect(h.readTitle).toHaveBeenCalledTimes(5)
+  })
+
   it('builds the real workspace and session catalog including subagents and relation links', async () => {
     const h = harness()
     const catalog = await h.readModel.catalog()

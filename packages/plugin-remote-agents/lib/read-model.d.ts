@@ -360,6 +360,8 @@ export declare class RemoteSessionReadModel {
     private readonly pageEvents;
     private discoveryCache;
     private discoveryInFlight;
+    private readonly coldTitles;
+    private readonly coldTitleReads;
     constructor(options: RemoteReadModelOptions);
     private loadState;
     private persistState;
@@ -372,6 +374,7 @@ export declare class RemoteSessionReadModel {
     private workspaceForSession;
     /** Refuse sessions outside the configured permitted workspaces. */
     assertSessionAllowed(sessionId: string, depth?: number): Promise<void>;
+    private coldTitle;
     /** Pending and recently closed interactions, optionally for one session. */
     pendingInteractions(sessionId?: string): readonly BridgeInteraction[];
     /**

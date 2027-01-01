@@ -10254,21 +10254,25 @@ window.__ModuleLoader__.load({
         const record = remote;
         if (typeof record.$on !== "function") return;
         this.remoteEventsWrapped = true;
-        const original = record.$on.bind(remote);
-        const wrapped = (event, listener) => {
-          const dispose = original(event, listener);
+        const traced = record;
+        const target = traced[/* @__PURE__ */ Symbol.for("cordis.original")] ?? record;
+        const prototype = Object.getPrototypeOf(target);
+        const original = prototype !== null && typeof prototype.$on === "function" ? prototype.$on : target.$on;
+        const bridge = this;
+        const wrapped = function(event, listener) {
+          const dispose = original.call(this, event, listener);
           if (event !== "approval/request" && event !== "user-questions/request" || typeof listener !== "function") {
             return dispose;
           }
-          let listeners = this.remoteEventListeners.get(event);
+          let listeners = bridge.remoteEventListeners.get(event);
           if (listeners === void 0) {
             listeners = /* @__PURE__ */ new Set();
-            this.remoteEventListeners.set(event, listeners);
+            bridge.remoteEventListeners.set(event, listeners);
           }
           const registered = listener;
           listeners.add(registered);
-          this.suppressedInteractions.clear();
-          this.reconcileAllInteractionPresentations();
+          bridge.suppressedInteractions.clear();
+          bridge.reconcileAllInteractionPresentations();
           return () => {
             listeners?.delete(registered);
             if (typeof dispose === "function") dispose();

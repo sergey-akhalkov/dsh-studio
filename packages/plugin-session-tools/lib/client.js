@@ -102,7 +102,7 @@ window.__ModuleLoader__.load({
       "status.revokeError": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043E\u0437\u0432\u0430\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F.",
       "status.retry": "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C"
     };
-    var inject = ["slots", "locale"];
+    var inject = ["slots", "locale", "remote", "sessions", "uiSession"];
     function selectOwnerConsent(pendingInteraction) {
       if (typeof pendingInteraction !== "object" || pendingInteraction === null) return null;
       const pending = pendingInteraction;
@@ -112,6 +112,109 @@ window.__ModuleLoader__.load({
       const item = pending.questions[0];
       if (item === void 0 || item.id !== QUESTION_ID || item.intent?.kind !== "approval") return null;
       return { pending, item, intent: item.intent };
+    }
+    var OWNER_CONSENT_DELEGATED = /* @__PURE__ */ Symbol("owner consent delegated");
+    var nextOwnerConsentKey = 0;
+    function questionError(code) {
+      return Object.assign(new Error(code), { name: "UserQuestionError", code });
+    }
+    function deferred() {
+      let resolve;
+      let reject;
+      const promise = new Promise((onResolve, onReject) => {
+        resolve = onResolve;
+        reject = onReject;
+      });
+      return { promise, resolve, reject };
+    }
+    function createOwnerConsentPending(sessionId, questions, signal) {
+      const key = `question:owner-consent:${sessionId}:${++nextOwnerConsentKey}`;
+      const completion = deferred();
+      const listeners = /* @__PURE__ */ new Set();
+      let settled = false;
+      let snapshot = {
+        state: "open",
+        waitState: "counting",
+        channel: "waterfall",
+        closed: false
+      };
+      function notify() {
+        for (const listener of [...listeners]) listener();
+      }
+      function finish(settle2) {
+        if (settled) throw new Error(`pending owner consent ${key} is already settled`);
+        settled = true;
+        signal?.removeEventListener("abort", abort);
+        snapshot = { ...snapshot, channel: "none" };
+        notify();
+        settle2();
+      }
+      function abort() {
+        if (settled) return;
+        finish(() => completion.reject(questionError("ASK_ABORTED")));
+      }
+      function settle(action) {
+        try {
+          finish(action);
+          return Promise.resolve();
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      }
+      const pending = {
+        kind: "question",
+        key,
+        sessionId,
+        questions,
+        dismissal: "cancel",
+        snapshot: () => snapshot,
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        liveKeys: () => [key],
+        answer: (answer) => settle(() => completion.resolve(answer)),
+        dismiss: () => settle(() => completion.reject(questionError("ASK_CANCELLED")))
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted === true) abort();
+      return {
+        pending,
+        result: completion.promise,
+        delegate() {
+          if (!settled) finish(() => completion.reject(OWNER_CONSENT_DELEGATED));
+        },
+        isDelegation: (error) => error === OWNER_CONSENT_DELEGATED
+      };
+    }
+    function isOwnerConsentRequest(request) {
+      if (!Array.isArray(request.questions) || request.questions.length !== 1) return false;
+      const item = request.questions[0];
+      return item !== void 0 && item.id === QUESTION_ID && item.intent?.kind === "approval";
+    }
+    async function answerOwnerConsent(sessions, owner, request, next, publish) {
+      const sessionId = sessions.scopeOf(owner);
+      if (sessionId === void 0 || !isOwnerConsentRequest(request)) return await next();
+      const pending = createOwnerConsentPending(sessionId, request.questions, request.signal);
+      const completed = deferred();
+      const remove = publish(pending.pending, async () => {
+        pending.delegate();
+        await completed.promise;
+      });
+      try {
+        try {
+          return await pending.result;
+        } catch (error) {
+          if (pending.isDelegation(error)) return await next();
+          throw error;
+        }
+      } finally {
+        remove();
+        completed.resolve(void 0);
+      }
     }
     function fallbackTranslate(key) {
       return EN[key] ?? key;
@@ -893,6 +996,20 @@ window.__ModuleLoader__.load({
     }
     function apply(ctx) {
       ctx.effect?.(() => ctx.locale.register(NS, { en: EN, ru: RU }), "session tools: dictionaries");
+      const registerOwnerConsent = (scope) => {
+        const remote = scope.get?.("remote");
+        const sessions = scope.get?.("sessions");
+        const uiSession = scope.get?.("uiSession");
+        if (typeof remote?.$on === "function" && typeof sessions?.scopeOf === "function" && typeof uiSession?.registerPendingInteraction === "function") {
+          const publish = uiSession.registerPendingInteraction(() => 1);
+          remote.$on("user-questions/request", function(request, next) {
+            return answerOwnerConsent(sessions, this, request, next, publish);
+          });
+        }
+      };
+      if (typeof ctx.inject === "function")
+        ctx.inject(["remote", "sessions", "uiSession"], registerOwnerConsent);
+      else registerOwnerConsent(ctx);
       const resolveWorkspaceNavigation = () => {
         const workspace = typeof ctx.get === "function" ? ctx.get("uiWorkspace") : void 0;
         if (typeof workspace !== "object" || workspace === null) return void 0;
