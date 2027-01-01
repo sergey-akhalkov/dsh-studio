@@ -89,7 +89,7 @@ export interface WorkItemRecord {
     prs: PhasePr[];
     outbox: OutboxRecord[];
     pendingQuestion?: PendingQuestion;
-    answeredQuestionId?: string;
+    answeredQuestionIds?: string[];
     reviewed?: boolean;
     publicationEvidence?: PublicationEvidence;
     job?: JobRecord;

@@ -692,4 +692,43 @@ describe('durable publication outbox', () => {
     expect(item.state).toBe('attention')
     expect(item.attentionReason).toContain('publication outcome is unresolved')
   })
+
+  it('does not reopen earlier answered questions when a later question was answered', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    const sessionId = item.sessionId
+    await publish(engine, store, sessionId, {
+      op: 'ask',
+      question: 'First question?',
+      operationId: 'q-first',
+    })
+    tracker.addComment(1, 'owner', 'First answer')
+    await observe(engine, tracker, binding)
+    item = onlyItem(store)
+    expect(item.pendingQuestion).toBeUndefined()
+    expect(item.answeredQuestionIds).toEqual([`question:${item.workItemId}:q-first`])
+    await publish(engine, store, sessionId, {
+      op: 'ask',
+      question: 'Second question?',
+      operationId: 'q-second',
+    })
+    tracker.addComment(1, 'owner', 'Second answer')
+    await observe(engine, tracker, binding)
+    await finishTurn(sessions, engine, sessionId)
+    item = onlyItem(store)
+    expect(item.answeredQuestionIds).toEqual([
+      `question:${item.workItemId}:q-first`,
+      `question:${item.workItemId}:q-second`,
+    ])
+    store.update((draft) => {
+      const current = draft.items[itemKey(binding, 1)]
+      if (current === undefined) return
+      current.pendingQuestion = undefined
+      current.state = 'working'
+    })
+    await observe(engine, tracker, binding)
+    expect(onlyItem(store).pendingQuestion).toBeUndefined()
+  })
 })

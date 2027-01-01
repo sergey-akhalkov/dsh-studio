@@ -240,7 +240,7 @@ function validateItem(value, label) {
         'prs',
         'outbox',
         'pendingQuestion',
-        'answeredQuestionId',
+        'answeredQuestionIds',
         'reviewed',
         'publicationEvidence',
         'job',
@@ -268,8 +268,14 @@ function validateItem(value, label) {
     if (record.intent !== undefined)
         phaseOf(record.intent, `${label}.intent`);
     oneOf(record.state, ITEM_STATES, `${label}.state`);
-    for (const key of ['changeName', 'lastCompletedJob', 'attentionReason', 'answeredQuestionId'])
+    for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
         optionalString(record, key, label);
+    if (record.answeredQuestionIds !== undefined) {
+        if (!Array.isArray(record.answeredQuestionIds) ||
+            record.answeredQuestionIds.some((entry) => typeof entry !== 'string')) {
+            invalid(`${label}.answeredQuestionIds`);
+        }
+    }
     if (record.managedLabels !== undefined) {
         if (!Array.isArray(record.managedLabels) ||
             record.managedLabels.some((entry) => typeof entry !== 'string')) {

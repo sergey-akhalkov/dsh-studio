@@ -975,7 +975,7 @@ export class OpenspecIssuesEngine {
         (entry) =>
           entry.kind === 'question' &&
           entry.state === 'done' &&
-          entry.id !== item.answeredQuestionId &&
+          !(item.answeredQuestionIds ?? []).includes(entry.id) &&
           (entry.phase ?? item.phase) === item.phase &&
           (entry.generation ?? item.generation) === item.generation,
       )
@@ -1158,7 +1158,10 @@ export class OpenspecIssuesEngine {
               entry.pendingQuestion?.consumedAnswers.push(comment.revision)
             }
             entry.pendingQuestion = undefined
-            entry.answeredQuestionId = question.id
+            entry.answeredQuestionIds = [
+              ...(entry.answeredQuestionIds ?? []).filter((id) => id !== question.id),
+              question.id,
+            ]
             entry.state = reviewed ? 'review' : 'working'
             entry.pending = {
               key: `answer:${answerKey}`,
