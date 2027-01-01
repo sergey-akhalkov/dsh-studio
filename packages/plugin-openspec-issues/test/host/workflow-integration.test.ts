@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { BindingConfig, ResolvedConfig, ProviderKind } from '../../lib/config.js'
+import type { BindingConfig, ProviderKind, ResolvedConfig } from '../../lib/config.js'
 import { OpenspecIssuesEngine } from '../../lib/engine.js'
 import { markerFor } from '../../lib/provider-contract.js'
 import { StateStore } from '../../lib/store.js'
@@ -40,11 +40,19 @@ function setup(kind: ProviderKind = 'github') {
   return { store, tracker, sessions, engine, binding: config.bindings[0] as BindingConfig }
 }
 
-async function observe(engine: OpenspecIssuesEngine, tracker: FakeTracker, binding: BindingConfig): Promise<void> {
+async function observe(
+  engine: OpenspecIssuesEngine,
+  tracker: FakeTracker,
+  binding: BindingConfig,
+): Promise<void> {
   await engine.processIssue(binding, await tracker.observeIssue(binding, 1))
 }
 
-async function finishTurn(sessions: FakeSessions, engine: OpenspecIssuesEngine, sessionId: string): Promise<void> {
+async function finishTurn(
+  sessions: FakeSessions,
+  engine: OpenspecIssuesEngine,
+  sessionId: string,
+): Promise<void> {
   const requestId = sessions.prompts.at(-1)?.requestId
   if (requestId !== undefined) sessions.complete(sessionId, requestId)
   await engine.syncActiveSessions()
@@ -97,7 +105,10 @@ describe('issue-driven OpenSpec workflow', () => {
       await engine.publish(sessionId, { op: 'reportPublished' })
       await finishTurn(sessions, engine, sessionId)
       tracker.mergePull(implementationNumber)
-      await engine.processPull(active, await tracker.observePullRequest(active, implementationNumber))
+      await engine.processPull(
+        active,
+        await tracker.observePullRequest(active, implementationNumber),
+      )
       item = Object.values(store.read().items)[0]
       expect(item?.phase).toBe('apply')
       expect(item?.state).toBe('done')

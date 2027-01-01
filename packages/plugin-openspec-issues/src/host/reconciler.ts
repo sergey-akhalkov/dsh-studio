@@ -93,7 +93,12 @@ export class Reconciler {
       if (this.#started) {
         const again = this.#rerun.delete(binding.id)
         if (again) this.#schedule(binding, 0)
-        else this.#schedule(binding, this.#config.scanIntervalSeconds * 1000 + this.#jitter(this.#config.scanIntervalSeconds * 1000))
+        else
+          this.#schedule(
+            binding,
+            this.#config.scanIntervalSeconds * 1000 +
+              this.#jitter(this.#config.scanIntervalSeconds * 1000),
+          )
       }
     }
   }
@@ -104,8 +109,10 @@ export class Reconciler {
     const state = this.#store.read()
     const bindingState = state.bindings[binding.id] ?? {}
     const now = this.#now()
-    if (bindingState.backoffUntil !== undefined && Date.parse(bindingState.backoffUntil) > now) return
-    const lastSweep = bindingState.lastFullSweepAt === undefined ? 0 : Date.parse(bindingState.lastFullSweepAt)
+    if (bindingState.backoffUntil !== undefined && Date.parse(bindingState.backoffUntil) > now)
+      return
+    const lastSweep =
+      bindingState.lastFullSweepAt === undefined ? 0 : Date.parse(bindingState.lastFullSweepAt)
     const full = lastSweep === 0 || now - lastSweep >= this.#config.fullSweepSeconds * 1000
     try {
       const scan = await adapter.listCandidateIssues(
@@ -118,7 +125,8 @@ export class Reconciler {
         ...known.map((item) => item.issueNumber),
       ])
       const observations = new Map<number, Awaited<ReturnType<ProviderAdapter['observeIssue']>>>()
-      for (const number of numbers) observations.set(number, await adapter.observeIssue(binding, number))
+      for (const number of numbers)
+        observations.set(number, await adapter.observeIssue(binding, number))
       const pulls: PullObservation[] = []
       for (const item of known) {
         if (item.state === 'done' || item.phase === undefined) continue
@@ -126,7 +134,8 @@ export class Reconciler {
         if (pr === undefined || pr.state !== 'open') continue
         pulls.push(await adapter.observePullRequest(binding, pr.number))
       }
-      for (const observation of observations.values()) await this.#engine.processIssue(binding, observation)
+      for (const observation of observations.values())
+        await this.#engine.processIssue(binding, observation)
       for (const pull of pulls) await this.#engine.processPull(binding, pull)
       await this.#engine.dispatchPending(binding)
       await this.#engine.syncActiveSessions()
@@ -140,13 +149,21 @@ export class Reconciler {
         if (draft.bindings[binding.id] !== undefined) delete draft.bindings[binding.id]?.lastError
       })
     } catch (error) {
-      const retryAfter = error instanceof Error && 'retryAfterMs' in error ? Number((error as { retryAfterMs?: unknown }).retryAfterMs) : NaN
+      const retryAfter =
+        error instanceof Error && 'retryAfterMs' in error
+          ? Number((error as { retryAfterMs?: unknown }).retryAfterMs)
+          : NaN
       const attempts = (bindingState.backoffMs ?? 1000) * 2
-      const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : Math.min(attempts, 15 * 60 * 1000)
+      const delay =
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter
+          : Math.min(attempts, 15 * 60 * 1000)
       this.#store.update((draft) => {
         draft.bindings[binding.id] = {
           ...draft.bindings[binding.id],
-          ...(draft.bindings[binding.id]?.cursor === undefined ? {} : { cursor: draft.bindings[binding.id]?.cursor }),
+          ...(draft.bindings[binding.id]?.cursor === undefined
+            ? {}
+            : { cursor: draft.bindings[binding.id]?.cursor }),
           backoffMs: delay,
           backoffUntil: new Date(this.#now() + delay).toISOString(),
           lastError: error instanceof Error ? error.message.slice(0, 200) : 'provider scan failed',

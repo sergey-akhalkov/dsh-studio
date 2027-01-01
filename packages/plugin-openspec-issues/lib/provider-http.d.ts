@@ -4,6 +4,7 @@ export interface HttpRequest {
     readonly headers?: Readonly<Record<string, string>>;
     readonly body?: unknown;
     readonly signal?: AbortSignal;
+    readonly responseType?: 'json' | 'text' | 'bytes';
 }
 export interface HttpResponse {
     readonly status: number;

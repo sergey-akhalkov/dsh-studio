@@ -99,10 +99,10 @@ export function resolveConfig(raw, previous) {
     return resolved;
 }
 /**
-* Runtime tuning and credential rotation do not change work identity. With
-* persisted items, an owning binding cannot be removed or moved to another
-* scope, workspace, target or preset.
-*/
+ * Runtime tuning and credential rotation do not change work identity. With
+ * persisted items, an owning binding cannot be removed or moved to another
+ * scope, workspace, target or preset.
+ */
 export function validateBindingChanges(previous, next, ownedBindingIds = new Set()) {
     const problems = [];
     const nextById = new Map(next.bindings.map((binding) => [binding.id, binding]));

@@ -4,8 +4,8 @@ import {
   DONE_LABEL,
   INTENT_LABELS,
   PHASES,
-  REVIEW_LABEL,
   type Phase,
+  REVIEW_LABEL,
 } from './workflow-types.js'
 
 export const OWNED_LABELS: readonly string[] = [

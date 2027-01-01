@@ -36,9 +36,9 @@ export declare const MAX_SCAN_INTERVAL_SECONDS = 3600;
 /** Validate and normalize owner input. No service, secret or provider is read here. */
 export declare function resolveConfig(raw: unknown, previous?: ResolvedConfig): ResolvedConfig;
 /**
-* Runtime tuning and credential rotation do not change work identity. With
-* persisted items, an owning binding cannot be removed or moved to another
-* scope, workspace, target or preset.
-*/
+ * Runtime tuning and credential rotation do not change work identity. With
+ * persisted items, an owning binding cannot be removed or moved to another
+ * scope, workspace, target or preset.
+ */
 export declare function validateBindingChanges(previous: ResolvedConfig, next: ResolvedConfig, ownedBindingIds?: ReadonlySet<string>): string[];
 export declare const Config: ReturnType<typeof z.object>;

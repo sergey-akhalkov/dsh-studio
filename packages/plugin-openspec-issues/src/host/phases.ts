@@ -32,7 +32,9 @@ export function summaryBody(item: WorkItemRecord, title: string): string {
     '',
     `Phase: **${phase}** · state: **${item.state}**`,
     '',
-    item.attentionReason === undefined ? 'The coordinator is tracking this work item.' : `Attention: ${item.attentionReason}`,
+    item.attentionReason === undefined
+      ? 'The coordinator is tracking this work item.'
+      : `Attention: ${item.attentionReason}`,
     '',
     `Change: ${item.changeName ?? 'not created yet'}`,
   ].join('\n')

@@ -1,7 +1,7 @@
 import type { BindingConfig, ProviderKind } from '../../lib/config.js'
 import {
-  DEFAULT_CAPABILITIES,
   type CommentInput,
+  DEFAULT_CAPABILITIES,
   type IssueObservation,
   type NormalizedComment,
   type NormalizedIssue,
@@ -23,7 +23,10 @@ export class FakeTracker implements ProviderAdapter {
   labelEvents = new Map<number, NormalizedLabelEvent[]>()
   pulls = new Map<number, NormalizedPullRequest>()
   prComments = new Map<number, NormalizedComment[]>()
-  markerComments = new Map<string, { id: string; number: number; target: 'issue' | 'pr'; body: string }>()
+  markerComments = new Map<
+    string,
+    { id: string; number: number; target: 'issue' | 'pr'; body: string }
+  >()
   createdComments = 0
   createdPulls = 0
   private nextId = 1
@@ -51,7 +54,13 @@ export class FakeTracker implements ProviderAdapter {
     for (const label of labels) {
       this.labelEvents.set(number, [
         ...(this.labelEvents.get(number) ?? []),
-        { id: `ev-${label}`, action: 'added', label, actor: 'owner', createdAt: '2027-01-01T00:00:00Z' },
+        {
+          id: `ev-${label}`,
+          action: 'added',
+          label,
+          actor: 'owner',
+          createdAt: '2027-01-01T00:00:00Z',
+        },
       ])
     }
   }
@@ -61,7 +70,13 @@ export class FakeTracker implements ProviderAdapter {
     if (!issue.labels.includes(label)) issue.labels = [...issue.labels, label]
     this.labelEvents.set(number, [
       ...(this.labelEvents.get(number) ?? []),
-      { id: `ev-${label}-${String(this.nextId++)}`, action: 'added', label, actor, createdAt: '2027-01-01T01:00:00Z' },
+      {
+        id: `ev-${label}-${String(this.nextId++)}`,
+        action: 'added',
+        label,
+        actor,
+        createdAt: '2027-01-01T01:00:00Z',
+      },
     ])
   }
   removeLabel(number: number, label: string): void {
@@ -85,7 +100,10 @@ export class FakeTracker implements ProviderAdapter {
     const intent = ['openspec-explore', 'openspec-propose', 'openspec-apply', 'openspec-archive']
     return {
       issues: [...this.issues.values()].filter(
-        (issue) => issue.state === 'open' && issue.labels.some((label) => intent.includes(label)) && (since === undefined || issue.updatedAt >= since),
+        (issue) =>
+          issue.state === 'open' &&
+          issue.labels.some((label) => intent.includes(label)) &&
+          (since === undefined || issue.updatedAt >= since),
       ),
       cursor: '2027-01-01T03:00:00Z',
     }
@@ -102,11 +120,22 @@ export class FakeTracker implements ProviderAdapter {
   async observePullRequest(_binding: BindingConfig, number: number): Promise<PullObservation> {
     const pull = this.pulls.get(number)
     if (pull === undefined) throw new Error('pr missing')
-    return { pullRequest: { ...pull, labels: [...pull.labels] }, comments: [...(this.prComments.get(number) ?? [])] }
+    return {
+      pullRequest: { ...pull, labels: [...pull.labels] },
+      comments: [...(this.prComments.get(number) ?? [])],
+    }
   }
-  async findPullRequest(_binding: BindingConfig, head: string, base: string, marker?: string): Promise<NormalizedPullRequest | undefined> {
+  async findPullRequest(
+    _binding: BindingConfig,
+    head: string,
+    base: string,
+    marker?: string,
+  ): Promise<NormalizedPullRequest | undefined> {
     return [...this.pulls.values()].find(
-      (pull) => pull.headBranch === head && pull.baseBranch === base && (marker === undefined || pull.body.includes(marker)),
+      (pull) =>
+        pull.headBranch === head &&
+        pull.baseBranch === base &&
+        (marker === undefined || pull.body.includes(marker)),
     )
   }
   async upsertComment(_binding: BindingConfig, input: CommentInput): Promise<RemoteRef> {
@@ -127,14 +156,23 @@ export class FakeTracker implements ProviderAdapter {
       createdAt: '2027-01-01T04:00:00Z',
       kind: 'issue-comment',
     }
-    if (input.target === 'issue') this.comments.set(input.number, [...(this.comments.get(input.number) ?? []), comment])
+    if (input.target === 'issue')
+      this.comments.set(input.number, [...(this.comments.get(input.number) ?? []), comment])
     else this.prComments.set(input.number, [...(this.prComments.get(input.number) ?? []), comment])
     return { id }
   }
-  async ensurePullRequest(_binding: BindingConfig, input: PullRequestInput): Promise<NormalizedPullRequest> {
+  async ensurePullRequest(
+    _binding: BindingConfig,
+    input: PullRequestInput,
+  ): Promise<NormalizedPullRequest> {
     const existing = input.number === undefined ? undefined : this.pulls.get(input.number)
     if (existing !== undefined) return existing
-    const found = await this.findPullRequest(_binding, input.headBranch, input.baseBranch, input.marker)
+    const found = await this.findPullRequest(
+      _binding,
+      input.headBranch,
+      input.baseBranch,
+      input.marker,
+    )
     if (found !== undefined) {
       found.title = input.title
       found.body = `${input.body}\n\n${input.marker}`
@@ -156,7 +194,12 @@ export class FakeTracker implements ProviderAdapter {
     this.pulls.set(number, pull)
     return pull
   }
-  async setLabel(_binding: BindingConfig, target: { target: 'issue' | 'pr'; number: number }, label: string, present: boolean): Promise<void> {
+  async setLabel(
+    _binding: BindingConfig,
+    target: { target: 'issue' | 'pr'; number: number },
+    label: string,
+    present: boolean,
+  ): Promise<void> {
     if (target.target === 'issue') {
       const issue = this.issues.get(target.number)
       if (issue === undefined) throw new Error('issue missing')
@@ -164,13 +207,25 @@ export class FakeTracker implements ProviderAdapter {
         if (!issue.labels.includes(label)) issue.labels = [...issue.labels, label]
         this.labelEvents.set(target.number, [
           ...(this.labelEvents.get(target.number) ?? []),
-          { id: `bot-${String(this.nextId++)}`, action: 'added', label, actor: 'bot', createdAt: '2027-01-01T05:00:00Z' },
+          {
+            id: `bot-${String(this.nextId++)}`,
+            action: 'added',
+            label,
+            actor: 'bot',
+            createdAt: '2027-01-01T05:00:00Z',
+          },
         ])
       } else {
         issue.labels = issue.labels.filter((entry) => entry !== label)
         this.labelEvents.set(target.number, [
           ...(this.labelEvents.get(target.number) ?? []),
-          { id: `bot-${String(this.nextId++)}`, action: 'removed', label, actor: 'bot', createdAt: '2027-01-01T05:00:00Z' },
+          {
+            id: `bot-${String(this.nextId++)}`,
+            action: 'removed',
+            label,
+            actor: 'bot',
+            createdAt: '2027-01-01T05:00:00Z',
+          },
         ])
       }
       return

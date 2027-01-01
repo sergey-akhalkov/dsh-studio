@@ -22,12 +22,19 @@ export function fetchTransport(options = {}) {
                 external.addEventListener('abort', abort, { once: true });
         }
         try {
+            const binary = request.body instanceof Uint8Array || request.body instanceof ArrayBuffer;
             const response = await doFetch(request.url, {
                 method: request.method,
                 headers: request.headers,
-                ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+                ...(request.body === undefined
+                    ? {}
+                    : { body: binary ? request.body : JSON.stringify(request.body) }),
                 signal: controller.signal,
             });
+            if (request.responseType === 'bytes') {
+                const bytes = new Uint8Array(await response.arrayBuffer());
+                return { status: response.status, headers: headerRecord(response.headers), body: bytes };
+            }
             const text = await response.text();
             let body;
             if (text !== '') {

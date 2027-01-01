@@ -3,33 +3,30 @@ import type { BindingConfig, ProviderKind } from './config.js'
 import { beginOutbox, finishOutbox } from './outbox.js'
 import { phasePrompt, summaryBody } from './phases.js'
 import {
-  markerFor,
-  ProviderError,
   type IssueObservation,
+  markerFor,
   type NormalizedComment,
   type NormalizedPullRequest,
   type ProviderAdapter,
+  ProviderError,
   type PullObservation,
 } from './provider-contract.js'
 import { promptCompletion, type SessionDriver, type SessionEvent } from './sessions.js'
-import { StateStore, type OutboxRecord, type PhasePr, type WorkItemRecord } from './store.js'
-import {
-  OWNED_LABELS,
-  decideIntent,
-  intentPhases,
-  phasePr,
-  prerequisitesMet,
-} from './workflow.js'
+import type { OutboxRecord, PhasePr, StateStore, WorkItemRecord } from './store.js'
+import { decideIntent, intentPhases, OWNED_LABELS, phasePr, prerequisitesMet } from './workflow.js'
 import {
   ATTENTION_LABEL,
   DONE_LABEL,
   INTENT_LABELS,
-  REVIEW_LABEL,
   type Phase,
+  REVIEW_LABEL,
 } from './workflow-types.js'
 
 export class OrchestratorError extends Error {
-  constructor(readonly code: string, message: string) {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
     super(message)
     this.name = 'OrchestratorError'
   }
@@ -104,7 +101,10 @@ export class OpenspecIssuesEngine {
       return actor
     } catch {
       this.#actorCache.delete(binding.provider)
-      throw new OrchestratorError('bot-actor-unavailable', 'provider bot actor could not be verified')
+      throw new OrchestratorError(
+        'bot-actor-unavailable',
+        'provider bot actor could not be verified',
+      )
     }
   }
 
@@ -116,7 +116,8 @@ export class OpenspecIssuesEngine {
     const intent = new Set(Object.values(INTENT_LABELS))
     const labels = observation.issue.labels
     if (observation.labelEvents === undefined) {
-      return binding.maintainers.includes(observation.issue.author) && observation.issue.author !== actor
+      return binding.maintainers.includes(observation.issue.author) &&
+        observation.issue.author !== actor
         ? labels.filter((label) => intent.has(label))
         : []
     }
@@ -128,9 +129,7 @@ export class OpenspecIssuesEngine {
     return labels.filter((label) => {
       const event = latest.get(label)
       return (
-        event !== undefined &&
-        event.action === 'added' &&
-        binding.maintainers.includes(event.actor)
+        event !== undefined && event.action === 'added' && binding.maintainers.includes(event.actor)
       )
     })
   }
@@ -181,7 +180,11 @@ export class OpenspecIssuesEngine {
     }
   }
 
-  async #ensureSummary(binding: BindingConfig, key: string, observation?: IssueObservation): Promise<void> {
+  async #ensureSummary(
+    binding: BindingConfig,
+    key: string,
+    observation?: IssueObservation,
+  ): Promise<void> {
     const item = this.#item(key)
     if (item === undefined) return
     const adapter = this.#adapter(binding)
@@ -224,7 +227,10 @@ export class OpenspecIssuesEngine {
       })
     } catch (error) {
       if (error instanceof ProviderError && !error.definite) throw error
-      throw new OrchestratorError('session-unavailable', 'lead session could not be created or adopted')
+      throw new OrchestratorError(
+        'session-unavailable',
+        'lead session could not be created or adopted',
+      )
     }
     return this.#commit(key, (current) => {
       current.sessionConfirmed = true
@@ -234,7 +240,13 @@ export class OpenspecIssuesEngine {
   async #attention(binding: BindingConfig, key: string): Promise<void> {
     const item = this.#item(key)
     if (item === undefined) return
-    await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, ATTENTION_LABEL, true)
+    await this.#label(
+      binding,
+      key,
+      { target: 'issue', number: item.issueNumber },
+      ATTENTION_LABEL,
+      true,
+    )
   }
 
   #labelId(
@@ -259,7 +271,13 @@ export class OpenspecIssuesEngine {
     const id = this.#labelId(item, target, label, present)
     const existing = item.outbox.find((entry) => entry.id === id)
     if (existing?.state === 'done') return
-    const record: OutboxRecord = { id, kind: 'label', state: 'pending', marker: markerFor(id), target: `${target.target}:${String(target.number)}` }
+    const record: OutboxRecord = {
+      id,
+      kind: 'label',
+      state: 'pending',
+      marker: markerFor(id),
+      target: `${target.target}:${String(target.number)}`,
+    }
     await this.#op(key, record, async () => {
       await adapter.setLabel(binding, target, label, present)
     })
@@ -275,15 +293,38 @@ export class OpenspecIssuesEngine {
     }
   }
 
-  async #completePhase(binding: BindingConfig, key: string, pr: NormalizedPullRequest, phase: Phase): Promise<void> {
+  async #completePhase(
+    binding: BindingConfig,
+    key: string,
+    pr: NormalizedPullRequest,
+    phase: Phase,
+  ): Promise<void> {
     const item = this.#item(key) as WorkItemRecord
     if (phase !== 'explore') {
-      await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, statusLabel(phase), false)
+      await this.#label(
+        binding,
+        key,
+        { target: 'issue', number: item.issueNumber },
+        statusLabel(phase),
+        false,
+      )
       if (pr.number > 0) {
-        await this.#label(binding, key, { target: 'pr', number: pr.number }, statusLabel(phase), false)
+        await this.#label(
+          binding,
+          key,
+          { target: 'pr', number: pr.number },
+          statusLabel(phase),
+          false,
+        )
       }
     }
-    await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, DONE_LABEL[phase], true)
+    await this.#label(
+      binding,
+      key,
+      { target: 'issue', number: item.issueNumber },
+      DONE_LABEL[phase],
+      true,
+    )
   }
 
   async #dispatch(binding: BindingConfig, key: string): Promise<void> {
@@ -301,7 +342,8 @@ export class OpenspecIssuesEngine {
     const session = await this.#ensureSession(binding, key)
     if (session.state === 'attention' || session.sessionConfirmed !== true) return
     const current = this.#item(key) as WorkItemRecord
-    if (current.pending === undefined || current.phase === undefined || current.job !== undefined) return
+    if (current.pending === undefined || current.phase === undefined || current.job !== undefined)
+      return
     const pending = current.pending
     const adapter = this.#adapter(binding)
     if (pending.phase !== current.phase || pending.generation !== current.generation) {
@@ -444,7 +486,13 @@ export class OpenspecIssuesEngine {
           }
         })
         await this.#syncStartLabels(binding, key)
-        await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, ATTENTION_LABEL, false)
+        await this.#label(
+          binding,
+          key,
+          { target: 'issue', number: item.issueNumber },
+          ATTENTION_LABEL,
+          false,
+        )
         await this.#dispatch(binding, key)
         return
       }
@@ -579,7 +627,8 @@ export class OpenspecIssuesEngine {
                 generation: current.generation,
                 reason: 'phase-start',
               }
-              if (pendingNext === 'propose' && current.planIteration === 0) current.planIteration = 1
+              if (pendingNext === 'propose' && current.planIteration === 0)
+                current.planIteration = 1
             }
           })
           if (startNext !== undefined) {
@@ -612,7 +661,8 @@ export class OpenspecIssuesEngine {
         if (feedback.length > 0) {
           const batch = feedback.map((comment) => `${comment.id}:${comment.revision}`).join(',')
           this.#commit(key, (current) => {
-            for (const comment of feedback) current.processedRevisions[comment.id] = comment.revision
+            for (const comment of feedback)
+              current.processedRevisions[comment.id] = comment.revision
             current.pending = {
               key: `pr-comments:${batch}`,
               phase: current.phase as Phase,
@@ -639,9 +689,7 @@ export class OpenspecIssuesEngine {
       const job = item.job
       if (job === undefined) return
       const eventPage =
-        events === undefined
-          ? await this.#sessions.events(sessionId, job.cursor ?? 0)
-          : events
+        events === undefined ? await this.#sessions.events(sessionId, job.cursor ?? 0) : events
       const completion = promptCompletion(eventPage, job.requestId, job.cursor ?? 0)
       if (!completion.completed) {
         if (completion.found && job.state === 'dispatching') {
@@ -655,7 +703,10 @@ export class OpenspecIssuesEngine {
       this.#commit(key, (current) => {
         current.lastCompletedJob = job.id
         current.job = undefined
-        if (current.state === 'attention' && current.attentionReason?.startsWith('prompt delivery') === true) {
+        if (
+          current.state === 'attention' &&
+          current.attentionReason?.startsWith('prompt delivery') === true
+        ) {
           current.state = 'working'
           current.attentionReason = undefined
         }
@@ -674,7 +725,9 @@ export class OpenspecIssuesEngine {
     for (const item of Object.values(state.items)) {
       if (
         item.job !== undefined &&
-        (item.job.state === 'queued' || item.job.state === 'unknown' || item.job.state === 'dispatching')
+        (item.job.state === 'queued' ||
+          item.job.state === 'unknown' ||
+          item.job.state === 'dispatching')
       ) {
         await this.syncSession(item.sessionId)
       }
@@ -696,7 +749,8 @@ export class OpenspecIssuesEngine {
     const found = Object.entries(this.#store.read().items).find(
       ([, item]) => item.sessionId === sessionId && item.job !== undefined,
     )
-    if (found === undefined) throw new OrchestratorError('not-active-session', 'caller is not the active lead session')
+    if (found === undefined)
+      throw new OrchestratorError('not-active-session', 'caller is not the active lead session')
     const [key, item] = found
     if (item.job?.generation !== item.generation) {
       throw new OrchestratorError('stale-generation', 'the job was superseded')
@@ -706,7 +760,8 @@ export class OpenspecIssuesEngine {
 
   #bindingOf(item: WorkItemRecord): BindingConfig {
     const binding = this.#bindings.get(item.bindingId)
-    if (binding === undefined) throw new OrchestratorError('binding-unavailable', 'work item binding is unavailable')
+    if (binding === undefined)
+      throw new OrchestratorError('binding-unavailable', 'work item binding is unavailable')
     return binding
   }
 
@@ -721,9 +776,15 @@ export class OpenspecIssuesEngine {
     const adapter = this.#adapter(binding)
     if (op === 'summary') {
       const body = typeof input.body === 'string' ? input.body : ''
-      if (body.trim() === '') throw new OrchestratorError('invalid-request', 'summary body is required')
+      if (body.trim() === '')
+        throw new OrchestratorError('invalid-request', 'summary body is required')
       const marker = markerFor(`item:${item.workItemId}`)
-      await adapter.upsertComment(binding, { target: 'issue', number: item.issueNumber, body, marker })
+      await adapter.upsertComment(binding, {
+        target: 'issue',
+        number: item.issueNumber,
+        body,
+        marker,
+      })
       return { ok: true, op }
     }
     if (op === 'answer') {
@@ -734,7 +795,8 @@ export class OpenspecIssuesEngine {
       }
       const targetType = input.targetType === 'pr' ? 'pr' : 'issue'
       const number = targetType === 'pr' ? Number(input.number) : item.issueNumber
-      if (!Number.isInteger(number) || number <= 0) throw new OrchestratorError('invalid-request', 'target number is invalid')
+      if (!Number.isInteger(number) || number <= 0)
+        throw new OrchestratorError('invalid-request', 'target number is invalid')
       const marker = markerFor(`answer:${item.workItemId}:${operationId}`)
       await adapter.upsertComment(binding, { target: targetType, number, body, marker })
       return { ok: true, op }
@@ -742,11 +804,18 @@ export class OpenspecIssuesEngine {
     if (op === 'ask') {
       const question = typeof input.question === 'string' ? input.question.trim() : ''
       const operationId = typeof input.operationId === 'string' ? input.operationId : ''
-      if (question === '' || operationId === '') throw new OrchestratorError('invalid-request', 'question and operationId are required')
-      if (item.pendingQuestion !== undefined) throw new OrchestratorError('question-pending', 'an owner question is already open')
+      if (question === '' || operationId === '')
+        throw new OrchestratorError('invalid-request', 'question and operationId are required')
+      if (item.pendingQuestion !== undefined)
+        throw new OrchestratorError('question-pending', 'an owner question is already open')
       const questionId = `question:${item.workItemId}:${operationId}`
       const marker = markerFor(questionId)
-      const ref = await adapter.upsertComment(binding, { target: 'issue', number: item.issueNumber, body: question, marker })
+      const ref = await adapter.upsertComment(binding, {
+        target: 'issue',
+        number: item.issueNumber,
+        body: question,
+        marker,
+      })
       this.#commit(key, (current) => {
         current.pendingQuestion = {
           id: questionId,
@@ -763,30 +832,37 @@ export class OpenspecIssuesEngine {
     }
     if (op === 'ensurePr') {
       const phase = item.phase
-      if (phase === undefined || phase === 'explore') throw new OrchestratorError('invalid-phase', 'pull request is not applicable')
+      if (phase === undefined || phase === 'explore')
+        throw new OrchestratorError('invalid-phase', 'pull request is not applicable')
       const title = typeof input.title === 'string' ? input.title : ''
       const body = typeof input.body === 'string' ? input.body : ''
-      if (title.trim() === '' || body.trim() === '') throw new OrchestratorError('invalid-request', 'PR title and body are required')
+      if (title.trim() === '' || body.trim() === '')
+        throw new OrchestratorError('invalid-request', 'PR title and body are required')
       const iteration = phase === 'propose' ? Math.max(1, item.planIteration) : 1
       const marker = markerFor(`pr:${item.workItemId}:${phase}:${String(iteration)}`)
       const recordId = `pr:${phase}:${String(iteration)}`
       const headBranch = `openspec/${String(item.issueNumber)}/${phase}-${String(iteration)}`
-      const pr = await this.#op<NormalizedPullRequest>(key, {
-        id: recordId,
-        kind: 'pr',
-        state: 'pending',
-        marker,
-        phase,
-        generation: item.generation,
-      }, async () => {
-        return await adapter.ensurePullRequest(binding, {
-          headBranch,
-          baseBranch: binding.targetBranch,
-          title,
-          body,
+      const pr = await this.#op<NormalizedPullRequest>(
+        key,
+        {
+          id: recordId,
+          kind: 'pr',
+          state: 'pending',
           marker,
-        })
-      }, () => ({}))
+          phase,
+          generation: item.generation,
+        },
+        async () => {
+          return await adapter.ensurePullRequest(binding, {
+            headBranch,
+            baseBranch: binding.targetBranch,
+            title,
+            body,
+            marker,
+          })
+        },
+        () => ({}),
+      )
       this.#commit(key, (current) => {
         const existing = current.prs.find((entry) => entry.number === pr.number)
         const phasePrRecord: PhasePr = {
@@ -806,22 +882,51 @@ export class OpenspecIssuesEngine {
     }
     if (op === 'reportPublished') {
       const phase = item.phase
-      if (phase === undefined || item.state === 'attention') throw new OrchestratorError('invalid-phase', 'no active phase')
-      if (item.generation !== item.job?.generation) throw new OrchestratorError('stale-generation', 'job is stale')
+      if (phase === undefined || item.state === 'attention')
+        throw new OrchestratorError('invalid-phase', 'no active phase')
+      if (item.generation !== item.job?.generation)
+        throw new OrchestratorError('stale-generation', 'job is stale')
       let prNumber: number | undefined
       if (phase !== 'explore') {
         const pr = phasePr(item, phase, phase === 'propose' ? item.planIteration : 1)
         if (pr === undefined || pr.state !== 'open' || pr.targetBranch !== binding.targetBranch) {
-          throw new OrchestratorError('pr-required', 'the phase pull request is not open for the configured target')
+          throw new OrchestratorError(
+            'pr-required',
+            'the phase pull request is not open for the configured target',
+          )
         }
         prNumber = pr.number
       }
-      await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, INTENT_LABELS[phase], false)
-      await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, statusLabel(phase), true)
+      await this.#label(
+        binding,
+        key,
+        { target: 'issue', number: item.issueNumber },
+        INTENT_LABELS[phase],
+        false,
+      )
+      await this.#label(
+        binding,
+        key,
+        { target: 'issue', number: item.issueNumber },
+        statusLabel(phase),
+        true,
+      )
       if (prNumber !== undefined) {
-        await this.#label(binding, key, { target: 'pr', number: prNumber }, statusLabel(phase), true)
+        await this.#label(
+          binding,
+          key,
+          { target: 'pr', number: prNumber },
+          statusLabel(phase),
+          true,
+        )
       }
-      await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, ATTENTION_LABEL, false)
+      await this.#label(
+        binding,
+        key,
+        { target: 'issue', number: item.issueNumber },
+        ATTENTION_LABEL,
+        false,
+      )
       this.#commit(key, (current) => {
         current.state = 'review'
         current.intent = undefined
@@ -830,7 +935,10 @@ export class OpenspecIssuesEngine {
       return { ok: true, op, state: 'review' }
     }
     if (op === 'park') {
-      const reason = typeof input.reason === 'string' && input.reason.trim() !== '' ? input.reason.trim() : 'owner attention required'
+      const reason =
+        typeof input.reason === 'string' && input.reason.trim() !== ''
+          ? input.reason.trim()
+          : 'owner attention required'
       this.#commit(key, (current) => {
         current.state = 'attention'
         current.attentionReason = reason.slice(0, 300)
@@ -842,7 +950,8 @@ export class OpenspecIssuesEngine {
   }
 
   async rebind(itemKeyValue: string, sessionId: string): Promise<void> {
-    if (!(await this.#sessions.exists(sessionId))) throw new OrchestratorError('session-not-found', 'the named session does not exist')
+    if (!(await this.#sessions.exists(sessionId)))
+      throw new OrchestratorError('session-not-found', 'the named session does not exist')
     this.#commit(itemKeyValue, (item) => {
       item.sessionHistory = [...(item.sessionHistory ?? []), item.sessionId]
       item.sessionId = sessionId
@@ -855,9 +964,15 @@ export class OpenspecIssuesEngine {
   async retry(itemKeyValue: string): Promise<void> {
     const item = this.#item(itemKeyValue)
     if (item === undefined) throw new OrchestratorError('item-missing', 'work item is not known')
-    if (item.sessionConfirmed !== true) throw new OrchestratorError('session-not-confirmed', 'retry cannot create a session')
+    if (item.sessionConfirmed !== true)
+      throw new OrchestratorError('session-not-confirmed', 'retry cannot create a session')
     this.#commit(itemKeyValue, (current) => {
-      current.state = current.phase === undefined ? 'idle' : current.state === 'attention' ? 'working' : current.state
+      current.state =
+        current.phase === undefined
+          ? 'idle'
+          : current.state === 'attention'
+            ? 'working'
+            : current.state
       current.attentionReason = undefined
       if (current.phase !== undefined) {
         current.pending = {
@@ -877,7 +992,12 @@ export class OpenspecIssuesEngine {
       if (item.state === 'attention') counts.parked += 1
       else if (item.state === 'waiting-owner') counts.waiting += 1
       else if (item.state === 'done') counts.done += 1
-      else if (item.job?.state === 'queued' || item.job?.state === 'dispatching' || item.job?.state === 'unknown') counts.running += 1
+      else if (
+        item.job?.state === 'queued' ||
+        item.job?.state === 'dispatching' ||
+        item.job?.state === 'unknown'
+      )
+        counts.running += 1
       else if (item.pending !== undefined || item.state === 'working') counts.queued += 1
     }
     return {
@@ -894,7 +1014,12 @@ export class OpenspecIssuesEngine {
         phase: item.phase ?? null,
         state: item.state,
         sessionId: item.sessionId,
-        prs: item.prs.map((pr) => ({ phase: pr.phase, iteration: pr.iteration, url: pr.url, state: pr.state })),
+        prs: item.prs.map((pr) => ({
+          phase: pr.phase,
+          iteration: pr.iteration,
+          url: pr.url,
+          state: pr.state,
+        })),
         attentionReason: item.attentionReason ?? null,
       })),
     }
