@@ -1,0 +1,6 @@
+# Composition fragment for @dsh-studio/plugin-openspec-issues.
+#
+# Host-only and opt-in. The row stays inert until an owner enables it with
+# valid tracker bindings.
+rows:
+  - id: dsh-studio-openspec-issues

@@ -17,6 +17,7 @@
     { "path": "./packages/plugin-observability" },
     { "path": "./packages/plugin-onedev-cli" },
     { "path": "./packages/plugin-openspec" },
+    { "path": "./packages/plugin-openspec-issues" },
     { "path": "./packages/plugin-ponytail" },
     { "path": "./packages/plugin-question-timeout" },
     { "path": "./packages/plugin-refactoring" },
