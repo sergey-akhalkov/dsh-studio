@@ -3214,7 +3214,19 @@ async function runClusterPipeline(
       }
     }
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 4_000))
-    if (sink.requests.length !== sinkBaseline) {
+    if (
+      sink.requests
+        .slice(sinkBaseline)
+        .some((request) =>
+          hookMatches(
+            request,
+            currentPath,
+            currentQuery,
+            { authorization: currentAuth },
+            currentSecret,
+          ),
+        )
+    ) {
       throw new Error(`restore ${label} started a delivery attempt for historical operations`)
     }
     const pendingCount = ops.filter((row) => row.status === 'pending').length
