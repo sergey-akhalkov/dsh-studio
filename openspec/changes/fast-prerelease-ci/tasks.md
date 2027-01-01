@@ -18,7 +18,7 @@
 - [x] 3.3 Map every delta requirement and scenario, proposal goal, and design decision to code, test, or guidance evidence in `reviews/conformance.md` on the final tree; fix any gap before proceeding. Verify every row has concrete evidence and no requirement or scenario is missing.
 - [x] 3.4 Run the full affected-module gate with `DSH_SKIP_UPDATE=1 pnpm verify:changed` across the integrated tree; resolve failures and confirm the command exits successfully. Confirm no generated output drift remains with `git diff --exit-code` and `pnpm gen:check`.
 - [x] 3.5 Run the independent integration review over the combined implementation at the final reviewed commit against the delta specs and design, including confirmation that no visible interface or motion evidence applies; record the verdict and evidence in `reviews/integration-review.md`. Fix and rerun any must-fix findings before PASS. A base, code, requirement, design, or task change after PASS invalidates it.
-- [ ] 3.6 After integration PASS, push the reviewed commit, open the implementation PR, and confirm it is mergeable with no merge conflicts; never merge it. If the target advanced or PR maintenance changes the base or code, return to task 3.2 and obtain a fresh integration PASS before updating or opening the PR. Verify with the PR mergeability state.
+- [x] 3.6 After integration PASS, push the reviewed commit, open the implementation PR, and confirm it is mergeable with no merge conflicts; never merge it. If the target advanced or PR maintenance changes the base or code, return to task 3.2 and obtain a fresh integration PASS before updating or opening the PR. Verify with the PR mergeability state.
 
 ## Workflow follow-up
 
