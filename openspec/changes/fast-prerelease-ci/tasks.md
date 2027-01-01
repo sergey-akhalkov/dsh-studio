@@ -3,7 +3,7 @@
 ## 1. Lane 1: CI validation policy
 
 - [x] 1.1 Replace the alpha-only test policy with a three-mode CI policy. In `scripts/test/release-ci-policy.test.ts`, first require `skip` for main-branch alpha/RC version transitions, `full` for stable version transitions and stable recovery dispatches, `affected` for pull requests, non-main or unchanged-version pushes, plain dispatches, and legacy or other prerelease versions, and fail-closed behavior for unreadable or invalid candidates; run `DSH_SKIP_UPDATE=1 pnpm exec vitest run scripts/test/release-ci-policy.test.ts` and observe RED. Move `scripts/release-test-policy.ts` to `scripts/release-ci-policy.ts`, emit `validation_mode`, preserve CLI `GITHUB_OUTPUT` behavior, and remove the old policy and test files. Verify the same Vitest command passes, then do a bounded simplification pass over the new module and tests without changing behavior.
-- [ ] 1.2 Run the independent lane review for Lane 1 after task 1.1 is green. The reviewer reads the lane diff, tests, command result, and applicable specs/design, checks paths outside the lane were not changed, and records PASS or must-fix findings; fix and re-review any findings before marking this complete.
+- [x] 1.2 Run the independent lane review for Lane 1 after task 1.1 is green. The reviewer reads the lane diff, tests, command result, and applicable specs/design, checks paths outside the lane were not changed, and records PASS or must-fix findings; fix and re-review any findings before marking this complete.
 
 ## 2. Lane 2: Workflow routing and stable validation
 
