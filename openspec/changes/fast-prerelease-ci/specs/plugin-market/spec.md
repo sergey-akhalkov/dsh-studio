@@ -40,8 +40,8 @@ deployment MUST publish no Release. Reruns MUST leave an existing Release and it
 
 #### Scenario: Successful prerelease release
 
-- **WHEN** the release gate and Pages deployment succeed for an automated alpha or RC tag `v<version>` after release-only CI
-- **THEN** a prerelease GitHub Release for `v<version>` exists with its prepared notes
+- **WHEN** the release gate and Pages deployment succeed for a manual alpha or RC tag `v<version>` after release-only CI
+- **THEN** a prerelease GitHub Release for `v<version>` exists with notes generated from repository history
 - **AND** no validation job is required for that publication
 
 #### Scenario: Successful manual release

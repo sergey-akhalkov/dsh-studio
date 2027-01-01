@@ -32,7 +32,7 @@ Alpha and RC release commits SHALL enter release-only CI before DSH matrix resol
 
 #### Scenario: Legacy or other prerelease version validates
 
-- **WHEN** a version-changing push uses a legacy, beta, malformed, or otherwise unsupported prerelease
+- **WHEN** a version-changing push uses valid semver in a legacy, beta, or other unsupported channel
 - **THEN** it retains validation and does not replace the release gate's channel refusal
 
 #### Scenario: Manual validation dispatch validates
@@ -76,11 +76,31 @@ A stable release commit on `main` and a verified stable recovery dispatch SHALL 
 - **WHEN** a main-branch push does not change an existing stable version
 - **THEN** it retains affected-module validation and cannot publish as a stable release
 
+### Requirement: Local release preparation gates
+
+Local release preparation SHALL retain its channel gates independently of CI. Alpha SHALL run the static gate and skip affected-module Vitest. RC and stable SHALL run the full preparation gate. A CI route MUST NOT remove or weaken these local preparation gates.
+
+#### Scenario: Alpha local preparation
+
+- **WHEN** an alpha release is prepared locally
+- **THEN** the static gate runs
+- **AND** affected-module Vitest is skipped
+
+#### Scenario: RC local preparation
+
+- **WHEN** an RC release is prepared locally
+- **THEN** the full preparation gate runs
+
+#### Scenario: Stable local preparation
+
+- **WHEN** a stable release is prepared locally
+- **THEN** the full preparation gate runs
+
 ## MODIFIED Requirements
 
 ### Requirement: Channel-specific release gates
 
-Alpha releases MAY publish with a blocked Hindsight report. RC releases require a passing report; an owner-requested interim RC carrying `Hindsight-Interim-Release: owner-requested` while Hindsight uses the old flow MAY publish with only a structurally valid blocked report without failed checks, is not a verified delivery RC, and does not complete delivery. Stable requires a passing report. The release gate MUST enforce this policy on every route, including release-only CI.
+Alpha releases MAY publish with a blocked Hindsight report. RC requires a passing report; an owner-requested interim RC carrying `Hindsight-Interim-Release: owner-requested` while Hindsight uses the old flow MAY publish with only a structurally valid blocked report without failed checks, is not a verified delivery RC, and does not complete delivery. Stable requires a passing report. The release gate MUST enforce this policy on every route, including release-only CI.
 
 #### Scenario: Alpha with blocked acceptance
 
