@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ERROR_JSON_KEYS, OPERATION_HISTORY_ARTIFACT_FILE, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
+import { ERROR_JSON_KEYS, KNOWN_OPERATION_TYPES, OPERATION_HISTORY_ARTIFACT_FILE, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
 import { bankFolderName } from './export-archive.js';
 import { packArchive } from './export-zip.js';
 import { compareSnapshotFreshness, createSnapshotMetadata, retainLosingSnapshot, snapshotChecksums, } from './snapshot-version.js';
@@ -26,22 +26,6 @@ const ASYNC_OPERATION_KEYS = new Set([
     'task_payload',
     'next_retry_at',
     'serialization_key',
-]);
-const KNOWN_OPERATION_TYPES = new Set([
-    'webhook_delivery',
-    'export_bank',
-    'import_bank',
-    'consolidation',
-    'mental_model_refresh',
-    'observation_recompute',
-    'recompute_observations',
-    'retain',
-    'reflect',
-    'document_import',
-    'bank_config_update',
-    'knowledge_page_refresh',
-    'refresh_mental_models',
-    'run_consolidation',
 ]);
 const WEBHOOK_MANIFEST_KEYS = new Set([
     'id',

@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path'
 import {
   ERROR_JSON_KEYS,
   type GenerationWebhookMetadata,
+  KNOWN_OPERATION_TYPES,
   OPERATION_HISTORY_ARTIFACT_FILE,
   type OperationHistoryArtifact,
   parseOperationHistoryArtifact,
@@ -52,23 +53,6 @@ const ASYNC_OPERATION_KEYS = new Set([
   'task_payload',
   'next_retry_at',
   'serialization_key',
-])
-
-const KNOWN_OPERATION_TYPES = new Set([
-  'webhook_delivery',
-  'export_bank',
-  'import_bank',
-  'consolidation',
-  'mental_model_refresh',
-  'observation_recompute',
-  'recompute_observations',
-  'retain',
-  'reflect',
-  'document_import',
-  'bank_config_update',
-  'knowledge_page_refresh',
-  'refresh_mental_models',
-  'run_consolidation',
 ])
 
 const WEBHOOK_MANIFEST_KEYS = new Set([

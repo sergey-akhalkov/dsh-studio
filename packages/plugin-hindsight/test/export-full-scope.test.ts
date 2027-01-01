@@ -821,6 +821,12 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
       last_retry_error: 'request timed out',
       last_attempt_at: '2026-12-30T09:10:00Z',
     })
+    const built = buildGeneration({
+      banks: [{ bankId: 'bank-1', sanitized: result }],
+      writerNodeId: 'pc-1',
+      writerGeneration: 1,
+    })
+    expect(() => validateGenerationForPublication(built.files, { sentinels: [] })).not.toThrow()
   })
 
   it('collects secrets from non-webhook operation payloads and keeps them out of the generation guard path', async () => {

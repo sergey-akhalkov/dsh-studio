@@ -64,7 +64,7 @@ const ASYNC_OPERATION_KEYS = new Set([
   'serialization_key',
 ])
 
-const KNOWN_OPERATION_TYPES = new Set([
+export const KNOWN_OPERATION_TYPES = new Set([
   'webhook_delivery',
   'export_bank',
   'export_documents',
