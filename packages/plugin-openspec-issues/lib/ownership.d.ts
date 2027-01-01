@@ -18,10 +18,16 @@ export interface AcquireOwnerOptions {
     renameSync?: (from: string, to: string) => void;
     guardTimeoutMs?: number;
     guardStaleMs?: number;
+    claimStaleMs?: number;
     /** Test seam: runs after observing a stale guard and before creating its recovery claim. */
     onGuardStale?: (guard: {
         identity: string;
         token?: string;
+    }) => void;
+    /** Test seam: runs after creating the guard directory and before publishing its token. */
+    afterGuardCreated?: (guard: {
+        identity: string;
+        path: string;
     }) => void;
 }
 /** Acquire the one local writer lock and fence later work by a monotonic epoch. */

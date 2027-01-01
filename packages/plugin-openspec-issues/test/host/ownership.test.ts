@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +16,11 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { acquireOwner, OwnershipError } from '../../lib/ownership.js'
+
+function tokenClaimPath(dir: string, token: string): string {
+  const identity = createHash('sha256').update(`token\0${token}`).digest('hex')
+  return join(dir, `.owner.guard.claim.${identity}`)
+}
 
 describe('openspec issues local coordinator ownership', () => {
   it('allows one live coordinator and advances the epoch on reacquisition', () => {
@@ -313,6 +319,124 @@ describe('openspec issues local coordinator ownership', () => {
       }),
     ).toThrow(/busy|coordinator/i)
 
+    expect(readFileSync(join(guard, 'token'), 'utf8')).toBe('fresh-token')
+    expect(existsSync(join(dir, 'owner.lock'))).toBe(false)
+    expect(existsSync(join(dir, 'owner.epoch.json'))).toBe(false)
+    expect(readdirSync(dir).sort()).toEqual(['owner.guard'])
+  })
+
+  it('recovers an orphaned claim from a crashed process and yields exactly one lease', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-orphan-'))
+    const guard = join(dir, 'owner.guard')
+    mkdirSync(guard)
+    writeFileSync(join(guard, 'token'), 'old-token', 'utf8')
+    const stale = new Date(Date.now() - 60_000)
+    utimesSync(guard, stale, stale)
+    writeFileSync(
+      join(dir, 'owner.lock'),
+      JSON.stringify({
+        ownerId: 'dead',
+        pid: 424242,
+        epoch: 4,
+        acquiredAt: '2027-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":4}\n', 'utf8')
+    const orphanClaim = tokenClaimPath(dir, 'old-token')
+    writeFileSync(
+      orphanClaim,
+      `${JSON.stringify({ id: 'orphan', pid: 424242, createdAt: stale.getTime() })}\n`,
+      'utf8',
+    )
+    utimesSync(orphanClaim, stale, stale)
+
+    let winner: ReturnType<typeof acquireOwner> | undefined
+    let interleaved = false
+    expect(() =>
+      acquireOwner(dir, {
+        ownerId: 'late',
+        pid: 102,
+        isAlive: (pid) => pid !== 424242,
+        guardTimeoutMs: 100,
+        guardStaleMs: 2000,
+        claimStaleMs: 2000,
+        onGuardStale: () => {
+          if (interleaved) return
+          interleaved = true
+          winner = acquireOwner(dir, {
+            ownerId: 'winner',
+            pid: 101,
+            isAlive: (pid) => pid !== 424242,
+            guardTimeoutMs: 500,
+            guardStaleMs: 2000,
+            claimStaleMs: 2000,
+          })
+        },
+      }),
+    ).toThrow(/another live coordinator/i)
+
+    if (winner === undefined) throw new Error('missing crash recovery winner')
+    expect(winner.epoch).toBe(5)
+    winner.assertCurrent()
+    expect(JSON.parse(readFileSync(join(dir, 'owner.lock'), 'utf8'))).toMatchObject({
+      ownerId: 'winner',
+      epoch: 5,
+    })
+    expect(existsSync(orphanClaim)).toBe(false)
+    expect(readdirSync(dir).filter((name) => name.startsWith('.owner.guard.'))).toEqual([])
+    winner.release()
+    expect(existsSync(guard)).toBe(false)
+  })
+
+  it('recovers a zero-length orphan claim once it is stale', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-empty-claim-'))
+    const guard = join(dir, 'owner.guard')
+    mkdirSync(guard)
+    writeFileSync(join(guard, 'token'), 'old-token', 'utf8')
+    const stale = new Date(Date.now() - 60_000)
+    utimesSync(guard, stale, stale)
+    const orphanClaim = tokenClaimPath(dir, 'old-token')
+    writeFileSync(orphanClaim, '', 'utf8')
+    utimesSync(orphanClaim, stale, stale)
+
+    const lease = acquireOwner(dir, {
+      ownerId: 'recovered',
+      pid: 101,
+      guardTimeoutMs: 500,
+      guardStaleMs: 2000,
+      claimStaleMs: 2000,
+    })
+    expect(lease.epoch).toBe(1)
+    lease.assertCurrent()
+    expect(existsSync(orphanClaim)).toBe(false)
+    expect(readdirSync(dir).filter((name) => name.startsWith('.owner.guard.'))).toEqual([])
+    lease.release()
+    expect(existsSync(guard)).toBe(false)
+  })
+
+  it('keeps a fresh guard when its delayed token publication fails after recovery', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-delayed-'))
+    const guard = join(dir, 'owner.guard')
+    let replaced = false
+    expect(() =>
+      acquireOwner(dir, {
+        ownerId: 'delayed',
+        pid: 102,
+        guardTimeoutMs: 60,
+        guardStaleMs: 2000,
+        claimStaleMs: 2000,
+        afterGuardCreated: ({ path }) => {
+          if (replaced) return
+          replaced = true
+          rmdirSync(path)
+          mkdirSync(path)
+          writeFileSync(join(path, 'token'), 'fresh-token', 'utf8')
+        },
+      }),
+    ).toThrow(/busy|coordinator/i)
+
+    expect(existsSync(guard)).toBe(true)
     expect(readFileSync(join(guard, 'token'), 'utf8')).toBe('fresh-token')
     expect(existsSync(join(dir, 'owner.lock'))).toBe(false)
     expect(existsSync(join(dir, 'owner.epoch.json'))).toBe(false)

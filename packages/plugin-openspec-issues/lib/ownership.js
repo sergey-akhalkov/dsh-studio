@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync, } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { join } from 'node:path';
 export class OwnershipError extends Error {
     code;
@@ -105,6 +105,22 @@ function statGuard(guardPath) {
         throw new OwnershipError('invalid-lock', 'openspec-issues: owner guard cannot be inspected');
     }
 }
+function statClaimFile(path) {
+    try {
+        const stat = statSync(path, { bigint: true });
+        if (!stat.isFile()) {
+            throw new OwnershipError('invalid-lock', 'openspec-issues: owner guard claim is not a file');
+        }
+        return stat;
+    }
+    catch (error) {
+        if (error instanceof OwnershipError)
+            throw error;
+        if (error.code === 'ENOENT')
+            return undefined;
+        throw new OwnershipError('invalid-lock', 'openspec-issues: owner guard claim cannot be inspected');
+    }
+}
 function observeGuard(root) {
     const guardPath = join(root, GUARD_DIR);
     const tokenPath = join(guardPath, GUARD_TOKEN);
@@ -139,60 +155,211 @@ function observeGuard(root) {
     }
     throw new OwnershipError('coordinator-active', 'openspec-issues: owner guard is changing');
 }
+function observeClaim(path) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const before = statClaimFile(path);
+        if (before === undefined)
+            return { state: 'absent' };
+        let text;
+        try {
+            text = readFileSync(path, 'utf8');
+        }
+        catch (error) {
+            if (error.code === 'ENOENT')
+                continue;
+            throw new OwnershipError('invalid-lock', 'openspec-issues: owner guard claim cannot be read');
+        }
+        const after = statClaimFile(path);
+        if (after === undefined)
+            continue;
+        if (after.dev !== before.dev ||
+            after.ino !== before.ino ||
+            after.birthtimeNs !== before.birthtimeNs) {
+            continue;
+        }
+        const inode = inodeIdentity(after);
+        const mtimeMs = Number(after.mtimeNs) / 1_000_000;
+        try {
+            const value = JSON.parse(text);
+            if (typeof value.id === 'string' &&
+                value.id !== '' &&
+                typeof value.pid === 'number' &&
+                Number.isInteger(value.pid) &&
+                value.pid > 0 &&
+                typeof value.createdAt === 'number' &&
+                Number.isFinite(value.createdAt)) {
+                return {
+                    state: 'complete',
+                    inode,
+                    mtimeMs,
+                    id: value.id,
+                    pid: value.pid,
+                    createdAt: value.createdAt,
+                };
+            }
+        }
+        catch {
+            // A zero-length or partially written claim is recoverable once stale.
+        }
+        return { state: 'incomplete', inode, mtimeMs };
+    }
+    throw new OwnershipError('coordinator-active', 'openspec-issues: owner guard claim is changing');
+}
 function isStaleGuard(guard, staleMs) {
     return guard.state !== 'absent' && Date.now() - guard.mtimeMs >= staleMs;
+}
+function isStaleClaim(claim, staleMs, isAlive) {
+    if (claim.state === 'absent')
+        return false;
+    const now = Date.now();
+    if (claim.state === 'complete') {
+        if (!isAlive(claim.pid))
+            return true;
+        return Math.max(now - claim.mtimeMs, now - claim.createdAt) >= staleMs;
+    }
+    return now - claim.mtimeMs >= staleMs;
 }
 function claimPath(root, identity) {
     return join(root, `.owner.guard.claim.${identity}`);
 }
-function acquireGuardClaim(root, identity) {
-    const path = claimPath(root, identity);
+function publishClaimFile(root, path) {
     const id = randomUUID();
-    let fd;
+    const temporary = join(root, `.owner.guard.claim-tmp.${randomUUID()}`);
+    const record = { id, pid: process.pid, createdAt: Date.now() };
     try {
-        fd = openSync(path, 'wx');
-    }
-    catch (error) {
-        if (error.code === 'EEXIST')
-            return undefined;
-        throw error;
-    }
-    try {
-        writeSync(fd, `${JSON.stringify({ id, pid: process.pid, createdAt: Date.now() })}\n`);
-    }
-    catch (error) {
-        closeSync(fd);
+        writeFileSync(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', flag: 'wx' });
+        const stat = statSync(temporary, { bigint: true });
         try {
-            unlinkSync(path);
+            linkSync(temporary, path);
+        }
+        catch (error) {
+            if (error.code === 'EEXIST')
+                return undefined;
+            throw error;
+        }
+        return { path, id, inode: inodeIdentity(stat) };
+    }
+    finally {
+        try {
+            unlinkSync(temporary);
         }
         catch {
-            // Preserve the claim write failure.
+            // The unique temporary name is harmless if cleanup loses a race or crashes.
         }
-        throw error;
     }
-    closeSync(fd);
-    return { path, id };
 }
-function releaseGuardClaim(claim) {
+function removeFileInstance(root, path, expectedInode) {
+    const trash = join(root, `.owner.guard.reclaimed.${randomUUID()}`);
     try {
-        const current = JSON.parse(readFileSync(claim.path, 'utf8'));
-        if (current.id !== claim.id)
-            return;
-    }
-    catch {
-        return;
-    }
-    try {
-        unlinkSync(claim.path);
+        renameSync(path, trash);
     }
     catch (error) {
-        if (error.code !== 'ENOENT')
+        if (error.code === 'ENOENT')
+            return false;
+        throw error;
+    }
+    let moved;
+    try {
+        moved = statSync(trash, { bigint: true });
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return false;
+        throw error;
+    }
+    if (inodeIdentity(moved) !== expectedInode) {
+        // A fresh file replaced the observed one; restore that exact instance when the path is free.
+        try {
+            linkSync(trash, path);
+        }
+        catch (error) {
+            if (error.code !== 'EEXIST')
+                throw error;
+        }
+        try {
+            unlinkSync(trash);
+        }
+        catch {
+            // The path already holds another claim; the displaced instance is no longer authoritative.
+        }
+        return false;
+    }
+    try {
+        unlinkSync(trash);
+    }
+    catch {
+        // The exact removed instance is already gone from the live path.
+    }
+    return true;
+}
+function isClaimHeld(claim) {
+    try {
+        const current = observeClaim(claim.path);
+        return current.state === 'complete' && current.inode === claim.inode && current.id === claim.id;
+    }
+    catch (error) {
+        if (error instanceof OwnershipError)
+            return false;
+        throw error;
+    }
+}
+function releaseGuardClaim(root, claim) {
+    try {
+        const current = observeClaim(claim.path);
+        if (current.state !== 'complete' || current.inode !== claim.inode || current.id !== claim.id) {
+            return;
+        }
+        removeFileInstance(root, claim.path, claim.inode);
+    }
+    catch (error) {
+        if (!(error instanceof OwnershipError))
             throw error;
     }
 }
-function removeCompleteGuard(root, expected) {
+function acquireGuardClaim(root, identity, options) {
+    const path = claimPath(root, identity);
+    const staleMs = options.claimStaleMs ?? options.guardStaleMs ?? 30_000;
+    const isAlive = options.isAlive ?? defaultIsAlive;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        const created = publishClaimFile(root, path);
+        if (created !== undefined)
+            return created;
+        const observed = observeClaim(path);
+        if (observed.state === 'absent')
+            continue;
+        if (!isStaleClaim(observed, staleMs, isAlive))
+            return undefined;
+        // Single-flight recovery keyed to the exact stale claim inode.
+        const recoveryPath = `${path}.reclaim.${observed.inode}`;
+        const recovery = publishClaimFile(root, recoveryPath);
+        if (recovery === undefined) {
+            const marker = observeClaim(recoveryPath);
+            if (marker.state === 'absent')
+                continue;
+            if (!isStaleClaim(marker, staleMs, isAlive))
+                return undefined;
+            removeFileInstance(root, recoveryPath, marker.inode);
+            continue;
+        }
+        try {
+            const current = observeClaim(path);
+            if (current.state !== 'absent' &&
+                current.inode === observed.inode &&
+                isStaleClaim(current, staleMs, isAlive)) {
+                removeFileInstance(root, path, current.inode);
+            }
+        }
+        finally {
+            releaseGuardClaim(root, recovery);
+        }
+    }
+    return undefined;
+}
+function removeCompleteGuard(root, expected, claim) {
     const guardPath = join(root, GUARD_DIR);
     for (let attempt = 0; attempt < 50; attempt += 1) {
+        if (!isClaimHeld(claim))
+            return false;
         const current = observeGuard(root);
         if (current.state !== 'complete' ||
             expected.state !== 'complete' ||
@@ -222,8 +389,10 @@ function removeCompleteGuard(root, expected) {
     }
     throw new OwnershipError('coordinator-active', 'openspec-issues: owner guard cannot be removed');
 }
-function removeIncompleteGuard(root, expected) {
+function removeIncompleteGuard(root, expected, claim) {
     for (let attempt = 0; attempt < 50; attempt += 1) {
+        if (!isClaimHeld(claim))
+            return false;
         const current = observeGuard(root);
         if (current.state !== 'incomplete' ||
             expected.state !== 'incomplete' ||
@@ -245,18 +414,20 @@ function removeIncompleteGuard(root, expected) {
     }
     throw new OwnershipError('coordinator-active', 'openspec-issues: owner guard cannot be removed');
 }
-function removeGuardUnderClaim(root, expected) {
+function removeGuardUnderClaim(root, expected, claim) {
     return expected.state === 'complete'
-        ? removeCompleteGuard(root, expected)
-        : removeIncompleteGuard(root, expected);
+        ? removeCompleteGuard(root, expected, claim)
+        : removeIncompleteGuard(root, expected, claim);
 }
-function recoverStaleGuard(root, observed, staleMs) {
+function recoverStaleGuard(root, observed, staleMs, options) {
     if (observed.state === 'absent')
         return false;
-    const claim = acquireGuardClaim(root, observed.identity);
+    const claim = acquireGuardClaim(root, observed.identity, options);
     if (claim === undefined)
         return false;
     try {
+        if (!isClaimHeld(claim))
+            return false;
         const current = observeGuard(root);
         if (current.state === 'absent' ||
             current.state !== observed.state ||
@@ -264,59 +435,118 @@ function recoverStaleGuard(root, observed, staleMs) {
             !isStaleGuard(current, staleMs)) {
             return false;
         }
-        return removeGuardUnderClaim(root, current);
+        return removeGuardUnderClaim(root, current, claim);
     }
     finally {
-        releaseGuardClaim(claim);
+        releaseGuardClaim(root, claim);
     }
 }
-function removeOwnGuard(root, token) {
+function removeOwnGuard(root, token, options) {
     const observed = observeGuard(root);
     if (observed.state !== 'complete' || observed.token !== token)
         return;
-    const claim = acquireGuardClaim(root, observed.identity);
+    const claim = acquireGuardClaim(root, observed.identity, options);
     if (claim === undefined)
         return;
     try {
-        removeCompleteGuard(root, observed);
+        if (!isClaimHeld(claim))
+            return;
+        const current = observeGuard(root);
+        if (current.state !== 'complete' ||
+            current.identity !== observed.identity ||
+            current.token !== token) {
+            return;
+        }
+        removeCompleteGuard(root, current, claim);
     }
     finally {
-        releaseGuardClaim(claim);
+        releaseGuardClaim(root, claim);
+    }
+}
+function removeIncompleteGuardUnderClaim(root, identity, claim) {
+    try {
+        if (!isClaimHeld(claim))
+            return;
+        const current = observeGuard(root);
+        if (current.state !== 'incomplete' || current.identity !== identity)
+            return;
+        rmdirSync(join(root, GUARD_DIR));
+    }
+    catch {
+        // A leftover incomplete guard is recovered by staleness; never remove a different instance.
+    }
+}
+function publishGuardToken(root, options) {
+    const guardPath = join(root, GUARD_DIR);
+    const tokenPath = join(guardPath, GUARD_TOKEN);
+    const incomplete = observeGuard(root);
+    if (incomplete.state !== 'incomplete')
+        return undefined;
+    const identity = incomplete.identity;
+    options.afterGuardCreated?.({ identity, path: guardPath });
+    const claim = acquireGuardClaim(root, identity, options);
+    if (claim === undefined)
+        return undefined;
+    let published = false;
+    let temporary;
+    try {
+        if (!isClaimHeld(claim))
+            return undefined;
+        const current = observeGuard(root);
+        if (current.state !== 'incomplete' || current.identity !== identity)
+            return undefined;
+        const token = randomUUID();
+        temporary = join(guardPath, `.token.${randomUUID()}.tmp`);
+        writeFileSync(temporary, token, { encoding: 'utf8', flag: 'wx' });
+        if (!isClaimHeld(claim))
+            return undefined;
+        const before = observeGuard(root);
+        if (before.state !== 'incomplete' || before.identity !== identity)
+            return undefined;
+        try {
+            linkSync(temporary, tokenPath);
+        }
+        catch (error) {
+            if (error.code === 'EEXIST')
+                return undefined;
+            throw error;
+        }
+        published = true;
+        return { token };
+    }
+    finally {
+        if (temporary !== undefined) {
+            try {
+                unlinkSync(temporary);
+            }
+            catch {
+                // The unique temporary name is harmless and the owning guard is checked below.
+            }
+        }
+        if (!published)
+            removeIncompleteGuardUnderClaim(root, identity, claim);
+        releaseGuardClaim(root, claim);
     }
 }
 function acquireGuard(root, options) {
     const guardPath = join(root, GUARD_DIR);
-    const tokenPath = join(guardPath, GUARD_TOKEN);
     const timeout = options.guardTimeoutMs ?? 5000;
     const staleMs = options.guardStaleMs ?? 30_000;
     const started = Date.now();
-    const token = randomUUID();
     while (true) {
         let created = false;
         try {
             mkdirSync(guardPath);
             created = true;
-            writeFileSync(tokenPath, token, { encoding: 'utf8', flag: 'wx' });
-            return { token };
         }
         catch (error) {
-            if (created) {
-                try {
-                    unlinkSync(tokenPath);
-                }
-                catch {
-                    // Best-effort cleanup of a failed guard creation.
-                }
-                try {
-                    rmdirSync(guardPath);
-                }
-                catch {
-                    // A later stale recovery handles the leftover incomplete guard.
-                }
-                throw error;
-            }
             if (error.code !== 'EEXIST')
                 throw error;
+        }
+        if (created) {
+            const guard = publishGuardToken(root, options);
+            if (guard !== undefined)
+                return guard;
         }
         const observed = observeGuard(root);
         if (observed.state === 'absent')
@@ -326,7 +556,7 @@ function acquireGuard(root, options) {
                 identity: observed.identity,
                 ...(observed.state === 'complete' ? { token: observed.token } : {}),
             });
-            if (recoverStaleGuard(root, observed, staleMs))
+            if (recoverStaleGuard(root, observed, staleMs, options))
                 continue;
         }
         if (Date.now() - started >= timeout) {
@@ -342,7 +572,7 @@ function withOwnershipGuard(root, options, run) {
         return run();
     }
     finally {
-        removeOwnGuard(root, guard.token);
+        removeOwnGuard(root, guard.token, options);
     }
 }
 function writeEpochAtomic(root, epochPath, epoch, rename) {
