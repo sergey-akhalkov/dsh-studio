@@ -476,71 +476,6 @@ Disabling or uninstalling the plugin SHALL stop context synchronization and prev
 - **WHEN** migration finds project or global `openspec-*` skills
 - **THEN** it preserves them and reports relevant availability or overrides without deleting them
 
-### Requirement: Plugin settings rulebook
-
-The plugin SHALL expose a read-only rulebook on its DSH Plugins row configuration page for setup and direct-bundle installations. It SHALL show plugin-owned rules for Explore, Propose, Apply, and Archive, the exact managed Explore block, synchronization policy, and current runtime values. Reads and retries MUST require no live session, cause no side effects, and report missing or unavailable data.
-
-#### Scenario: Settings available for both installation forms
-
-- **WHEN** the user opens the OpenSpec row's configure page through either supported bundle
-- **THEN** `plugins.row.config` renders the rulebook for `@dsh-studio/setup#dsh-studio-openspec` and `@dsh-studio/plugin-openspec#dsh-studio-openspec`
-- **AND** it reads `/api/plugins/dsh-studio-openspec/rules` without requiring a live session
-
-#### Scenario: Explore exact block and scope
-
-- **WHEN** the rulebook displays Explore
-- **THEN** it identifies `openspec-explore`, `custom=true`, source `managed project context`, and target `openspec/config.yaml context (openspec/config.yml only when config.yaml is absent)`
-- **AND** it displays the full exact block used by synchronization, including `<!-- dsh-studio:openspec-explore:begin -->`, `policy-revision: 1`, and `<!-- dsh-studio:openspec-explore:end -->`
-- **AND** it explains Explore-only scope, existing-project eligibility, source preservation and rejections, bounded pre-step synchronization, backups and removal, and independent lead and Codex drafts merged by the lead
-- **AND** it identifies the literal draft `/openspec-explore ` including its trailing space without inserting or submitting it
-- **AND** it identifies the block as managed policy rather than the current contents of a project's entire configuration file or proof of synchronization
-
-#### Scenario: Propose remains official-only
-
-- **WHEN** the rulebook displays Propose
-- **THEN** it identifies `openspec-propose`, `custom=false`, source `none`, and literal draft `/openspec-propose ` including its trailing space
-- **AND** it states that there are no plugin-owned workflow instructions and the Explore block is inactive
-- **AND** it explains preserved official workflow behavior, normal user/project skill precedence, and draft non-submission
-
-#### Scenario: Apply remains official-only
-
-- **WHEN** the rulebook displays Apply
-- **THEN** it identifies `openspec-apply-change`, `custom=false`, source `none`, and literal draft `/openspec-apply-change <name>`
-- **AND** it states that there are no plugin-owned workflow instructions and the Explore block is inactive
-- **AND** it explains preserved official workflow behavior and normal user/project skill precedence, draft availability only for incomplete changes, non-submission, and retained archive gates
-
-#### Scenario: Archive remains official-only with retained safeguards
-
-- **WHEN** the rulebook displays Archive
-- **THEN** it identifies `openspec-archive-change`, `custom=false`, source `none`, and the Panel Archive action without a composer draft
-- **AND** it states that there are no plugin-owned workflow instructions and the Explore block is inactive, preserving official workflow behavior and normal user/project skill precedence
-- **AND** it explains that Archive is the only panel-initiated project write and requires a completed change, current artifacts, current whole-spec PASS, and user-clicked authorization
-- **AND** it states that the agent archive gate remains in force
-
-#### Scenario: Synchronization policy is visible
-
-- **WHEN** the rulebook data is available
-- **THEN** it shows policy revision 1 and the optional Host `agent/pre-step` synchronization hook before `next()`
-- **AND** it shows the five-second timeout, five-minute success recheck, and 30-second failure backoff
-
-#### Scenario: Runtime summary is observational
-
-- **WHEN** the rulebook displays current runtime state
-- **THEN** it shows phase, selected executable, version, source, private cache path, `autoInstall`, `updateIntervalHours`, exposure, and `lastError`
-- **AND** it offers no runtime configuration editing and does not acquire or refresh the runtime
-
-#### Scenario: Reading and retrying have no triggers
-
-- **WHEN** the user opens or retries the settings page, or the rules route is read directly
-- **THEN** the operation requires no live session and does not read or write project configuration, edit rules, install or update skills or runtime, or trigger context synchronization
-- **AND** it neither inserts nor submits composer drafts, executes Archive, nor adds model prompt text
-
-#### Scenario: Rulebook data is missing or unavailable
-
-- **WHEN** the rules route or required rulebook data is missing or unavailable
-- **THEN** the page shows an explicit error with Retry rather than an empty rulebook or a claim that no custom instructions exist
-- **AND** Retry repeats only the read-only request without runtime acquisition, refresh, setup, or synchronization
-
 ### Requirement: Automatic official skill delivery
 
 The plugin SHALL materialize the six official workflow skills from the selected managed CLI into
@@ -574,11 +509,9 @@ failure, and never write user or project skill files.
 ### Requirement: Delivery guidance addendum
 
 The bundle SHALL ship `assets/guidance/delivery-guidance.md` outside vendored upstream skill assets
-and append it to the loaded bodies of the materialized `openspec-propose`,
-`openspec-update-change`, and `openspec-apply-change` skills before the adapter note. The asset
-SHALL own the complete plugin execution policy, contain no Workflows reference, be listed in the
-manifest, and stay within 10,240 UTF-8 bytes. It SHALL require the PR branch-freshness and
-mergeability rule below.
+and append it to loaded `openspec-propose`, `openspec-update-change` and `openspec-apply-change`
+bodies before the adapter note. It SHALL contain no Workflows reference, be listed in the manifest,
+and stay within 11,264 UTF-8 bytes.
 
 #### Scenario: Three skills load the delivery guidance
 
@@ -605,7 +538,7 @@ mergeability rule below.
 #### Scenario: Delivery guidance budget
 
 - **WHEN** the delivery guidance asset is measured
-- **THEN** it is at most 10,240 UTF-8 bytes and contains no Workflows instruction
+- **THEN** it is at most 11,264 UTF-8 bytes and contains no Workflows instruction
 
 #### Scenario: PR branch freshness rule
 
@@ -619,10 +552,10 @@ mergeability rule below.
 ### Requirement: Plugin settings rulebook with plugin-managed workflows
 
 The plugin SHALL expose a read-only rulebook on its DSH Plugins row configuration page for setup and
-direct-bundle installations. It SHALL show the plugin-owned rules for Explore, Propose, Apply, and
-Archive, the exact Explore guidance appended to the delivered skill, and current runtime values. Reads
-and retries MUST require no live session, cause no side effects, and report missing or unavailable
-data.
+direct-bundle installations. It SHALL show plugin-owned rules for Explore, Propose, Update, Apply,
+and Archive, the exact Explore, update-polish and archive guidance appended to delivered skills, and
+current runtime values. Reads and retries MUST require no live session, cause no side effects, and
+report missing or unavailable data.
 
 #### Scenario: Settings available for both installation forms
 
@@ -649,14 +582,27 @@ data.
 
 - **WHEN** the rulebook displays Apply
 - **THEN** it identifies `openspec-apply-change`, `custom=true`, the literal
-  `/openspec-apply-change <name>` draft, and the plugin-owned delivery guidance including the PR
-  branch-freshness and mergeability rule
+  `/openspec-apply-change <name>` draft, and the plugin-owned delivery guidance including the
+  three-PR completion flow
+
+#### Scenario: Update shows polish rules and command
+
+- **WHEN** the rulebook displays Update
+- **THEN** it identifies `openspec-update-change`, `custom=true`, the literal
+  `/openspec-update-change <name>` command, and the plugin-owned delivery guidance, generated
+  reviewer routing and update-polish procedure
+- **AND** it explains that the audit checklist comes from the current loaded customizations,
+  accepted-spec targets map to the related active change without editing accepted specs, and
+  polish is plan-only with execution work handed to Apply
+- **AND** it states that no panel button inserts the command
 
 #### Scenario: Archive remains official-only with retained safeguards
 
 - **WHEN** the rulebook displays Archive
-- **THEN** it identifies `openspec-archive-change`, `custom=false`, source `none`, no draft, and the
-  retained completion and user-click safeguards
+- **THEN** it identifies `openspec-archive-change`, `custom=true`, the literal
+  `/openspec-archive-change <name>` draft, and the plugin-owned archive completion guidance
+- **AND** it explains preflight, sync, evidence-backed task closure, archive PR creation and
+  owner-only merge
 
 #### Scenario: Runtime summary is observational
 
@@ -927,3 +873,153 @@ claim.
 
 - **WHEN** the Host reads the rulebook and reviewer availability with no live session
 - **THEN** the read succeeds without requiring a session id or workspace
+
+### Requirement: Approved design obligations in the rulebook
+
+The read-only rulebook SHALL describe the approved-design obligations for Explore, Propose and
+Apply: Explore hands off the selected prototype and approved states for tracking; Propose records
+the tracked approved reference before spec review; Apply and integration review compare final
+rendered and interaction evidence with that reference. The rulebook SHALL describe workflow
+obligations without claiming automatic validation.
+
+#### Scenario: Propose rulebook names the tracked reference
+
+- **WHEN** the rulebook displays Propose
+- **THEN** its description names the tracked approved prototype reference and the independent
+  spec review of it
+
+#### Scenario: Apply rulebook names the final comparison
+
+- **WHEN** the rulebook displays Apply
+- **THEN** its description names the final rendered and interaction comparison against the
+  approved prototype reference
+
+#### Scenario: Explore rulebook names the handoff
+
+- **WHEN** the rulebook displays Explore
+- **THEN** its behavior notes name the approved prototype handoff to Propose/Update
+- **AND** they preserve the rule that Explore writes no OpenSpec artifacts
+
+### Requirement: Update-change polish guidance
+
+The bundle SHALL ship `assets/guidance/update-polish.md` outside vendored upstream skill assets
+and append it only to the loaded `openspec-update-change` body, after the delivery guidance and
+reviewer routing and before the adapter note. The asset SHALL stay within 4,096 UTF-8 bytes and
+define only the audit-and-polish procedure; it MUST reference the current loaded customization
+guidance as the checklist instead of restating or enumerating its policy.
+
+#### Scenario: Update loads polish guidance
+
+- **WHEN** the model or user loads `openspec-update-change`
+- **THEN** the loaded body starts with the materialized upstream body, then the delivery guidance,
+  the generated reviewer routing and the update polish guidance, and ends with the adapter note
+- **AND** the cached upstream `SKILL.md` remains unchanged
+
+#### Scenario: Other skills stay separate
+
+- **WHEN** the model loads `openspec-propose`, `openspec-apply-change`, `openspec-explore`,
+  `openspec-sync-specs` or `openspec-archive-change`
+- **THEN** its body contains no update polish guidance
+
+#### Scenario: Polish guidance budget and non-duplication
+
+- **WHEN** the update polish guidance asset is measured
+- **THEN** it is at most 4,096 UTF-8 bytes and contains no carriage returns
+- **AND** it points to the current loaded customization guidance for the checklist without copying
+  concrete policy requirements such as lane tasks or the final serial group
+
+### Requirement: Customization-driven audit before update polish edits
+
+When `openspec-update-change` runs for a selected change, including
+`/openspec-update-change <name>`, the delivered guidance SHALL require an audit against the current
+plugin-owned customizations before proposing edits. It MUST derive the checklist from the
+customization guidance loaded with the skill rather than restating policy, map a named accepted
+spec to its related change without editing accepted specs, and report each obligation as `met`,
+`missing`, `stale`, `not applicable` or `blocked`.
+
+#### Scenario: Target change is audited on invocation
+
+- **WHEN** the user invokes `/openspec-update-change <name>` or selects a change for update
+- **THEN** the guidance requires an audit of the whole change against the current plugin-owned
+  customizations loaded with the skill before artifact edits, not only internal coherence
+- **AND** the checklist comes from those current customization texts, so a customization change
+  applies without editing the update polish guidance
+- **AND** the gap report cites the customization requiring each obligation
+
+#### Scenario: Accepted spec is named
+
+- **WHEN** the user names an accepted spec under `openspec/specs/` as the target
+- **THEN** the guidance requires resolving it to the related active change first and never
+  silently editing accepted specs
+- **AND** an ambiguous or missing target leads to a clarifying question
+
+#### Scenario: Gap matrix is reported
+
+- **WHEN** the audit finds unmet obligations
+- **THEN** the guidance requires reporting each gap with `met`, `missing`, `stale`,
+  `not applicable` or `blocked` status before proposing edits
+
+### Requirement: Plan-only update polish and handoff
+
+After user confirmation, update polish SHALL edit planning artifacts one at a time. It may create
+missing required planning artifacts, an already-approved tracked reference and the spec-review
+record when the current customizations and schema allow. It MUST NOT edit code, run implementation,
+perform execution reviews, capture evidence or fabricate verdicts. It SHALL obtain and truthfully
+record a fresh independent spec review after material edits and leave execution work to Apply.
+
+#### Scenario: Missing execution work is not fabricated
+
+- **WHEN** the audit finds work assigned to Apply or a verification pass is missing
+- **THEN** the guidance requires recording it as unchecked tasks or findings and handing it to
+  Apply or a verification pass
+- **AND** it forbids editing code, running implementation, performing execution reviews or
+  capturing evidence during Update
+- **AND** only the actual verdict of the independent spec review required after material plan edits
+  may be recorded
+
+#### Scenario: Missing plan artifact or review record
+
+- **WHEN** a required planning artifact, an already-approved tracked reference or the spec-review
+  record is missing and the current customizations and schema allow it
+- **THEN** the guidance permits creating or updating it after user confirmation without inventing
+  approval and leaves `skipped` artifacts untouched
+- **AND** checked implementation history stays truthful
+
+#### Scenario: Fresh review after material edits
+
+- **WHEN** polish changes proposal, design, delta specs or tasks materially
+- **THEN** the guidance requires a fresh independent spec review as the customizations require and
+  recording its true verdict in `reviews/spec-review.md`
+- **AND** findings require repair and re-review before the plan is presented as ready
+
+### Requirement: Archive completion guidance asset
+
+The bundle SHALL ship `assets/guidance/archive-guidance.md` outside vendored upstream skill assets
+and append it only to the loaded `openspec-archive-change` body before the adapter note. It SHALL
+own the plugin archive completion procedure, contain no Workflows reference or reviewer-routing
+block, be listed in the manifest, and stay within 4,096 UTF-8 bytes.
+
+#### Scenario: Archive skill loads archive guidance
+
+- **WHEN** the model or user loads `openspec-archive-change`
+- **THEN** the loaded body starts with the materialized upstream body, then the archive guidance,
+  and ends with the adapter note
+- **AND** it contains neither the delivery guidance body nor a reviewer-routing block
+
+#### Scenario: Archive guidance owns completion rules
+
+- **WHEN** the archive guidance is read
+- **THEN** it defines the owner command confirmation, merge and release verification, evidence-based
+  task closure, spec sync, archive move, final delivery facts, archive PR creation, owner-only
+  merge, idempotent retry and stop conditions on gaps
+
+#### Scenario: Archive guidance budget
+
+- **WHEN** the archive guidance asset is measured
+- **THEN** it is at most 4,096 UTF-8 bytes, uses LF endings and contains no reviewer-routing block
+
+#### Scenario: Archive guidance stays out of other skills
+
+- **WHEN** `openspec-propose`, `openspec-update-change`, `openspec-apply-change`, `openspec-explore`
+  or `openspec-sync-specs` is loaded
+- **THEN** its body contains no archive guidance
