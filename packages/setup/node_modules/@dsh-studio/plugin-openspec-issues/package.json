@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-openspec-issues",
-  "version": "11.1.0-rc.12",
+  "version": "11.1.0-rc.13",
   "description": "Issue-driven OpenSpec orchestration: a deterministic Host coordinator, one lead session per work item and idempotent GitHub/OneDev publication",
   "license": "MIT",
   "type": "module",
