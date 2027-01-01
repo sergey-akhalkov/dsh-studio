@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { BindingConfig } from '../../../lib/config.js'
+import { OwnershipError } from '../../../lib/ownership.js'
 import { markerFor, ProviderError } from '../../../lib/provider-contract.js'
-import { GitHubAdapter } from '../../../lib/provider-github.js'
+import { GitHubAdapter, githubApiBaseUrl } from '../../../lib/provider-github.js'
 import type { HttpResponse, HttpTransport } from '../../../lib/provider-http.js'
 
 const binding: BindingConfig = {
@@ -35,7 +36,14 @@ function jsonResponse(
 
 function adapter(
   transport: HttpTransport,
-  extra: Partial<{ now: () => number; maxPages: number; overlapMs: number }> = {},
+  extra: Partial<{
+    now: () => number
+    maxPages: number
+    overlapMs: number
+    baseUrl: string
+    server: string
+    assertOwnerCurrent: () => void
+  }> = {},
 ): GitHubAdapter {
   return new GitHubAdapter({ transport, getToken: async () => 'test-token', ...extra })
 }
@@ -1265,5 +1273,143 @@ describe('GitHub adapter writes', () => {
     expect(String(error)).not.toContain('test-token')
     expect(String(error)).not.toContain('vault')
     expect(transportCalls).toBe(0)
+  })
+})
+
+describe('GitHub server mapping and owner fencing', () => {
+  it('maps github.com and Enterprise servers to their REST API base URLs', async () => {
+    expect(githubApiBaseUrl('github.com')).toBe('https://api.github.com')
+    expect(githubApiBaseUrl('https://github.com/')).toBe('https://api.github.com')
+    expect(githubApiBaseUrl('api.github.com')).toBe('https://api.github.com')
+    expect(githubApiBaseUrl('ghe.example.test')).toBe('https://ghe.example.test/api/v3')
+    expect(githubApiBaseUrl('https://ghe.example.test/')).toBe('https://ghe.example.test/api/v3')
+    expect(githubApiBaseUrl('https://ghe.example.test:8443')).toBe(
+      'https://ghe.example.test:8443/api/v3',
+    )
+
+    const urls: string[] = []
+    const transport: HttpTransport = async (request) => {
+      urls.push(request.url)
+      return jsonResponse({ login: 'bot' })
+    }
+    expect(await adapter(transport).getActor()).toBe('bot')
+    expect(await adapter(transport, { server: 'github.com' }).getActor()).toBe('bot')
+    expect(await adapter(transport, { server: 'ghe.example.test' }).getActor()).toBe('bot')
+    expect(await adapter(transport, { server: 'https://ghe.example.test' }).getActor()).toBe('bot')
+    expect(await adapter(transport, { baseUrl: 'https://api.example.test/root/' }).getActor()).toBe(
+      'bot',
+    )
+    expect(urls).toEqual([
+      'https://api.github.com/user',
+      'https://api.github.com/user',
+      'https://ghe.example.test/api/v3/user',
+      'https://ghe.example.test/api/v3/user',
+      'https://api.example.test/root/user',
+    ])
+  })
+
+  it('rejects unsupported or unsafe GitHub server and base URLs before any request', () => {
+    const transport: HttpTransport = async () => {
+      throw new Error('transport must not be called')
+    }
+    for (const server of [
+      '',
+      'ftp://ghe.example.test',
+      'https://user:secret@ghe.example.test',
+      'https://ghe.example.test/subpath',
+      'https://ghe.example.test?x=1',
+      'github.com:8443',
+    ]) {
+      expect(() => adapter(transport, { server })).toThrow(ProviderError)
+    }
+    for (const baseUrl of ['', 'ftp://api.example.test', 'https://u:p@api.example.test']) {
+      expect(() => adapter(transport, { baseUrl })).toThrow(ProviderError)
+    }
+  })
+
+  it('asserts owner after credential acquisition and rejects stale owners without HTTP', async () => {
+    const events: string[] = []
+    const github = new GitHubAdapter({
+      transport: async () => {
+        events.push('http')
+        return jsonResponse({ login: 'bot' })
+      },
+      getToken: async () => {
+        events.push('token')
+        return 'test-token'
+      },
+      assertOwnerCurrent: () => {
+        events.push('assert')
+      },
+    })
+    expect(await github.getActor()).toBe('bot')
+    expect(events).toEqual(['token', 'assert', 'http'])
+
+    const stale: string[] = []
+    const staleAdapter = new GitHubAdapter({
+      transport: async () => {
+        stale.push('http')
+        return jsonResponse({ login: 'bot' })
+      },
+      getToken: async () => {
+        stale.push('token')
+        return 'test-token'
+      },
+      assertOwnerCurrent: () => {
+        stale.push('assert')
+        throw new OwnershipError('stale-owner', 'lease was released')
+      },
+    })
+    await expect(staleAdapter.getActor()).rejects.toMatchObject({
+      name: 'OwnershipError',
+      code: 'stale-owner',
+    })
+    expect(stale).toEqual(['token', 'assert'])
+  })
+
+  it('rejects a stale owner between an internal read and the next write without issuing HTTP', async () => {
+    const calls: string[] = []
+    let tokenCalls = 0
+    let stale = false
+    const marker = markerFor('comment:stale')
+    const transport: HttpTransport = async (request) => {
+      const url = new URL(request.url)
+      calls.push(`${request.method} ${url.pathname}`)
+      if (request.method === 'GET' && url.pathname === '/user') {
+        return jsonResponse({ login: 'bot' })
+      }
+      if (request.method === 'GET' && url.pathname === '/repos/owner/repo/issues/comments/55') {
+        stale = true
+        return jsonResponse({
+          id: 55,
+          issue_url: 'https://api.github.com/repos/owner/repo/issues/1',
+          body: `old\n\n${marker}`,
+          user: { login: 'bot' },
+          updated_at: '2027-01-01T00:00:00Z',
+        })
+      }
+      throw new Error(`unexpected request ${request.method} ${url.pathname}`)
+    }
+    const github = new GitHubAdapter({
+      transport,
+      getToken: async () => {
+        tokenCalls += 1
+        return 'test-token'
+      },
+      assertOwnerCurrent: () => {
+        if (stale) throw new OwnershipError('stale-owner', 'lease was released')
+      },
+    })
+    await expect(
+      github.upsertComment(binding, {
+        target: 'issue',
+        number: 1,
+        body: 'new body',
+        marker,
+        existingId: '55',
+      }),
+    ).rejects.toMatchObject({ name: 'OwnershipError', code: 'stale-owner' })
+    expect(calls).toEqual(['GET /user', 'GET /repos/owner/repo/issues/comments/55'])
+    expect(tokenCalls).toBe(3)
   })
 })

@@ -22,6 +22,13 @@ function tempRoot(): string {
   return mkdtempSync(join(tmpdir(), 'openspec-plugin-'))
 }
 
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
 function bindingConfig(): Record<string, unknown> {
   return {
     id: 'main',
@@ -116,6 +123,9 @@ describe('openspec issues Host plugin lifecycle', () => {
     ctx.provide('credentials', {
       readRecord: async () => ({ kind: 'api-key', key: 'test-token' }),
     })
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-1' }],
+    })
     ctx.provide('sessionController', {
       create: async (request: { readonly sessionId: string }) => ({
         sessionId: request.sessionId,
@@ -143,11 +153,17 @@ describe('openspec issues Host plugin lifecycle', () => {
         return () => commands.delete(command.name)
       },
     }
-    const fetchSpy = vi.fn(async () => {
-      throw new Error('unexpected provider call')
+    const fetchSpy = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === 'https://api.github.com/user') return jsonResponse({ login: 'bot' })
+      if (url.includes('/repos/owner/repo/issues')) return jsonResponse([])
+      throw new Error(`unexpected provider call: ${url}`)
     })
     vi.stubGlobal('fetch', fetchSpy)
-    const config = { stateDir: root, bindings: [bindingConfig()] }
+    const config = {
+      stateDir: root,
+      bindings: [{ ...bindingConfig(), server: 'github.com' }],
+    }
     const fiber = await ctx.plugin(OpenspecIssuesPlugin, config)
     await flush()
     const service = ctx.get('openspecIssues') as Record<string, unknown>
@@ -192,6 +208,7 @@ describe('openspec issues Host plugin lifecycle', () => {
     expect(commands.size).toBe(0)
     expect(ctx.get('openspecIssues')).toBeUndefined()
     expect(vi.getTimerCount()).toBe(0)
+    const callsAfterDispose = fetchSpy.mock.calls.length
     ;(ctx as unknown as { emit: (...args: unknown[]) => void }).emit(
       'session/event',
       { id: 'session-1' },
@@ -205,7 +222,7 @@ describe('openspec issues Host plugin lifecycle', () => {
         { agent: { id: 'session-1' } },
       ),
     ).rejects.toThrow()
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterDispose)
 
     const reloaded = await ctx.plugin(OpenspecIssuesPlugin, config)
     await flush()

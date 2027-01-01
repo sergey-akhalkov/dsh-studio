@@ -1,6 +1,6 @@
 import z from '@deepseek-ai/schemastery'
 export type ProviderKind = 'github' | 'onedev'
-export interface BindingConfig {
+export interface BindingIdentity {
   readonly id: string
   readonly provider: ProviderKind
   readonly server: string
@@ -9,6 +9,8 @@ export interface BindingConfig {
   readonly workspaceId: string
   readonly targetBranch: string
   readonly agentPreset: string
+}
+export interface BindingConfig extends BindingIdentity {
   readonly credentialRef: string
   readonly maintainers: readonly string[]
 }
@@ -159,12 +161,17 @@ export function resolveConfig(raw: unknown, previous?: ResolvedConfig): Resolved
  * scope, workspace, target or preset.
  */
 export function validateBindingChanges(
-  previous: ResolvedConfig,
+  previous: { readonly bindings: readonly BindingIdentity[] },
   next: ResolvedConfig,
   ownedBindingIds: ReadonlySet<string> = new Set(),
+  actors: {
+    readonly previous?: ReadonlyMap<string, string>
+    readonly current?: ReadonlyMap<string, string>
+  } = {},
 ): string[] {
   const problems: string[] = []
   const nextById = new Map(next.bindings.map((binding) => [binding.id, binding]))
+  const previousIds = new Set(previous.bindings.map((binding) => binding.id))
   for (const before of previous.bindings) {
     const after = nextById.get(before.id)
     if (after === undefined) {
@@ -188,7 +195,46 @@ export function validateBindingChanges(
       }
     }
   }
+  for (const id of ownedBindingIds) {
+    if (!nextById.has(id) && !previousIds.has(id)) {
+      problems.push(`binding "${id}" still owns work and cannot be removed`)
+    }
+  }
+  if (actors.previous !== undefined) {
+    for (const [id, before] of actors.previous) {
+      const after = actors.current?.get(id)
+      if (nextById.has(id) && after !== undefined && after !== before) {
+        problems.push(`binding "${id}" credential belongs to a different bot actor`)
+      }
+    }
+  }
   return problems
+}
+/** Work items pin their owning binding's workspace and preset even before saved identities exist. */
+export function validateBindingItems(
+  items: Iterable<{
+    readonly bindingId: string
+    readonly workspaceId: string
+    readonly agentPreset: string
+  }>,
+  next: ResolvedConfig,
+): string[] {
+  const byId = new Map(next.bindings.map((binding) => [binding.id, binding]))
+  const problems = new Set<string>()
+  for (const item of items) {
+    const binding = byId.get(item.bindingId)
+    if (binding === undefined) {
+      problems.add(`binding "${item.bindingId}" still owns work and cannot be removed`)
+      continue
+    }
+    if (item.workspaceId !== binding.workspaceId) {
+      problems.add(`binding "${item.bindingId}" workspace is immutable while it owns work`)
+    }
+    if (item.agentPreset !== binding.agentPreset) {
+      problems.add(`binding "${item.bindingId}" agentPreset is immutable while it owns work`)
+    }
+  }
+  return [...problems]
 }
 const bindingSchema = z.object({
   id: z.string().required(),

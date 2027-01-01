@@ -64,6 +64,15 @@ interface OdLabelRelation {
   readonly specId: number
 }
 
+interface OdIssueChange {
+  readonly id: number
+  readonly number: number
+  readonly date: string
+  readonly userId: number
+  readonly oldLabels: readonly string[]
+  readonly newLabels: readonly string[]
+}
+
 function ok(body: unknown, status = 200): HttpResponse {
   return { status, headers: {}, body }
 }
@@ -84,9 +93,11 @@ export class OneDevScriptedServer implements ScriptedProvider {
     LABEL_NAMES.map((name, index) => [index + 1, name]),
   )
   readonly #relations: OdLabelRelation[] = []
+  readonly #changes: OdIssueChange[] = []
   #nextCommentId = 100
   #nextPullNumber = 41
   #nextRelationId = 1000
+  #nextChangeId = 1
 
   addIssue(number: number, labels: readonly string[]): void {
     this.#issues.set(number, {
@@ -98,13 +109,34 @@ export class OneDevScriptedServer implements ScriptedProvider {
       author: 'owner',
       updatedAt: TIME,
     })
+    if (labels.length > 0) this.#recordIssueLabels(number, [], labels, 9, TIME)
   }
 
   addLabel(number: number, label: string): void {
     const issue = this.#issues.get(number)
     if (issue === undefined) throw new Error('issue missing')
+    const before = [...issue.labels]
     if (!issue.labels.includes(label)) issue.labels.push(label)
     issue.updatedAt = UPDATED_TIME
+    if (!before.includes(label))
+      this.#recordIssueLabels(number, before, issue.labels, 9, UPDATED_TIME)
+  }
+
+  #recordIssueLabels(
+    number: number,
+    oldLabels: readonly string[],
+    newLabels: readonly string[],
+    userId: number,
+    date: string,
+  ): void {
+    this.#changes.push({
+      id: this.#nextChangeId++,
+      number,
+      date,
+      userId,
+      oldLabels: [...oldLabels],
+      newLabels: [...newLabels],
+    })
   }
 
   setMergeFacts(number: number, facts: ScriptedMergeFacts): void {
@@ -260,7 +292,9 @@ export class OneDevScriptedServer implements ScriptedProvider {
     const userIdMatch = /^\/~api\/users\/ids\/(.+)$/u.exec(path)
     if (method === 'GET' && userIdMatch !== null) {
       const actor = decodeURIComponent(userIdMatch[1] ?? '')
-      return actor === 'owner' ? ok(9) : ok({}, 404)
+      if (actor === 'owner') return ok(9)
+      if (actor === 'bot') return ok(7)
+      return ok({}, 404)
     }
     if (method === 'GET' && path === '/~api/projects/42/user-authorizations') {
       return ok([{ id: 1, projectId: 42, userId: 9, roleId: 3 }])
@@ -289,6 +323,45 @@ export class OneDevScriptedServer implements ScriptedProvider {
         this.#comments
           .filter((comment) => comment.target === 'issue' && comment.targetNumber === number)
           .map((comment) => this.#commentRow(comment)),
+      )
+    }
+    const changesMatch = /^\/~api\/issues\/(\d+)\/changes$/u.exec(path)
+    if (method === 'GET' && changesMatch !== null) {
+      const id = Number(changesMatch[1])
+      const issue = [...this.#issues.values()].find((entry) => entry.id === id)
+      if (issue === undefined) return ok({}, 404)
+      return ok(
+        this.#changes
+          .filter((change) => change.number === issue.number)
+          .map((change) => ({
+            id: change.id,
+            issueId: issue.id,
+            userId: change.userId,
+            date: change.date,
+            data: {
+              '@type': 'IssueFieldChangeData',
+              oldFields:
+                change.oldLabels.length === 0
+                  ? {}
+                  : {
+                      Labels: {
+                        name: 'Labels',
+                        type: 'Enumeration',
+                        values: [...change.oldLabels],
+                      },
+                    },
+              newFields:
+                change.newLabels.length === 0
+                  ? {}
+                  : {
+                      Labels: {
+                        name: 'Labels',
+                        type: 'Enumeration',
+                        values: [...change.newLabels],
+                      },
+                    },
+            },
+          })),
       )
     }
     if (method === 'GET' && path === '/~api/tod/get-pull-request') {

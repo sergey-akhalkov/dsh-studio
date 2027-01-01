@@ -129,6 +129,7 @@ describe('provider contract', () => {
     const defaults: ProviderCapabilities = { ...DEFAULT_CAPABILITIES }
     expect(defaults.issueComments).toBe(true)
     expect(defaults.labels).toBe(true)
+    expect(defaults.labelEvents).toBe(true)
     expect(defaults.pullRequests).toBe(true)
     expect(defaults.htmlArtifacts).toBe(false)
     expect(defaults.threadedReplies).toBe(false)

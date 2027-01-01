@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { BindingConfig } from './config.js'
+import { OwnershipError } from './ownership.js'
 import {
   type CommentInput,
   DEFAULT_CAPABILITIES,
@@ -10,6 +11,7 @@ import {
   markerOf,
   type NormalizedComment,
   type NormalizedIssue,
+  type NormalizedLabelEvent,
   type NormalizedPullRequest,
   type ProviderAdapter,
   type ProviderCapabilities,
@@ -113,12 +115,10 @@ export interface OneDevBackend {
     number: number,
     input: { readonly title: string; readonly body: string },
   ): Promise<OneDevPullRequest>
-  setLabel(
+  getIssueLabelEvents?(
     binding: BindingConfig,
-    target: LabelTarget,
-    label: string,
-    present: boolean,
-  ): Promise<void>
+    number: number,
+  ): Promise<readonly NormalizedLabelEvent[]>
   findArtifact?(
     binding: BindingConfig,
     target: LabelTarget,
@@ -177,9 +177,13 @@ export class OneDevAdapter implements ProviderAdapter {
       typeof backend.attachArtifact === 'function' &&
       typeof backend.readArtifact === 'function' &&
       typeof backend.findArtifact === 'function'
+    const labelEvents =
+      backend.capabilities.labelEvents === true && typeof backend.getIssueLabelEvents === 'function'
     this.capabilities = {
       ...backend.capabilities,
       threadedReplies: false,
+      labels: false,
+      labelEvents,
       artifacts,
       htmlArtifacts: artifacts && backend.capabilities.htmlArtifacts === true,
     }
@@ -189,6 +193,7 @@ export class OneDevAdapter implements ProviderAdapter {
     try {
       return await run()
     } catch (error) {
+      if (error instanceof OwnershipError) throw error
       throw safeBackendError(error)
     }
   }
@@ -283,9 +288,17 @@ export class OneDevAdapter implements ProviderAdapter {
   async observeIssue(binding: BindingConfig, number: number): Promise<IssueObservation> {
     const issue = await this.#call(() => this.#backend.getIssue(binding, number))
     const comments = await this.#call(() => this.#backend.getIssueComments(binding, number))
+    const getLabelEvents = this.capabilities.labelEvents
+      ? this.#backend.getIssueLabelEvents
+      : undefined
+    const labelEvents =
+      getLabelEvents === undefined
+        ? undefined
+        : await this.#call(() => getLabelEvents.call(this.#backend, binding, number))
     return {
       issue: this.#issue(issue),
       comments: comments.map((comment) => this.#comment(comment)),
+      ...(labelEvents === undefined ? {} : { labelEvents }),
     }
   }
 
@@ -495,12 +508,12 @@ export class OneDevAdapter implements ProviderAdapter {
   }
 
   async setLabel(
-    binding: BindingConfig,
-    target: LabelTarget,
-    label: string,
-    present: boolean,
+    _binding: BindingConfig,
+    _target: LabelTarget,
+    _label: string,
+    _present: boolean,
   ): Promise<void> {
-    await this.#call(() => this.#backend.setLabel(binding, target, label, present))
+    throw new ProviderError('unsupported', 'onedev: exact label mutation is unavailable', true)
   }
 
   async #readArtifact(
@@ -693,6 +706,13 @@ function labelsFromFields(value: unknown): string[] {
   return labels
 }
 
+function inputLabels(value: unknown): string[] {
+  if (value === undefined || value === null) return []
+  if (Array.isArray(value) || typeof value === 'string') return labelsOf(value)
+  const row = recordOf(value)
+  return labelsOf(row.values ?? row.maskedValues ?? row.value)
+}
+
 function issueLabels(row: Record<string, unknown>): string[] {
   if (row[ISSUE_LABELS_FIELD] !== undefined || row.labels !== undefined) {
     return labelsOf(row[ISSUE_LABELS_FIELD] ?? row.labels)
@@ -778,6 +798,7 @@ export interface OneDevBackendOptions {
   readonly transport: HttpTransport
   readonly getToken: () => Promise<string>
   readonly server: string
+  readonly assertOwnerCurrent?: () => void
   readonly now?: () => number
   readonly maxPages?: number
   readonly artifacts?: boolean
@@ -790,19 +811,24 @@ export class OneDevHttpBackend implements OneDevBackend {
   readonly #transport: HttpTransport
   readonly #getToken: () => Promise<string>
   readonly #server: string
+  readonly #assertOwnerCurrent: (() => void) | undefined
   readonly #now: () => number
   readonly #maxPages: number
   readonly #projectIds = new Map<string, number>()
+  readonly #userIds = new Map<string, number | undefined>()
 
   constructor(options: OneDevBackendOptions) {
     this.#transport = options.transport
     this.#getToken = options.getToken
     this.#server = options.server
+    this.#assertOwnerCurrent = options.assertOwnerCurrent
     this.#now = options.now ?? Date.now
     this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_MAX_PAGES))
     const artifacts = options.artifacts === true
     this.capabilities = {
       ...DEFAULT_CAPABILITIES,
+      labels: false,
+      labelEvents: true,
       artifacts,
       // No verified server capability probe exists, so flags cannot enable HTML.
       htmlArtifacts: false,
@@ -903,6 +929,7 @@ export class OneDevHttpBackend implements OneDevBackend {
           ? 'text/plain; charset=utf-8'
           : 'application/json'
     }
+    this.#assertOwnerCurrent?.()
     let response: HttpResponse
     try {
       response = await this.#transport({
@@ -1058,22 +1085,32 @@ export class OneDevHttpBackend implements OneDevBackend {
     return { id: login, name: stringOf(raw.fullName) ?? login }
   }
 
-  async isMaintainer(binding: BindingConfig, actor: string): Promise<boolean> {
-    if (actor.trim() === '') return false
-    const projectId = await this.#projectId(binding)
-    let userId: number
+  async #userId(binding: BindingConfig, name: string): Promise<number | undefined> {
+    const key = `${this.#baseUrl(binding)}\0${name}`
+    if (this.#userIds.has(key)) return this.#userIds.get(key)
     try {
-      const raw = await this.#json(binding, 'GET', `/~api/users/ids/${encodeURIComponent(actor)}`)
+      const raw = await this.#json(binding, 'GET', `/~api/users/ids/${encodeURIComponent(name)}`)
       const parsed =
         integerOf(raw) ?? (typeof raw === 'string' && /^\d+$/u.test(raw) ? Number(raw) : undefined)
       if (parsed === undefined || parsed <= 0) {
         throw onedevError('invalid-response', 'onedev: user id is missing', true)
       }
-      userId = parsed
+      this.#userIds.set(key, parsed)
+      return parsed
     } catch (error) {
-      if (error instanceof ProviderError && error.code === 'not-found') return false
+      if (error instanceof ProviderError && error.code === 'not-found') {
+        this.#userIds.set(key, undefined)
+        return undefined
+      }
       throw error
     }
+  }
+
+  async isMaintainer(binding: BindingConfig, actor: string): Promise<boolean> {
+    if (actor.trim() === '') return false
+    const projectId = await this.#projectId(binding)
+    const userId = await this.#userId(binding, actor)
+    if (userId === undefined) return false
     const userAuths = await this.#jsonArray(
       binding,
       'GET',
@@ -1236,6 +1273,94 @@ export class OneDevHttpBackend implements OneDevBackend {
       `/~api/tod/get-issue-comments?reference=${encodeURIComponent(`${binding.scope}#${String(number)}`)}`,
     )
     return rows.map((row) => this.#commentFromRow(recordOf(row), target))
+  }
+
+  async getIssueLabelEvents(
+    binding: BindingConfig,
+    number: number,
+  ): Promise<readonly NormalizedLabelEvent[]> {
+    const issue = await this.#resolveIssue(binding, number)
+    const rows = await this.#jsonArray(binding, 'GET', `/~api/issues/${String(issue.id)}/changes`)
+    const changes: Array<{
+      readonly index: number
+      readonly id: string
+      readonly date: string
+      readonly userId: number
+      readonly oldLabels: readonly string[]
+      readonly newLabels: readonly string[]
+    }> = []
+    for (const [index, item] of rows.entries()) {
+      const row = recordOf(item)
+      const data = recordOf(row.data)
+      const oldFields = recordOf(data.oldFields)
+      const newFields = recordOf(data.newFields)
+      if (!('Labels' in oldFields) && !('Labels' in newFields)) continue
+      const rawId = row.id
+      const id =
+        typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : stringOf(rawId)
+      const date = dateOf(row.date)
+      const userId = integerOf(row.userId)
+      if (id === undefined || date === undefined || userId === undefined) {
+        throw onedevError('invalid-response', 'onedev: issue change identity is missing', true)
+      }
+      changes.push({
+        index,
+        id,
+        date,
+        userId,
+        oldLabels: inputLabels(oldFields.Labels),
+        newLabels: inputLabels(newFields.Labels),
+      })
+    }
+    if (changes.length === 0) return []
+    const actor = await this.getActor()
+    const names = new Map<number, string>()
+    for (const name of new Set([...binding.maintainers, actor.id])) {
+      const id = await this.#userId(binding, name)
+      if (id !== undefined) names.set(id, name)
+    }
+    changes.sort((left, right) => {
+      const leftTime = Date.parse(left.date)
+      const rightTime = Date.parse(right.date)
+      if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
+        return leftTime - rightTime
+      }
+      if (Number.isFinite(leftTime) && Number.isFinite(rightTime)) {
+        const leftId = Number(left.id)
+        const rightId = Number(right.id)
+        if (Number.isFinite(leftId) && Number.isFinite(rightId) && leftId !== rightId) {
+          return leftId - rightId
+        }
+      }
+      return left.index - right.index
+    })
+    const events: NormalizedLabelEvent[] = []
+    for (const change of changes) {
+      const eventActor = names.get(change.userId) ?? ''
+      const before = new Set(change.oldLabels)
+      const after = new Set(change.newLabels)
+      for (const label of change.newLabels) {
+        if (before.has(label)) continue
+        events.push({
+          id: `${change.id}:added:${label}`,
+          action: 'added',
+          label,
+          actor: eventActor,
+          createdAt: change.date,
+        })
+      }
+      for (const label of change.oldLabels) {
+        if (after.has(label)) continue
+        events.push({
+          id: `${change.id}:removed:${label}`,
+          action: 'removed',
+          label,
+          actor: eventActor,
+          createdAt: change.date,
+        })
+      }
+    }
+    return events
   }
 
   #pullFromRow(
@@ -1570,83 +1695,6 @@ export class OneDevHttpBackend implements OneDevBackend {
       targetProjectId: integerOf(row.targetProjectId),
       sourceProjectId: integerOf(row.sourceProjectId),
     }
-  }
-
-  async setLabel(
-    binding: BindingConfig,
-    target: LabelTarget,
-    label: string,
-    present: boolean,
-  ): Promise<void> {
-    if (target.target === 'issue') {
-      await this.#setIssueLabel(binding, target.number, label, present)
-      return
-    }
-    await this.#setPullLabel(binding, target.number, label, present)
-  }
-
-  async #setIssueLabel(
-    binding: BindingConfig,
-    number: number,
-    label: string,
-    present: boolean,
-  ): Promise<void> {
-    const issue = await this.#resolveIssue(binding, number)
-    const fields = await this.#jsonRecord(binding, 'GET', `/~api/issues/${String(issue.id)}/fields`)
-    const current = labelsOf(fields[ISSUE_LABELS_FIELD])
-    const has = current.includes(label)
-    if (present ? has : !has) return
-    const next = present ? [...current, label] : current.filter((entry) => entry !== label)
-    await this.#json(binding, 'POST', `/~api/issues/${String(issue.id)}/fields`, {
-      [ISSUE_LABELS_FIELD]: next,
-    })
-  }
-
-  async #labelSpecId(binding: BindingConfig, label: string): Promise<number | undefined> {
-    const rows = await this.#pages(binding, '/~api/label-specs', { name: label })
-    for (const item of rows) {
-      const row = recordOf(item)
-      if (stringOf(row.name) !== label) continue
-      const id = integerOf(row.id)
-      if (id !== undefined && id > 0) return id
-    }
-    return undefined
-  }
-
-  async #setPullLabel(
-    binding: BindingConfig,
-    number: number,
-    label: string,
-    present: boolean,
-  ): Promise<void> {
-    const pull = await this.#resolvePull(binding, number)
-    const specId = await this.#labelSpecId(binding, label)
-    if (specId === undefined) {
-      if (!present) return
-      throw onedevError('not-found', 'onedev: label was not found', true)
-    }
-    const rows = await this.#jsonArray(binding, 'GET', `/~api/pulls/${String(pull.id)}/labels`)
-    const relation = rows
-      .map(recordOf)
-      .find(
-        (row) =>
-          integerOf(row.specId) === specId &&
-          (integerOf(row.requestId) === undefined || integerOf(row.requestId) === pull.id),
-      )
-    if (present) {
-      if (relation !== undefined) return
-      await this.#json(binding, 'POST', '/~api/pull-request-labels', {
-        requestId: pull.id,
-        specId,
-      })
-      return
-    }
-    if (relation === undefined) return
-    const relationId = integerOf(relation.id)
-    if (relationId === undefined || relationId <= 0) {
-      throw onedevError('invalid-response', 'onedev: pull request label id is missing', true)
-    }
-    await this.#request(binding, 'DELETE', `/~api/pull-request-labels/${String(relationId)}`)
   }
 
   async #artifactTarget(

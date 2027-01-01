@@ -1,4 +1,9 @@
-import type { SessionDriver, SessionEvent, SessionPromptResult } from './sessions.js'
+import {
+  type SessionDriver,
+  type SessionEvent,
+  SessionHistoryUnavailableError,
+  type SessionPromptResult,
+} from './sessions.js'
 
 interface ControllerLike {
   create(request: Record<string, unknown>): Promise<unknown>
@@ -99,7 +104,7 @@ export class HostSessionDriver implements SessionDriver {
     return { sessionId: actual }
   }
 
-  async events(sessionId: string): Promise<readonly SessionEvent[]> {
+  async events(sessionId: string, _afterSeq?: number): Promise<readonly SessionEvent[]> {
     this.#check()
     const live = this.#live()?.get?.(sessionId)
     if (live?.snapshotEvents !== undefined) {
@@ -108,18 +113,24 @@ export class HostSessionDriver implements SessionDriver {
       return events
     }
     const query = this.#query()
-    if (query?.readSession !== undefined) {
-      let events: readonly SessionEvent[]
-      try {
-        events = (await query.readSession(sessionId)).events ?? []
-      } catch {
-        events = []
-      }
+    if (query?.readSession === undefined) {
       this.#check()
-      return events
+      throw new SessionHistoryUnavailableError()
     }
+    let result: { events?: readonly SessionEvent[] } | undefined
+    try {
+      result = await query.readSession(sessionId)
+    } catch {
+      this.#check()
+      throw new SessionHistoryUnavailableError()
+    }
+    if (result === undefined || result === null) {
+      this.#check()
+      throw new SessionHistoryUnavailableError()
+    }
+    const events = result.events ?? []
     this.#check()
-    return []
+    return events
   }
 
   async prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult> {
@@ -129,9 +140,16 @@ export class HostSessionDriver implements SessionDriver {
       this.#check()
       return { outcome: 'refused', code: 'session-service-unavailable' }
     }
-    const before = await this.events(sessionId)
-    this.#check()
-    const cursor = before.reduce((max, event) => Math.max(max, event.seq), 0)
+    let cursor = 0
+    try {
+      const before = await this.events(sessionId)
+      this.#check()
+      cursor = before.reduce((max, event) => Math.max(max, event.seq), 0)
+    } catch (error) {
+      if (!(error instanceof SessionHistoryUnavailableError)) throw error
+      this.#check()
+      cursor = 0
+    }
     this.#check()
     let result: { accepted?: boolean }
     try {

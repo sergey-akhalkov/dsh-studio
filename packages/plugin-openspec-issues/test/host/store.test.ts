@@ -31,7 +31,21 @@ describe('openspec issues durable store', () => {
     const store = new StateStore(file)
     expect(store.read()).toEqual(emptyState())
     store.update((state) => {
-      state.bindings.main = { cursor: 'c1', lastScanAt: '2027-01-01T00:00:00.000Z' }
+      state.bindings.main = {
+        cursor: 'c1',
+        lastScanAt: '2027-01-01T00:00:00.000Z',
+        identity: {
+          id: 'main',
+          provider: 'github',
+          server: 'github.com',
+          scope: 'owner/repo',
+          nodeId: 'local',
+          workspaceId: 'ws-1',
+          targetBranch: 'main',
+          agentPreset: 'openspec-issues',
+        },
+        actor: 'bot',
+      }
       state.items.main_1 = {
         ...item('id-1'),
         outbox: [{ id: 'op-1', kind: 'comment', state: 'pending', marker: 'm-1' }],
@@ -41,6 +55,8 @@ describe('openspec issues durable store', () => {
     expect(reloaded.items.main_1?.sessionId).toBe('session-id-1')
     expect(reloaded.items.main_1?.outbox[0]?.marker).toBe('m-1')
     expect(reloaded.bindings.main?.cursor).toBe('c1')
+    expect(reloaded.bindings.main?.identity?.workspaceId).toBe('ws-1')
+    expect(reloaded.bindings.main?.actor).toBe('bot')
   })
 
   it('preserves the previous file when atomic replacement fails', () => {

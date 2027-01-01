@@ -220,6 +220,7 @@ export class Reconciler {
       this.#store.update((draft) => {
         const previous = draft.bindings[binding.id]
         draft.bindings[binding.id] = {
+          ...previous,
           ...(cursor === undefined ? {} : { cursor }),
           lastScanAt: stamp,
           ...(full

@@ -5,10 +5,14 @@ export interface GitHubAdapterOptions {
     readonly transport: HttpTransport;
     readonly getToken: () => Promise<string>;
     readonly baseUrl?: string;
+    readonly server?: string;
+    readonly assertOwnerCurrent?: () => void;
     readonly now?: () => number;
     readonly maxPages?: number;
     readonly overlapMs?: number;
 }
+/** Maps a configured GitHub server (github.com or Enterprise host) to its REST API root. */
+export declare function githubApiBaseUrl(server: string): string;
 export declare class GitHubAdapter implements ProviderAdapter {
     #private;
     readonly kind: 'github';

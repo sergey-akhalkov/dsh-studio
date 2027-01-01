@@ -1,5 +1,5 @@
 import type { BindingConfig } from './config.js';
-import { type CommentInput, type IssueObservation, type LabelTarget, type NormalizedPullRequest, type ProviderAdapter, type ProviderCapabilities, type ProviderScan, type PullObservation, type PullRequestInput, type RemoteRef } from './provider-contract.js';
+import { type CommentInput, type IssueObservation, type LabelTarget, type NormalizedLabelEvent, type NormalizedPullRequest, type ProviderAdapter, type ProviderCapabilities, type ProviderScan, type PullObservation, type PullRequestInput, type RemoteRef } from './provider-contract.js';
 import type { HttpTransport } from './provider-http.js';
 export interface OneDevIssue {
     readonly id: number;
@@ -75,7 +75,7 @@ export interface OneDevBackend {
         readonly title: string;
         readonly body: string;
     }): Promise<OneDevPullRequest>;
-    setLabel(binding: BindingConfig, target: LabelTarget, label: string, present: boolean): Promise<void>;
+    getIssueLabelEvents?(binding: BindingConfig, number: number): Promise<readonly NormalizedLabelEvent[]>;
     findArtifact?(binding: BindingConfig, target: LabelTarget, marker: string, name: string, mediaType: string): Promise<RemoteRef | undefined>;
     attachArtifact?(binding: BindingConfig, target: LabelTarget, name: string, mediaType: string, bytes: Uint8Array, marker: string): Promise<RemoteRef>;
     readArtifact?(binding: BindingConfig, reference: RemoteRef, marker: string): Promise<{
@@ -97,7 +97,7 @@ export declare class OneDevAdapter implements ProviderAdapter {
     findPullRequest(binding: BindingConfig, headBranch: string, baseBranch: string, marker?: string): Promise<NormalizedPullRequest | undefined>;
     upsertComment(binding: BindingConfig, input: CommentInput): Promise<RemoteRef>;
     ensurePullRequest(binding: BindingConfig, input: PullRequestInput): Promise<NormalizedPullRequest>;
-    setLabel(binding: BindingConfig, target: LabelTarget, label: string, present: boolean): Promise<void>;
+    setLabel(_binding: BindingConfig, _target: LabelTarget, _label: string, _present: boolean): Promise<void>;
     findArtifact(binding: BindingConfig, target: LabelTarget, marker: string, name: string, mediaType: string): Promise<RemoteRef | undefined>;
     publishArtifact(binding: BindingConfig, target: LabelTarget, name: string, mediaType: string, bytes: Uint8Array, marker: string): Promise<RemoteRef>;
 }
@@ -105,6 +105,7 @@ export interface OneDevBackendOptions {
     readonly transport: HttpTransport;
     readonly getToken: () => Promise<string>;
     readonly server: string;
+    readonly assertOwnerCurrent?: () => void;
     readonly now?: () => number;
     readonly maxPages?: number;
     readonly artifacts?: boolean;
@@ -129,6 +130,7 @@ export declare class OneDevHttpBackend implements OneDevBackend {
     }>;
     getIssue(binding: BindingConfig, number: number): Promise<OneDevIssue>;
     getIssueComments(binding: BindingConfig, number: number): Promise<readonly OneDevComment[]>;
+    getIssueLabelEvents(binding: BindingConfig, number: number): Promise<readonly NormalizedLabelEvent[]>;
     getPullRequest(binding: BindingConfig, number: number): Promise<OneDevPullRequest>;
     getPullComments(binding: BindingConfig, number: number): Promise<{
         readonly general: readonly OneDevComment[];
@@ -142,7 +144,6 @@ export declare class OneDevHttpBackend implements OneDevBackend {
         readonly title: string;
         readonly body: string;
     }): Promise<OneDevPullRequest>;
-    setLabel(binding: BindingConfig, target: LabelTarget, label: string, present: boolean): Promise<void>;
     findArtifact(binding: BindingConfig, target: LabelTarget, marker: string, name: string, mediaType: string): Promise<RemoteRef | undefined>;
     attachArtifact(binding: BindingConfig, target: LabelTarget, name: string, mediaType: string, bytes: Uint8Array, marker: string): Promise<RemoteRef>;
     readArtifact(binding: BindingConfig, reference: RemoteRef, marker: string): Promise<{

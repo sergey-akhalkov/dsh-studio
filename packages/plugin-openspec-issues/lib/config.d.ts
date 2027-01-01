@@ -1,6 +1,6 @@
 import z from '@deepseek-ai/schemastery';
 export type ProviderKind = 'github' | 'onedev';
-export interface BindingConfig {
+export interface BindingIdentity {
     readonly id: string;
     readonly provider: ProviderKind;
     readonly server: string;
@@ -9,6 +9,8 @@ export interface BindingConfig {
     readonly workspaceId: string;
     readonly targetBranch: string;
     readonly agentPreset: string;
+}
+export interface BindingConfig extends BindingIdentity {
     readonly credentialRef: string;
     readonly maintainers: readonly string[];
 }
@@ -40,5 +42,16 @@ export declare function resolveConfig(raw: unknown, previous?: ResolvedConfig): 
  * persisted items, an owning binding cannot be removed or moved to another
  * scope, workspace, target or preset.
  */
-export declare function validateBindingChanges(previous: ResolvedConfig, next: ResolvedConfig, ownedBindingIds?: ReadonlySet<string>): string[];
+export declare function validateBindingChanges(previous: {
+    readonly bindings: readonly BindingIdentity[];
+}, next: ResolvedConfig, ownedBindingIds?: ReadonlySet<string>, actors?: {
+    readonly previous?: ReadonlyMap<string, string>;
+    readonly current?: ReadonlyMap<string, string>;
+}): string[];
+/** Work items pin their owning binding's workspace and preset even before saved identities exist. */
+export declare function validateBindingItems(items: Iterable<{
+    readonly bindingId: string;
+    readonly workspaceId: string;
+    readonly agentPreset: string;
+}>, next: ResolvedConfig): string[];
 export declare const Config: ReturnType<typeof z.object>;

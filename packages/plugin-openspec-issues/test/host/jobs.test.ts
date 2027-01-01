@@ -285,4 +285,110 @@ describe('serialized jobs, coalesced observations and delivery recovery', () => 
     expect(item.job?.state).toBe('queued')
     expect(item.generation).toBe(1)
   })
+
+  it('bounds active jobs per binding and dispatches durable pending work after completion and rebind', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane({ maxActiveItems: 1 })
+    for (const number of [1, 2, 3]) {
+      tracker.addIssue(number, ['openspec-explore'])
+      await observe(engine, tracker, binding, number)
+    }
+    const itemAt = (number: number) => {
+      const item = store.read().items[`${binding.id}:${String(number)}`]
+      if (item === undefined) throw new Error(`item ${String(number)} is missing`)
+      return item
+    }
+    expect(sessions.prompts).toHaveLength(1)
+    expect(itemAt(1).job?.state).toBe('queued')
+    for (const number of [2, 3]) {
+      expect(itemAt(number).state).toBe('working')
+      expect(itemAt(number).job).toBeUndefined()
+      expect(itemAt(number).pending).toBeDefined()
+    }
+
+    sessions.existing.add('session-new')
+    await engine.rebind(itemKey(binding, 1), 'session-new')
+    expect(sessions.prompts).toHaveLength(2)
+    expect(sessions.prompts[1]?.sessionId).toBe('session-new')
+    expect(itemAt(2).job).toBeUndefined()
+    expect(itemAt(2).pending).toBeDefined()
+
+    let active = itemAt(1)
+    sessions.complete(active.sessionId, active.job?.requestId ?? '')
+    await engine.syncActiveSessions()
+    expect(sessions.prompts).toHaveLength(3)
+    expect(itemAt(2).job?.state).toBe('queued')
+    expect(itemAt(3).job).toBeUndefined()
+    expect(itemAt(3).pending).toBeDefined()
+
+    active = itemAt(2)
+    sessions.complete(active.sessionId, active.job?.requestId ?? '')
+    await engine.syncActiveSessions()
+    expect(sessions.prompts).toHaveLength(4)
+    expect(itemAt(3).job?.state).toBe('queued')
+
+    active = itemAt(3)
+    sessions.complete(active.sessionId, active.job?.requestId ?? '')
+    await engine.syncActiveSessions()
+    expect(sessions.prompts).toHaveLength(4)
+  })
+
+  it('keeps the active-job limit when retry clears a completed job', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane({ maxActiveItems: 1 })
+    tracker.addIssue(1, ['openspec-explore'])
+    tracker.addIssue(2, ['openspec-explore'])
+    await observe(engine, tracker, binding, 1)
+    await observe(engine, tracker, binding, 2)
+    expect(sessions.prompts).toHaveLength(1)
+    store.update((draft) => {
+      const item = draft.items[`${binding.id}:1`]
+      if (item?.job !== undefined) item.job.state = 'completed'
+    })
+    await engine.retry(itemKey(binding, 1))
+    expect(sessions.prompts).toHaveLength(2)
+    expect(store.read().items[`${binding.id}:2`]?.job).toBeUndefined()
+    expect(store.read().items[`${binding.id}:2`]?.pending).toBeDefined()
+  })
+
+  it('start-phase cleanup removes only status and done labels while preserving human intent labels', async () => {
+    const { store, tracker, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const sessionId = onlyItem(store).sessionId
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore result' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
+    tracker.addLabel(1, 'openspec-propose')
+    tracker.addLabel(1, 'openspec-apply', 'stranger')
+    tracker.addLabel(1, 'openspec-custom')
+    await observe(engine, tracker, binding)
+    const labels = tracker.issues.get(1)?.labels ?? []
+    expect(labels).toContain('openspec-propose')
+    expect(labels).toContain('openspec-apply')
+    expect(labels).toContain('openspec-custom')
+    expect(labels).not.toContain('openspec-explore-review')
+    const item = onlyItem(store)
+    expect(item.phase).toBe('propose')
+    expect(item.state).toBe('working')
+  })
+
+  it('re-reads the current intent before consuming a command observed earlier', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const sessionId = onlyItem(store).sessionId
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore result' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
+    const promptsBefore = sessions.prompts.length
+    tracker.addLabel(1, 'openspec-propose')
+    const observed = await tracker.observeIssue(binding, 1)
+    tracker.removeLabel(1, 'openspec-propose')
+    tracker.addLabel(1, 'openspec-apply')
+    await engine.processIssue(binding, observed)
+    const item = onlyItem(store)
+    expect(item.phase).toBe('explore')
+    expect(item.state).toBe('review')
+    expect(item.intent).toBe('apply')
+    expect(sessions.prompts).toHaveLength(promptsBefore)
+    expect(tracker.issues.get(1)?.labels).not.toContain('openspec-propose')
+    expect(tracker.issues.get(1)?.labels).toContain('openspec-apply')
+  })
 })

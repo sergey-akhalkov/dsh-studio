@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BindingConfig } from '../../../lib/config.js'
+import { OwnershipError } from '../../../lib/ownership.js'
 import { DEFAULT_CAPABILITIES, markerFor, ProviderError } from '../../../lib/provider-contract.js'
 import {
   fetchTransport,
@@ -184,7 +185,6 @@ function backend(overrides: Partial<OneDevBackend> = {}): OneDevBackend {
       }),
     updatePullRequest: async (_binding, _number, input) =>
       pull({ title: input.title, body: input.body, author: 'bot' }),
-    setLabel: async () => undefined,
   }
   return { ...base, ...overrides }
 }
@@ -223,6 +223,8 @@ describe('OneDev adapter reads', () => {
     expect(scan.cursor).toBe('2027-01-01T00:00:00Z')
     const observed = await adapter.observeIssue(binding, 5)
     expect(observed.comments[0]?.revision).not.toContain('question')
+    expect(adapter.capabilities.labelEvents).toBe(false)
+    expect(observed.labelEvents).toBeUndefined()
   })
 
   it('changes a code comment revision when resolution changes', async () => {
@@ -676,21 +678,43 @@ describe('OneDev adapter pull request writes', () => {
 })
 
 describe('OneDev adapter labels, capabilities and artifacts', () => {
-  it('delegates exact label changes', async () => {
-    const labels: unknown[] = []
-    const adapter = new OneDevAdapter(
+  it('honestly refuses exact label mutation and exposes actor-provenance capability', async () => {
+    const withoutEvents = new OneDevAdapter(backend())
+    expect(withoutEvents.capabilities.labels).toBe(false)
+    expect(withoutEvents.capabilities.labelEvents).toBe(false)
+    await expect(
+      withoutEvents.setLabel(
+        binding,
+        { target: 'issue', number: 5 },
+        'openspec-apply-review',
+        true,
+      ),
+    ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+    await expect(
+      withoutEvents.setLabel(
+        binding,
+        { target: 'pr', number: 3 },
+        'openspec-propose-review',
+        false,
+      ),
+    ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+
+    const event = {
+      id: '1:added:openspec-explore',
+      action: 'added' as const,
+      label: 'openspec-explore',
+      actor: 'owner',
+      createdAt: '2027-01-01T00:00:00Z',
+    }
+    const withEvents = new OneDevAdapter(
       backend({
-        setLabel: async (_binding, target, label, present) => {
-          labels.push({ target, label, present })
-        },
+        capabilities: { ...DEFAULT_CAPABILITIES, labelEvents: true },
+        getIssueLabelEvents: async () => [event],
       }),
     )
-    await adapter.setLabel(binding, { target: 'issue', number: 5 }, 'openspec-apply-review', true)
-    await adapter.setLabel(binding, { target: 'pr', number: 3 }, 'openspec-propose-review', false)
-    expect(labels).toEqual([
-      { target: { target: 'issue', number: 5 }, label: 'openspec-apply-review', present: true },
-      { target: { target: 'pr', number: 3 }, label: 'openspec-propose-review', present: false },
-    ])
+    expect(withEvents.capabilities.labels).toBe(false)
+    expect(withEvents.capabilities.labelEvents).toBe(true)
+    expect((await withEvents.observeIssue(binding, 5)).labelEvents).toEqual([event])
   })
 
   it('reports honest capabilities and keeps Markdown comments when artifacts are absent', async () => {
@@ -1224,6 +1248,10 @@ describe('OneDev HTTP backend identity and reads', () => {
           },
         ])
       }
+      if (url.pathname === '/~api/issues') {
+        return jsonResponse([{ id: 77, number: 1, uuid: 'issue-uuid', projectId: 42 }])
+      }
+      if (url.pathname === '/~api/issues/77/changes') return jsonResponse([])
       return jsonResponse({}, 404)
     }
     const { adapter } = concrete(transport)
@@ -1644,100 +1672,23 @@ describe('OneDev HTTP backend writes', () => {
     expect(calls).toContain('POST /~api/tod/add-pull-request-comment')
   })
 
-  it('changes exact issue labels preserving unrelated labels', async () => {
-    let labels = ['bug', 'openspec-explore']
-    const posts: unknown[] = []
+  it('refuses label writes without issuing HTTP or replacing the full Labels field', async () => {
+    const calls: HttpRequest[] = []
     const transport: HttpTransport = async (request) => {
-      const url = new URL(request.url)
-      if (url.pathname === '/~api/issues') {
-        expect(url.searchParams.get('query')).toContain('PROJ/repo#5')
-        return jsonResponse([{ id: 77, number: 5, uuid: 'issue-uuid', projectId: 42 }])
-      }
-      if (url.pathname === '/~api/issues/77/fields' && request.method === 'GET') {
-        return jsonResponse({ Labels: labels, Priority: 'High' })
-      }
-      if (url.pathname === '/~api/issues/77/fields' && request.method === 'POST') {
-        posts.push(request.body)
-        const body = request.body as { Labels: string[] }
-        labels = body.Labels
-        return jsonResponse(null)
-      }
-      return jsonResponse({}, 404)
+      calls.push(request)
+      return jsonResponse({}, 500)
     }
-    const { adapter } = concrete(transport)
-    await adapter.setLabel(binding, { target: 'issue', number: 5 }, 'openspec-apply-review', true)
-    expect(posts).toEqual([{ Labels: ['bug', 'openspec-explore', 'openspec-apply-review'] }])
-    await adapter.setLabel(binding, { target: 'issue', number: 5 }, 'openspec-explore', false)
-    expect(posts[1]).toEqual({ Labels: ['bug', 'openspec-apply-review'] })
-    await adapter.setLabel(binding, { target: 'issue', number: 5 }, 'bug', true)
-    await adapter.setLabel(binding, { target: 'issue', number: 5 }, 'missing', false)
-    expect(posts).toHaveLength(2)
-  })
-
-  it('adds and removes exact PR labels without sending a full label set', async () => {
-    let relations = [
-      { id: 55, requestId: 88, specId: 9 },
-      { id: 56, requestId: 88, specId: 4 },
-    ]
-    let nextRelation = 60
-    const calls: Array<{ method: string; path: string; body?: unknown }> = []
-    const transport: HttpTransport = async (request) => {
-      const url = new URL(request.url)
-      calls.push({
-        method: request.method,
-        path: url.pathname,
-        ...(request.body === undefined ? {} : { body: request.body }),
-      })
-      if (url.pathname === '/~api/pulls') {
-        return jsonResponse([
-          { id: 88, number: 3, uuid: 'pr-uuid', targetProjectId: 42, sourceProjectId: 42 },
-        ])
-      }
-      if (url.pathname === '/~api/label-specs') {
-        const name = url.searchParams.get('name')
-        const specs = [
-          { id: 9, name: 'openspec-propose-review' },
-          { id: 10, name: 'openspec-apply-review' },
-        ]
-        return jsonResponse(specs.filter((spec) => spec.name === name))
-      }
-      if (url.pathname === '/~api/pulls/88/labels' && request.method === 'GET') {
-        return jsonResponse(relations)
-      }
-      if (url.pathname === '/~api/pull-request-labels' && request.method === 'POST') {
-        const body = request.body as { requestId: number; specId: number }
-        relations = [...relations, { id: nextRelation, ...body }]
-        nextRelation += 1
-        return jsonResponse(nextRelation - 1)
-      }
-      if (url.pathname.startsWith('/~api/pull-request-labels/') && request.method === 'DELETE') {
-        const id = Number(url.pathname.split('/').pop())
-        relations = relations.filter((relation) => relation.id !== id)
-        return jsonResponse(null)
-      }
-      return jsonResponse({}, 404)
-    }
-    const { adapter } = concrete(transport)
-    await adapter.setLabel(binding, { target: 'pr', number: 3 }, 'openspec-propose-review', true)
-    expect(relations).toHaveLength(2)
-    await adapter.setLabel(binding, { target: 'pr', number: 3 }, 'openspec-apply-review', true)
-    expect(relations.map((relation) => relation.specId)).toContain(10)
-    await adapter.setLabel(binding, { target: 'pr', number: 3 }, 'openspec-propose-review', false)
-    expect(relations.map((relation) => relation.specId)).not.toContain(9)
-    expect(relations.map((relation) => relation.specId)).toContain(4)
-    await adapter.setLabel(binding, { target: 'pr', number: 3 }, 'missing', false)
+    const { adapter, backend } = concrete(transport)
+    expect(adapter.capabilities.labels).toBe(false)
+    expect(backend.capabilities.labels).toBe(false)
+    expect(backend.capabilities.labelEvents).toBe(true)
     await expect(
-      adapter.setLabel(binding, { target: 'pr', number: 3 }, 'missing', true),
-    ).rejects.toMatchObject({ code: 'not-found', definite: true })
-    expect(calls.some((call) => call.path.includes('edit-pull-request'))).toBe(false)
-    expect(
-      calls
-        .filter((call) => call.method === 'POST')
-        .every((call) => {
-          const body = call.body as Record<string, unknown>
-          return !('labels' in body)
-        }),
-    ).toBe(true)
+      adapter.setLabel(binding, { target: 'issue', number: 5 }, 'openspec-apply-review', true),
+    ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+    await expect(
+      adapter.setLabel(binding, { target: 'pr', number: 3 }, 'openspec-apply-review', true),
+    ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+    expect(calls).toEqual([])
   })
 
   it('creates, adopts and reconciles marked pull requests through OneDev endpoints', async () => {
@@ -2296,5 +2247,230 @@ describe('OneDev HTTP backend writes', () => {
       })
     }
     expect(requests.length).toBe(requestCount)
+  })
+})
+
+describe('OneDev label-event provenance and owner fencing', () => {
+  it('derives confirmed label-change actors from issue changes and ignores unrelated field changes', async () => {
+    const calls: string[] = []
+    const transport: HttpTransport = async (request) => {
+      const url = new URL(request.url)
+      calls.push(`${request.method} ${url.pathname}`)
+      if (url.pathname === '/~api/tod/get-issue') {
+        return jsonResponse({
+          number: 5,
+          title: 'Issue',
+          state: 'Open',
+          labels: ['bug'],
+          submitter: 'owner',
+          lastActivityDate: '2027-01-01T00:05:00Z',
+        })
+      }
+      if (url.pathname === '/~api/tod/get-issue-comments') return jsonResponse([])
+      if (url.pathname === '/~api/issues') {
+        expect(url.searchParams.get('query')).toContain('PROJ/repo#5')
+        return jsonResponse([{ id: 77, number: 5, uuid: 'issue-uuid', projectId: 42 }])
+      }
+      if (url.pathname === '/~api/issues/77/changes') {
+        return jsonResponse([
+          {
+            id: 3,
+            date: '2027-01-01T00:03:00Z',
+            userId: 9,
+            data: {
+              '@type': 'IssueFieldChangeData',
+              oldFields: {
+                Labels: {
+                  name: 'Labels',
+                  type: 'Enumeration',
+                  values: ['openspec-explore', 'bug'],
+                },
+              },
+              newFields: {
+                Labels: { name: 'Labels', type: 'Enumeration', values: ['bug'] },
+              },
+            },
+          },
+          {
+            id: 5,
+            date: '2027-01-01T00:05:00Z',
+            userId: 9,
+            data: {
+              '@type': 'IssueFieldChangeData',
+              oldFields: { Priority: { name: 'Priority', type: 'Enumeration', values: ['Low'] } },
+              newFields: { Priority: { name: 'Priority', type: 'Enumeration', values: ['High'] } },
+            },
+          },
+          {
+            id: 1,
+            date: '2027-01-01T00:01:00Z',
+            userId: 9,
+            data: {
+              '@type': 'IssueFieldChangeData',
+              oldFields: {},
+              newFields: {
+                Labels: { name: 'Labels', type: 'Enumeration', values: ['openspec-explore'] },
+              },
+            },
+          },
+          {
+            id: 2,
+            date: '2027-01-01T00:02:00Z',
+            userId: 77,
+            data: {
+              '@type': 'IssueFieldChangeData',
+              oldFields: {
+                Labels: { name: 'Labels', type: 'Enumeration', values: ['openspec-explore'] },
+              },
+              newFields: {
+                Labels: {
+                  name: 'Labels',
+                  type: 'Enumeration',
+                  values: ['openspec-explore', 'bug'],
+                },
+              },
+            },
+          },
+          {
+            id: 4,
+            date: '2027-01-01T00:04:00Z',
+            userId: 7,
+            data: {
+              '@type': 'IssueFieldChangeData',
+              oldFields: { Labels: { name: 'Labels', type: 'Enumeration', values: ['bug'] } },
+              newFields: {
+                Labels: { name: 'Labels', type: 'Enumeration', values: ['bug', 'openspec-apply'] },
+              },
+            },
+          },
+        ])
+      }
+      if (url.pathname === '/~api/users/me') return jsonResponse({ id: 7, name: 'bot' })
+      if (url.pathname === '/~api/users/ids/owner') return jsonResponse(9)
+      if (url.pathname === '/~api/users/ids/bot') return jsonResponse(7)
+      return jsonResponse({}, 404)
+    }
+    const { adapter } = concrete(transport)
+    expect(adapter.capabilities.labelEvents).toBe(true)
+    const observed = await adapter.observeIssue(binding, 5)
+    expect(observed.labelEvents).toEqual([
+      {
+        id: '1:added:openspec-explore',
+        action: 'added',
+        label: 'openspec-explore',
+        actor: 'owner',
+        createdAt: '2027-01-01T00:01:00Z',
+      },
+      {
+        id: '2:added:bug',
+        action: 'added',
+        label: 'bug',
+        actor: '',
+        createdAt: '2027-01-01T00:02:00Z',
+      },
+      {
+        id: '3:removed:openspec-explore',
+        action: 'removed',
+        label: 'openspec-explore',
+        actor: 'owner',
+        createdAt: '2027-01-01T00:03:00Z',
+      },
+      {
+        id: '4:added:openspec-apply',
+        action: 'added',
+        label: 'openspec-apply',
+        actor: 'bot',
+        createdAt: '2027-01-01T00:04:00Z',
+      },
+    ])
+    expect(calls).toContain('GET /~api/issues/77/changes')
+  })
+
+  it('asserts owner after credential acquisition and before every HTTP request', async () => {
+    const events: string[] = []
+    const backend = new OneDevHttpBackend({
+      transport: async (request) => {
+        events.push(`http ${new URL(request.url).pathname}`)
+        return jsonResponse({ id: 7, name: 'bot' })
+      },
+      getToken: async () => {
+        events.push('token')
+        return 'bot-token'
+      },
+      server: SERVER,
+      assertOwnerCurrent: () => {
+        events.push('assert')
+      },
+    })
+    const adapter = new OneDevAdapter(backend)
+    expect(await adapter.getActor()).toBe('bot')
+    expect(events).toEqual(['token', 'assert', 'http /~api/users/me'])
+
+    const stale: string[] = []
+    const staleBackend = new OneDevHttpBackend({
+      transport: async () => {
+        stale.push('http')
+        return jsonResponse({ id: 1, name: 'bot' })
+      },
+      getToken: async () => {
+        stale.push('token')
+        return 'bot-token'
+      },
+      server: SERVER,
+      assertOwnerCurrent: () => {
+        stale.push('assert')
+        throw new OwnershipError('stale-owner', 'lease was released')
+      },
+    })
+    await expect(new OneDevAdapter(staleBackend).getActor()).rejects.toMatchObject({
+      name: 'OwnershipError',
+      code: 'stale-owner',
+    })
+    expect(stale).toEqual(['token', 'assert'])
+  })
+
+  it('rejects a stale owner between an internal read and the next write without issuing HTTP', async () => {
+    const calls: string[] = []
+    let tokenCalls = 0
+    let stale = false
+    const transport: HttpTransport = async (request) => {
+      const url = new URL(request.url)
+      calls.push(`${request.method} ${url.pathname}`)
+      if (url.pathname === '/~api/users/me') return jsonResponse({ id: 7, name: 'bot' })
+      if (url.pathname === '/~api/tod/get-issue-comments') {
+        stale = true
+        return jsonResponse([
+          {
+            id: 501,
+            user: 'bot',
+            date: '2027-01-01T00:00:00Z',
+            content: `old\n\n${markerFor('comment:stale')}`,
+          },
+        ])
+      }
+      throw new Error(`unexpected request ${request.method} ${url.pathname}`)
+    }
+    const backend = new OneDevHttpBackend({
+      transport,
+      getToken: async () => {
+        tokenCalls += 1
+        return 'bot-token'
+      },
+      server: SERVER,
+      assertOwnerCurrent: () => {
+        if (stale) throw new OwnershipError('stale-owner', 'lease was released')
+      },
+    })
+    const adapter = new OneDevAdapter(backend)
+    await expect(
+      adapter.upsertComment(binding, {
+        target: 'issue',
+        number: 5,
+        body: 'new body',
+        marker: markerFor('comment:stale'),
+      }),
+    ).rejects.toMatchObject({ name: 'OwnershipError', code: 'stale-owner' })
+    expect(calls).toEqual(['GET /~api/users/me', 'GET /~api/tod/get-issue-comments'])
+    expect(tokenCalls).toBe(3)
   })
 })

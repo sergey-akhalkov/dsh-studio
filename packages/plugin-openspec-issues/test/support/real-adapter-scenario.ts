@@ -48,6 +48,7 @@ export class RealAdapterScenario {
         ? new GitHubAdapter({
             transport: this.fixture.transport,
             getToken: async () => 'test-token',
+            server: 'github.com',
           })
         : new OneDevAdapter(
             new OneDevHttpBackend({

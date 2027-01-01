@@ -18,7 +18,15 @@ export interface SessionDriver {
   }): Promise<{ readonly sessionId: string }>
   exists(sessionId: string): Promise<boolean>
   prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult>
+  /** Throws when history availability cannot be established; [] proves there are no events. */
   events(sessionId: string, afterSeq: number): Promise<readonly SessionEvent[]>
+}
+
+export class SessionHistoryUnavailableError extends Error {
+  constructor(message = 'session history is unavailable') {
+    super(message)
+    this.name = 'SessionHistoryUnavailableError'
+  }
 }
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {

@@ -1,4 +1,4 @@
-import type { BindingConfig, ProviderKind } from './config.js';
+import { type BindingConfig, type ProviderKind } from './config.js';
 import { type IssueObservation, type ProviderAdapter, type PullObservation } from './provider-contract.js';
 import { type SessionDriver, type SessionEvent } from './sessions.js';
 import type { StateStore } from './store.js';
@@ -14,6 +14,7 @@ export interface EngineOptions {
     readonly sessions: SessionDriver;
     readonly coordinatorId?: string;
     readonly now?: () => string;
+    readonly maxActiveItems?: number;
     readonly assertCurrent?: () => void;
     readonly assertOwnerCurrent?: () => void;
 }

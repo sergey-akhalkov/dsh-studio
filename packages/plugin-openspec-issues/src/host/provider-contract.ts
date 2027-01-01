@@ -6,6 +6,7 @@ export interface ProviderCapabilities {
   readonly editOwnComment: boolean
   readonly threadedReplies: boolean
   readonly labels: boolean
+  readonly labelEvents: boolean
   readonly pullRequests: boolean
   readonly mergeObservation: boolean
   readonly artifacts: boolean
@@ -18,6 +19,7 @@ export const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   editOwnComment: true,
   threadedReplies: false,
   labels: true,
+  labelEvents: true,
   pullRequests: true,
   mergeObservation: true,
   artifacts: false,

@@ -1,3 +1,9 @@
+export class SessionHistoryUnavailableError extends Error {
+    constructor(message = 'session history is unavailable') {
+        super(message);
+        this.name = 'SessionHistoryUnavailableError';
+    }
+}
 function recordOf(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
         ? value

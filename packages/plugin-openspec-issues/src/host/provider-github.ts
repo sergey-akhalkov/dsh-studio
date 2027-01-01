@@ -28,6 +28,8 @@ export interface GitHubAdapterOptions {
   readonly transport: HttpTransport
   readonly getToken: () => Promise<string>
   readonly baseUrl?: string
+  readonly server?: string
+  readonly assertOwnerCurrent?: () => void
   readonly now?: () => number
   readonly maxPages?: number
   readonly overlapMs?: number
@@ -149,6 +151,49 @@ function safeError(
   return new ProviderError(code, `github: ${message}`, definite, status)
 }
 
+function parseServerUrl(raw: string, allowPath: boolean): URL {
+  const trimmed = raw.trim()
+  if (trimmed === '') throw safeError('invalid-response', 'server URL is invalid', true)
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed) && !/^https?:\/\//iu.test(trimmed)) {
+    throw safeError('invalid-response', 'server URL is invalid', true)
+  }
+  let url: URL
+  try {
+    url = new URL(/^https?:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`)
+  } catch {
+    throw safeError('invalid-response', 'server URL is invalid', true)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw safeError('invalid-response', 'server URL is invalid', true)
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw safeError('invalid-response', 'server URL must not contain credentials', true)
+  }
+  if (url.search !== '' || url.hash !== '') {
+    throw safeError('invalid-response', 'server URL is invalid', true)
+  }
+  if (!allowPath && url.pathname !== '/' && url.pathname !== '') {
+    throw safeError('invalid-response', 'server URL must not contain a path', true)
+  }
+  return url
+}
+
+/** Maps a configured GitHub server (github.com or Enterprise host) to its REST API root. */
+export function githubApiBaseUrl(server: string): string {
+  const url = parseServerUrl(server, false)
+  const host = url.hostname.toLowerCase()
+  if (host === 'github.com' || host === 'www.github.com' || host === 'api.github.com') {
+    if (url.port !== '') throw safeError('invalid-response', 'server URL is invalid', true)
+    return 'https://api.github.com'
+  }
+  return `${url.origin}/api/v3`
+}
+
+function explicitBaseUrl(baseUrl: string): string {
+  const url = parseServerUrl(baseUrl, true)
+  return `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
+}
+
 function sameLogin(login: string | undefined, expected: string): boolean {
   return login !== undefined && login.toLowerCase() === expected.toLowerCase()
 }
@@ -214,6 +259,7 @@ export class GitHubAdapter implements ProviderAdapter {
   readonly #transport: HttpTransport
   readonly #getToken: () => Promise<string>
   readonly #baseUrl: string
+  readonly #assertOwnerCurrent: (() => void) | undefined
   readonly #now: () => number
   readonly #maxPages: number
   readonly #overlapMs: number
@@ -222,7 +268,11 @@ export class GitHubAdapter implements ProviderAdapter {
   constructor(options: GitHubAdapterOptions) {
     this.#transport = options.transport
     this.#getToken = options.getToken
-    this.#baseUrl = (options.baseUrl ?? 'https://api.github.com').replace(/\/$/u, '')
+    this.#baseUrl =
+      options.baseUrl === undefined
+        ? githubApiBaseUrl(options.server ?? 'github.com')
+        : explicitBaseUrl(options.baseUrl)
+    this.#assertOwnerCurrent = options.assertOwnerCurrent
     this.#now = options.now ?? Date.now
     this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? MAX_PAGES))
     this.#overlapMs = Math.max(0, options.overlapMs ?? DEFAULT_OVERLAP_MS)
@@ -253,6 +303,7 @@ export class GitHubAdapter implements ProviderAdapter {
       },
       ...(body === undefined ? {} : { body }),
     }
+    this.#assertOwnerCurrent?.()
     let response: HttpResponse
     try {
       response = await this.#transport(request)

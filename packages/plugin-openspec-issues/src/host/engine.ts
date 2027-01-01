@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { BindingConfig, ProviderKind } from './config.js'
+import { type BindingConfig, DEFAULT_MAX_ACTIVE_ITEMS, type ProviderKind } from './config.js'
 import {
   finishOutbox,
   isSupersededOutbox,
@@ -27,7 +27,6 @@ import {
   decideIntent,
   intentPhases,
   isCurrentPhaseMergeConfirmed,
-  OWNED_LABELS,
   phasePr,
   prerequisitesMet,
 } from './workflow.js'
@@ -57,6 +56,7 @@ export interface EngineOptions {
   readonly sessions: SessionDriver
   readonly coordinatorId?: string
   readonly now?: () => string
+  readonly maxActiveItems?: number
   readonly assertCurrent?: () => void
   readonly assertOwnerCurrent?: () => void
 }
@@ -84,6 +84,9 @@ function statusLabel(phase: Phase): string {
 }
 
 const AUTO_RECONCILE_LIMIT = 3
+const HISTORY_UNAVAILABLE_PREFIX = 'session history is unavailable'
+const LABEL_UNSUPPORTED_REASON = 'provider does not support exact label mutation'
+const ACTIVE_JOB_STATES = new Set(['pending', 'dispatching', 'queued', 'unknown'])
 
 function digestText(text: string): string {
   return createHash('sha256').update(text).digest('hex')
@@ -212,6 +215,7 @@ export class OpenspecIssuesEngine {
   readonly #coordinatorId: string
   readonly #now: () => string
   readonly #assertCurrent: (() => void) | undefined
+  readonly #maxActiveItems: number
   readonly #actorCache = new Map<string, Promise<string>>()
   readonly #bindings: ReadonlyMap<string, BindingConfig>
 
@@ -223,6 +227,7 @@ export class OpenspecIssuesEngine {
     this.#sessions = options.sessions
     this.#coordinatorId = options.coordinatorId ?? 'openspec-issues'
     this.#now = options.now ?? (() => new Date().toISOString())
+    this.#maxActiveItems = options.maxActiveItems ?? DEFAULT_MAX_ACTIVE_ITEMS
     this.#assertCurrent = options.assertCurrent ?? options.assertOwnerCurrent
   }
 
@@ -236,6 +241,89 @@ export class OpenspecIssuesEngine {
       throw new OrchestratorError('provider-unavailable', `no adapter for ${binding.provider}`)
     }
     return adapter
+  }
+
+  #activeJobsForBinding(bindingId: string): number {
+    return Object.values(this.#store.read().items).filter(
+      (item) =>
+        item.bindingId === bindingId &&
+        item.job !== undefined &&
+        ACTIVE_JOB_STATES.has(item.job.state),
+    ).length
+  }
+
+  #noteHistoryAttention(item: WorkItemRecord): void {
+    const prior =
+      item.state === 'attention' ? (item.phase === undefined ? 'idle' : 'working') : item.state
+    item.attentionReason = `${HISTORY_UNAVAILABLE_PREFIX}; prompt delivery outcome is unknown (state: ${prior})`
+    item.state = 'attention'
+  }
+
+  #clearHistoryAttention(item: WorkItemRecord): void {
+    const reason = item.attentionReason
+    if (reason === undefined || !reason.startsWith(HISTORY_UNAVAILABLE_PREFIX)) return
+    const match = /\(state: ([a-z-]+)\)$/u.exec(reason)
+    const state = match?.[1]
+    if (
+      state === 'idle' ||
+      state === 'working' ||
+      state === 'waiting-owner' ||
+      state === 'review' ||
+      state === 'done'
+    ) {
+      item.state = state
+    }
+    item.attentionReason = undefined
+  }
+
+  #parkUnsupportedLabels(key: string): void {
+    const item = this.#item(key)
+    if (
+      item === undefined ||
+      (item.state === 'attention' && item.attentionReason === LABEL_UNSUPPORTED_REASON)
+    ) {
+      return
+    }
+    this.#commit(key, (current) => {
+      current.state = 'attention'
+      current.attentionReason = LABEL_UNSUPPORTED_REASON
+    })
+  }
+
+  async #dispatchWaiting(binding: BindingConfig, priorityKey?: string): Promise<void> {
+    const state = this.#store.read()
+    const keys = Object.keys(state.items)
+    const ordered =
+      priorityKey !== undefined && state.items[priorityKey] !== undefined
+        ? [priorityKey, ...keys.filter((key) => key !== priorityKey)]
+        : keys
+    for (const key of ordered) {
+      const item = state.items[key]
+      if (item === undefined) continue
+      if (item.bindingId !== binding.id) continue
+      if (item.state !== 'working' && item.state !== 'review') continue
+      if (
+        item.pending === undefined ||
+        item.pendingQuestion !== undefined ||
+        item.job !== undefined
+      ) {
+        continue
+      }
+      await this.#store.withItemLock(key, async () => {
+        this.#checkOwner()
+        const current = this.#item(key)
+        if (current === undefined) return
+        if (current.state !== 'working' && current.state !== 'review') return
+        if (
+          current.pending === undefined ||
+          current.pendingQuestion !== undefined ||
+          current.job !== undefined
+        ) {
+          return
+        }
+        await this.#dispatch(binding, key)
+      })
+    }
   }
 
   async #actor(binding: BindingConfig, adapter: ProviderAdapter): Promise<string> {
@@ -257,30 +345,32 @@ export class OpenspecIssuesEngine {
     }
   }
 
-  #actionableLabels(
+  async #actionableLabels(
     binding: BindingConfig,
+    adapter: ProviderAdapter,
     observation: IssueObservation,
     actor: string,
-  ): string[] {
+  ): Promise<string[]> {
+    if (adapter.capabilities.labelEvents !== true || observation.labelEvents === undefined) {
+      return []
+    }
     const intent = new Set(Object.values(INTENT_LABELS))
     const labels = observation.issue.labels
-    if (observation.labelEvents === undefined) {
-      return binding.maintainers.includes(observation.issue.author) &&
-        observation.issue.author !== actor
-        ? labels.filter((label) => intent.has(label))
-        : []
-    }
     const latest = new Map<string, { action: 'added' | 'removed'; actor: string }>()
     for (const event of observation.labelEvents) {
       if (!intent.has(event.label) || event.actor === actor) continue
       latest.set(event.label, { action: event.action, actor: event.actor })
     }
-    return labels.filter((label) => {
+    const result: string[] = []
+    for (const label of labels) {
       const event = latest.get(label)
-      return (
-        event !== undefined && event.action === 'added' && binding.maintainers.includes(event.actor)
-      )
-    })
+      if (event === undefined || event.action !== 'added') continue
+      if (event.actor.trim() === '' || event.actor === actor) continue
+      if (!binding.maintainers.includes(event.actor)) continue
+      if (!(await adapter.isMaintainer(binding, event.actor))) continue
+      result.push(label)
+    }
+    return result
   }
 
   #item(key: string): WorkItemRecord | undefined {
@@ -551,6 +641,7 @@ export class OpenspecIssuesEngine {
   async #attention(binding: BindingConfig, key: string, guard?: () => void): Promise<void> {
     const item = this.#item(key)
     if (item === undefined) return
+    if (this.#adapter(binding).capabilities.labels !== true) return
     await this.#label(
       binding,
       key,
@@ -571,6 +662,10 @@ export class OpenspecIssuesEngine {
     options: { readonly force?: boolean } = {},
   ): Promise<void> {
     const adapter = this.#adapter(binding)
+    if (adapter.capabilities.labels !== true) {
+      this.#parkUnsupportedLabels(key)
+      throw new OrchestratorError('labels-unsupported', LABEL_UNSUPPORTED_REASON)
+    }
     const item = this.#item(key)
     if (item === undefined) return
     const generation = item.generation
@@ -766,9 +861,7 @@ export class OpenspecIssuesEngine {
   async #syncStartLabels(binding: BindingConfig, key: string): Promise<void> {
     const item = this.#item(key)
     if (item?.phase === undefined) return
-    for (const label of OWNED_LABELS) {
-      if (label === INTENT_LABELS[item.phase]) continue
-      if (label === ATTENTION_LABEL) continue
+    for (const label of [...Object.values(REVIEW_LABEL), ...Object.values(DONE_LABEL)]) {
       await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, label, false)
     }
   }
@@ -856,7 +949,13 @@ export class OpenspecIssuesEngine {
     if (item === undefined || item.job?.id !== jobId) return
     const job = item.job
     if (job.prompt === undefined) return
-    const result = await this.#sessions.prompt(item.sessionId, job.requestId, job.prompt)
+    let result: { readonly outcome: 'accepted' | 'refused' | 'unknown'; readonly cursor?: number }
+    try {
+      result = await this.#sessions.prompt(item.sessionId, job.requestId, job.prompt)
+    } catch {
+      this.#checkOwner()
+      result = { outcome: 'unknown' }
+    }
     this.#checkOwner()
     if (this.#item(key)?.job?.id !== jobId) return
     if (result.outcome === 'accepted') {
@@ -897,6 +996,21 @@ export class OpenspecIssuesEngine {
     ) {
       return
     }
+    if (this.#adapter(binding).capabilities.labels !== true) {
+      this.#parkUnsupportedLabels(key)
+      return
+    }
+    if (
+      initial.pending.phase !== initial.phase ||
+      initial.pending.generation !== initial.generation
+    ) {
+      const pendingKey = initial.pending.key
+      this.#commit(key, (item) => {
+        if (item.pending?.key === pendingKey) item.pending = undefined
+      })
+      return
+    }
+    if (this.#activeJobsForBinding(binding.id) >= this.#maxActiveItems) return
     const session = await this.#ensureSession(binding, key)
     if (session.state === 'attention' || session.sessionConfirmed !== true) return
     this.#checkOwner()
@@ -918,6 +1032,8 @@ export class OpenspecIssuesEngine {
       })
       return
     }
+    // Counted and committed without an await so concurrent dispatches cannot exceed the limit.
+    if (this.#activeJobsForBinding(binding.id) >= this.#maxActiveItems) return
     const jobId = `job:${current.workItemId}:${String(current.generation)}:${pending.key}`
     const requestId = requestIdFor(jobId)
     const createdAt = this.#now()
@@ -1020,7 +1136,7 @@ export class OpenspecIssuesEngine {
         return
       }
       this.#checkOwner()
-      const actionable = this.#actionableLabels(binding, observation, actor)
+      const actionable = await this.#actionableLabels(binding, adapter, observation, actor)
       const intents = intentPhases(actionable)
       let item = this.#item(key)
       if (item?.outbox.some(isUnresolvedOutbox) === true) {
@@ -1066,7 +1182,14 @@ export class OpenspecIssuesEngine {
       }
       this.#recoverPendingQuestion(key, observation.comments)
       item = this.#item(key) as WorkItemRecord
-      const decision = decideIntent(actionable, item)
+      let decision = decideIntent(actionable, item)
+      if (decision.kind === 'accept') {
+        // A newer human command may have arrived after this snapshot was observed.
+        const latest = await adapter.observeIssue(binding, observation.issue.number)
+        this.#checkOwner()
+        const latestActionable = await this.#actionableLabels(binding, adapter, latest, actor)
+        decision = decideIntent(latestActionable, item)
+      }
       if (decision.kind === 'conflict') {
         this.#commit(key, (current) => {
           current.generation += 1
@@ -1078,6 +1201,10 @@ export class OpenspecIssuesEngine {
       }
       if (decision.kind === 'accept') {
         const phase = decision.phase
+        if (adapter.capabilities.labels !== true) {
+          this.#parkUnsupportedLabels(key)
+          return
+        }
         const canStart = prerequisitesMet(phase, item, binding.targetBranch)
         if (!canStart) {
           this.#commit(key, (current) => {
@@ -1306,22 +1433,56 @@ export class OpenspecIssuesEngine {
     )
     if (found === undefined) return
     const [key] = found
+    let dispatchBinding: BindingConfig | undefined
     await this.#store.withItemLock(key, async () => {
       this.#checkOwner()
       const item = this.#item(key)
       const job = item?.job
       if (item === undefined || job === undefined) return
       if (job.state === 'cancelled' || job.state === 'completed') return
-      const eventPage =
-        events === undefined ? await this.#sessions.events(sessionId, job.cursor ?? 0) : events
+      let eventPage: readonly SessionEvent[]
+      if (events === undefined) {
+        try {
+          eventPage = await this.#sessions.events(sessionId, job.cursor ?? 0)
+        } catch {
+          this.#checkOwner()
+          const binding = this.#bindings.get(item.bindingId)
+          this.#commit(key, (current) => {
+            if (current.job?.id !== job.id) return
+            this.#noteHistoryAttention(current)
+          })
+          if (binding !== undefined) {
+            try {
+              await this.#attention(binding, key)
+            } catch {
+              // The attention label is repaired on the next scan if the provider is unavailable.
+            }
+          }
+          return
+        }
+      } else {
+        eventPage = events
+      }
       this.#checkOwner()
       const completion = promptCompletion(eventPage, job.requestId, job.cursor ?? 0)
       if (!completion.completed) {
-        if (completion.found && (job.state === 'dispatching' || job.state === 'unknown')) {
+        const current = this.#item(key)
+        const historyParked =
+          current?.state === 'attention' &&
+          current.attentionReason?.startsWith(HISTORY_UNAVAILABLE_PREFIX) === true
+        if (
+          (completion.found && (job.state === 'dispatching' || job.state === 'unknown')) ||
+          historyParked
+        ) {
           this.#commit(key, (current) => {
             if (current.job?.id !== job.id) return
-            current.job.state = 'queued'
-            current.job.cursor = current.job.cursor ?? 0
+            if (
+              completion.found &&
+              (current.job.state === 'dispatching' || current.job.state === 'unknown')
+            ) {
+              current.job.state = 'queued'
+              current.job.cursor = current.job.cursor ?? 0
+            }
             if (
               current.state === 'attention' &&
               current.attentionReason?.startsWith('prompt delivery outcome') === true
@@ -1329,6 +1490,7 @@ export class OpenspecIssuesEngine {
               current.state = 'working'
               current.attentionReason = undefined
             }
+            this.#clearHistoryAttention(current)
           })
         }
         return
@@ -1344,18 +1506,13 @@ export class OpenspecIssuesEngine {
           current.state = 'working'
           current.attentionReason = undefined
         }
+        this.#clearHistoryAttention(current)
       })
       const completedItem = this.#item(key)
       if (completedItem === undefined) return
-      const binding = this.#bindings.get(completedItem.bindingId)
-      if (
-        binding !== undefined &&
-        completedItem.pending !== undefined &&
-        (completedItem.state === 'working' || completedItem.state === 'review')
-      ) {
-        await this.#dispatch(binding, key)
-      }
+      dispatchBinding = this.#bindings.get(completedItem.bindingId)
     })
+    if (dispatchBinding !== undefined) await this.#dispatchWaiting(dispatchBinding, key)
   }
 
   async syncActiveSessions(): Promise<void> {
@@ -2278,6 +2435,7 @@ export class OpenspecIssuesEngine {
 
   async rebind(itemKeyValue: string, sessionId: string): Promise<void> {
     this.#checkOwner()
+    let dispatchBinding: BindingConfig | undefined
     await this.#store.withItemLock(itemKeyValue, async () => {
       this.#checkOwner()
       const item = this.#item(itemKeyValue)
@@ -2324,13 +2482,15 @@ export class OpenspecIssuesEngine {
         updated.pending !== undefined &&
         updated.pendingQuestion === undefined
       ) {
-        await this.#dispatch(binding, itemKeyValue)
+        dispatchBinding = binding
       }
     })
+    if (dispatchBinding !== undefined) await this.#dispatchWaiting(dispatchBinding, itemKeyValue)
   }
 
   async retry(itemKeyValue: string): Promise<void> {
     this.#checkOwner()
+    let dispatchBinding: BindingConfig | undefined
     await this.#store.withItemLock(itemKeyValue, async () => {
       this.#checkOwner()
       let item = this.#item(itemKeyValue)
@@ -2386,7 +2546,19 @@ export class OpenspecIssuesEngine {
             current.job = undefined
           })
         } else if (job.state === 'unknown' || job.state === 'dispatching') {
-          const events = await this.#sessions.events(item.sessionId, job.cursor ?? 0)
+          let events: readonly SessionEvent[]
+          try {
+            events = await this.#sessions.events(item.sessionId, job.cursor ?? 0)
+          } catch {
+            this.#checkOwner()
+            this.#commit(itemKeyValue, (current) => {
+              if (current.job?.id !== job.id) return
+              if (current.job.state === 'dispatching') current.job.state = 'unknown'
+              this.#noteHistoryAttention(current)
+            })
+            await this.#attention(binding, itemKeyValue)
+            return
+          }
           this.#checkOwner()
           const completion = promptCompletion(events, job.requestId, job.cursor ?? 0)
           if (completion.completed) {
@@ -2401,6 +2573,7 @@ export class OpenspecIssuesEngine {
                 current.state = 'working'
                 current.attentionReason = undefined
               }
+              this.#clearHistoryAttention(current)
             })
           } else if (completion.found) {
             this.#commit(itemKeyValue, (current) => {
@@ -2414,11 +2587,13 @@ export class OpenspecIssuesEngine {
                 current.state = 'working'
                 current.attentionReason = undefined
               }
+              this.#clearHistoryAttention(current)
             })
           } else if (job.prompt !== undefined) {
             this.#commit(itemKeyValue, (current) => {
               if (current.job?.id !== job.id) return
               current.job.state = 'dispatching'
+              this.#clearHistoryAttention(current)
               current.state = 'working'
               current.attentionReason = undefined
             })
@@ -2474,9 +2649,10 @@ export class OpenspecIssuesEngine {
         updated.pending !== undefined &&
         updated.pendingQuestion === undefined
       ) {
-        await this.#dispatch(binding, itemKeyValue)
+        dispatchBinding = binding
       }
     })
+    if (dispatchBinding !== undefined) await this.#dispatchWaiting(dispatchBinding, itemKeyValue)
   }
 
   status(): Record<string, unknown> {

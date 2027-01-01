@@ -93,4 +93,22 @@ describe('openspec issues configuration', () => {
     ])
     expect(validateBindingChanges(previous, next, new Set())).toEqual([])
   })
+
+  it('rejects credential rotation for a different verified bot actor', () => {
+    const previous = resolveConfig({ bindings: [binding()] })
+    const rotated = resolveConfig({ bindings: [binding({ credentialRef: 'rotated' })] })
+    const actors = {
+      previous: new Map([['main', 'bot']]),
+      current: new Map([['main', 'other-bot']]),
+    }
+    expect(validateBindingChanges(previous, rotated, new Set(['main']), actors)).toMatchObject([
+      expect.stringMatching(/different bot actor/u),
+    ])
+    expect(
+      validateBindingChanges(previous, rotated, new Set(['main']), {
+        previous: new Map([['main', 'bot']]),
+        current: new Map([['main', 'bot']]),
+      }),
+    ).toEqual([])
+  })
 })

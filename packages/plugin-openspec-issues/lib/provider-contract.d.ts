@@ -4,6 +4,7 @@ export interface ProviderCapabilities {
     readonly editOwnComment: boolean;
     readonly threadedReplies: boolean;
     readonly labels: boolean;
+    readonly labelEvents: boolean;
     readonly pullRequests: boolean;
     readonly mergeObservation: boolean;
     readonly artifacts: boolean;

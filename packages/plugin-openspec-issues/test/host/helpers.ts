@@ -259,6 +259,7 @@ export function setupLane(
     readonly artifacts?: boolean
     readonly assertCurrent?: () => void
     readonly now?: () => string
+    readonly maxActiveItems?: number
   } = {},
 ): LaneSetup {
   const kind = options.kind ?? 'github'
@@ -273,6 +274,7 @@ export function setupLane(
     bindings: [binding],
     sessions,
     coordinatorId: 'openspec-issues',
+    ...(options.maxActiveItems === undefined ? {} : { maxActiveItems: options.maxActiveItems }),
     ...(options.assertCurrent === undefined ? {} : { assertCurrent: options.assertCurrent }),
     ...(options.now === undefined ? {} : { now: options.now }),
   })
