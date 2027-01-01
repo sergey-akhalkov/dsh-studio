@@ -13,10 +13,12 @@ async function reachApplyPhase(kind: ProviderKind): Promise<{
   const s = new WorkflowScenario(kind)
   s.tracker.addIssue(1, ['openspec-explore'])
   await s.scan()
+  expect(s.sessions.prompts.at(-1)?.text).toContain('Use the packaged skill `openspec-explore`')
   await s.publishExplore('Explore analysis')
   await s.finishTurn()
   s.tracker.addLabel(1, 'openspec-propose')
   await s.scan()
+  expect(s.sessions.prompts.at(-1)?.text).toContain('Use the packaged skill `openspec-propose`')
   s.recordSpecReview('PASS')
   const planned = await s.publishPlan('Plan', 'plan-only plan')
   expect(planned.published).toBe(true)
@@ -26,6 +28,9 @@ async function reachApplyPhase(kind: ProviderKind): Promise<{
   await s.scan()
   s.tracker.mergePull(planNumber)
   await s.observePull(planNumber)
+  expect(s.sessions.prompts.at(-1)?.text).toContain(
+    'Use the packaged skill `openspec-apply-change`',
+  )
   return { scenario: s, planNumber }
 }
 
@@ -56,6 +61,7 @@ describe.each<ProviderKind>(['github', 'onedev'])(
       const s = new WorkflowScenario(kind)
       s.tracker.addIssue(1, ['openspec-explore'])
       await s.scan()
+      expect(s.sessions.prompts.at(-1)?.text).toContain('Use the packaged skill `openspec-explore`')
       const lead = s.leadSessionId()
       expect(s.item().sessionConfirmed).toBe(true)
       expect(s.sessions.createdSessions).toEqual([lead])
@@ -72,6 +78,7 @@ describe.each<ProviderKind>(['github', 'onedev'])(
 
       s.tracker.addLabel(1, 'openspec-propose')
       await s.scan()
+      expect(s.sessions.prompts.at(-1)?.text).toContain('Use the packaged skill `openspec-propose`')
       let item = s.item()
       expect(item.phase).toBe('propose')
       expect(item.state).toBe('working')
@@ -410,6 +417,9 @@ describe.each<ProviderKind>(['github', 'onedev'])(
       expect(item.job?.phase).toBe('apply')
       expect(item.sessionId).toBe(lead)
       expect(s.sessions.prompts.at(-1)?.sessionId).toBe(lead)
+      expect(s.sessions.prompts.at(-1)?.text).toContain(
+        'Use the packaged skill `openspec-apply-change`',
+      )
       expect(s.sessions.prompts.length).toBe(promptsWhileBlocked + 1)
       expect(s.issueLabels()).toContain('openspec-apply')
       expect(s.issueLabels()).not.toContain('openspec-propose-review')
@@ -430,6 +440,9 @@ describe.each<ProviderKind>(['github', 'onedev'])(
 
       s.tracker.addLabel(1, 'openspec-archive')
       await s.scan()
+      expect(s.sessions.prompts.at(-1)?.text).toContain(
+        'Use the packaged skill `openspec-archive-change`',
+      )
       item = s.item()
       expect(item.phase).toBe('archive')
       expect(item.state).toBe('working')

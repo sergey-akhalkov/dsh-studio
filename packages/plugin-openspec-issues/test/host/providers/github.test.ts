@@ -927,7 +927,7 @@ describe('GitHub adapter writes', () => {
     expect(postCount).toBe(1)
     expect(patchCount).toBe(0)
     expect(github.capabilities.htmlArtifacts).toBe(false)
-    expect(github.publishArtifact).toBeUndefined()
+    expect('publishArtifact' in github).toBe(false)
   })
 
   it('paginates pull request lookup fully and finds a marked PR on a later page', async () => {

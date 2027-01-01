@@ -166,7 +166,7 @@ describe('openspec issues durable store', () => {
       store.update((state) => {
         state.items.bad = {
           ...item('bad'),
-          outbox: [{ id: 'x', kind: 'comment', state: 'bogus', marker: 'm' }],
+          outbox: [{ id: 'x', kind: 'comment', state: 'bogus' as never, marker: 'm' }],
         }
       }),
     ).toThrow(/invalid state/)

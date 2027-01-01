@@ -178,7 +178,11 @@ describe('openspec issues Host plugin lifecycle', () => {
     const statusText = await command.handler({ rawInput: 'status' })
     expect(statusText.text).toContain('"counts"')
 
-    ctx.emit('session/event', { id: 'session-1' }, { type: 'agent/status' })
+    ;(ctx as unknown as { emit: (...args: unknown[]) => void }).emit(
+      'session/event',
+      { id: 'session-1' },
+      { type: 'agent/status' },
+    )
     await flush()
     expect(reads).toEqual(['session-1'])
 
@@ -188,7 +192,11 @@ describe('openspec issues Host plugin lifecycle', () => {
     expect(commands.size).toBe(0)
     expect(ctx.get('openspecIssues')).toBeUndefined()
     expect(vi.getTimerCount()).toBe(0)
-    ctx.emit('session/event', { id: 'session-1' }, { type: 'agent/status' })
+    ;(ctx as unknown as { emit: (...args: unknown[]) => void }).emit(
+      'session/event',
+      { id: 'session-1' },
+      { type: 'agent/status' },
+    )
     await flush()
     expect(reads).toEqual(['session-1'])
     await expect(

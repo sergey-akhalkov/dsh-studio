@@ -297,11 +297,7 @@ describe('openspec issues local coordinator ownership', () => {
     expect(existsSync(join(unsafe, 'owner.lock'))).toBe(false)
 
     const exhausted = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
-    writeFileSync(
-      join(exhausted, 'owner.epoch.json'),
-      '{"epoch":9007199254740991}\n',
-      'utf8',
-    )
+    writeFileSync(join(exhausted, 'owner.epoch.json'), '{"epoch":9007199254740991}\n', 'utf8')
     await expect(acquireOwner(exhausted, { ownerId: 'owner' })).rejects.toThrow(/epoch/i)
     expect(existsSync(join(exhausted, 'owner.lock'))).toBe(false)
   })
