@@ -1,3 +1,5 @@
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 export type ProviderKind = 'github' | 'onedev'
 export interface BindingIdentity {
@@ -18,6 +20,8 @@ export interface Config {
   scanIntervalSeconds?: number
   fullSweepSeconds?: number
   maxActiveItems?: number
+  cluster?: boolean
+  remoteAgentsStateDir?: string
   coordinatorId?: string
   stateDir?: string
   bindings?: readonly BindingConfig[]
@@ -26,13 +30,15 @@ export interface ResolvedConfig {
   readonly scanIntervalSeconds: number
   readonly fullSweepSeconds: number
   readonly maxActiveItems: number
+  readonly cluster: boolean
+  readonly remoteAgentsStateDir: string
   readonly coordinatorId?: string
   readonly stateDir?: string
   readonly bindings: readonly BindingConfig[]
 }
 export const DEFAULT_SCAN_INTERVAL_SECONDS = 300
 export const DEFAULT_FULL_SWEEP_SECONDS = 3600
-export const DEFAULT_MAX_ACTIVE_ITEMS = 2
+export const DEFAULT_MAX_ACTIVE_ITEMS = 1
 export const MIN_SCAN_INTERVAL_SECONDS = 60
 export const MAX_SCAN_INTERVAL_SECONDS = 3600
 function recordOf(value: unknown): Record<string, unknown> {
@@ -115,6 +121,25 @@ export function resolveConfig(raw: unknown, previous?: ResolvedConfig): Resolved
     1,
     64,
   )
+  if (value.cluster !== undefined && typeof value.cluster !== 'boolean') {
+    throw new Error('openspec-issues: "cluster" must be a boolean')
+  }
+  const cluster = value.cluster === true
+  let remoteAgentsStateDir: string
+  if (value.remoteAgentsStateDir === undefined) {
+    remoteAgentsStateDir = resolve(
+      join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'remote-agents'),
+    )
+  } else {
+    if (
+      typeof value.remoteAgentsStateDir !== 'string' ||
+      value.remoteAgentsStateDir.trim() === '' ||
+      !isAbsolute(value.remoteAgentsStateDir.trim())
+    ) {
+      throw new Error('openspec-issues: "remoteAgentsStateDir" must be an absolute path')
+    }
+    remoteAgentsStateDir = resolve(value.remoteAgentsStateDir.trim())
+  }
   const bindingsRaw = value.bindings ?? []
   if (!Array.isArray(bindingsRaw)) {
     throw new Error('openspec-issues: "bindings" must be an array')
@@ -139,6 +164,8 @@ export function resolveConfig(raw: unknown, previous?: ResolvedConfig): Resolved
     scanIntervalSeconds,
     fullSweepSeconds,
     maxActiveItems,
+    cluster,
+    remoteAgentsStateDir,
     ...(optionalText(value.coordinatorId, 'coordinatorId') === undefined
       ? {}
       : { coordinatorId: optionalText(value.coordinatorId, 'coordinatorId') }),
@@ -251,7 +278,19 @@ const bindingSchema = z.object({
 export const Config: ReturnType<typeof z.object> = z.object({
   scanIntervalSeconds: z.number().default(DEFAULT_SCAN_INTERVAL_SECONDS),
   fullSweepSeconds: z.number().default(DEFAULT_FULL_SWEEP_SECONDS),
-  maxActiveItems: z.number().default(DEFAULT_MAX_ACTIVE_ITEMS),
+  maxActiveItems: z
+    .number()
+    .default(DEFAULT_MAX_ACTIVE_ITEMS)
+    .description(
+      'Maximum concurrent OpenSpec issue tasks on one PC, independent of other sessions',
+    ),
+  cluster: z
+    .boolean()
+    .default(false)
+    .description('Allow cluster-only coordination without a local workspace'),
+  remoteAgentsStateDir: z
+    .string()
+    .description('Remote Agents state directory used to detect cluster setup'),
   coordinatorId: z.string(),
   stateDir: z.string(),
   bindings: z.array(bindingSchema).default([]),

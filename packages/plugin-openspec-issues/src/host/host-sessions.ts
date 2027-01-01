@@ -74,6 +74,7 @@ export class HostSessionDriver implements SessionDriver {
     readonly workspaceId: string
     readonly sessionId: string
     readonly agentPreset: string
+    readonly nodeId?: string
   }): Promise<{ readonly sessionId: string }> {
     this.#check()
     if (await this.exists(input.sessionId)) {
@@ -104,7 +105,11 @@ export class HostSessionDriver implements SessionDriver {
     return { sessionId: actual }
   }
 
-  async events(sessionId: string, _afterSeq?: number): Promise<readonly SessionEvent[]> {
+  async events(
+    sessionId: string,
+    _afterSeq?: number,
+    _nodeId?: string,
+  ): Promise<readonly SessionEvent[]> {
     this.#check()
     const live = this.#live()?.get?.(sessionId)
     if (live?.snapshotEvents !== undefined) {
@@ -133,7 +138,12 @@ export class HostSessionDriver implements SessionDriver {
     return events
   }
 
-  async prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult> {
+  async prompt(
+    sessionId: string,
+    requestId: string,
+    text: string,
+    _nodeId?: string,
+  ): Promise<SessionPromptResult> {
     this.#check()
     const controller = this.#controller()
     if (controller?.prompt === undefined) {

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { LocalPlacement, type Placement } from './cluster.js'
 import { type BindingConfig, DEFAULT_MAX_ACTIVE_ITEMS, type ProviderKind } from './config.js'
 import {
   finishOutbox,
@@ -57,6 +58,7 @@ export interface EngineOptions {
   readonly coordinatorId?: string
   readonly now?: () => string
   readonly maxActiveItems?: number
+  readonly placement?: Placement
   readonly assertCurrent?: () => void
   readonly assertOwnerCurrent?: () => void
 }
@@ -86,8 +88,6 @@ function statusLabel(phase: Phase): string {
 const AUTO_RECONCILE_LIMIT = 3
 const HISTORY_UNAVAILABLE_PREFIX = 'session history is unavailable'
 const LABEL_UNSUPPORTED_REASON = 'provider does not support exact label mutation'
-const ACTIVE_JOB_STATES = new Set(['pending', 'dispatching', 'queued', 'unknown'])
-
 function digestText(text: string): string {
   return createHash('sha256').update(text).digest('hex')
 }
@@ -216,6 +216,9 @@ export class OpenspecIssuesEngine {
   readonly #now: () => string
   readonly #assertCurrent: (() => void) | undefined
   readonly #maxActiveItems: number
+  readonly #placement: Placement
+  readonly #nodeReservations = new Map<string, number>()
+  #dispatchLock: Promise<void> = Promise.resolve()
   readonly #actorCache = new Map<string, Promise<string>>()
   readonly #bindings: ReadonlyMap<string, BindingConfig>
 
@@ -228,6 +231,7 @@ export class OpenspecIssuesEngine {
     this.#coordinatorId = options.coordinatorId ?? 'openspec-issues'
     this.#now = options.now ?? (() => new Date().toISOString())
     this.#maxActiveItems = options.maxActiveItems ?? DEFAULT_MAX_ACTIVE_ITEMS
+    this.#placement = options.placement ?? new LocalPlacement()
     this.#assertCurrent = options.assertCurrent ?? options.assertOwnerCurrent
   }
 
@@ -241,15 +245,6 @@ export class OpenspecIssuesEngine {
       throw new OrchestratorError('provider-unavailable', `no adapter for ${binding.provider}`)
     }
     return adapter
-  }
-
-  #activeJobsForBinding(bindingId: string): number {
-    return Object.values(this.#store.read().items).filter(
-      (item) =>
-        item.bindingId === bindingId &&
-        item.job !== undefined &&
-        ACTIVE_JOB_STATES.has(item.job.state),
-    ).length
   }
 
   #noteHistoryAttention(item: WorkItemRecord): void {
@@ -591,8 +586,10 @@ export class OpenspecIssuesEngine {
   async #ensureSession(binding: BindingConfig, key: string): Promise<WorkItemRecord> {
     const item = this.#item(key) as WorkItemRecord
     this.#checkOwner()
+    const nodeId = item.assignedNodeId ?? 'local'
+    const workspaceId = item.assignedWorkspaceId ?? item.workspaceId
     if (item.sessionConfirmed === true) {
-      const exists = await this.#sessions.exists(item.sessionId)
+      const exists = await this.#sessions.exists(item.sessionId, nodeId)
       this.#checkOwner()
       if (!exists) {
         this.#commit(key, (current) => {
@@ -608,9 +605,10 @@ export class OpenspecIssuesEngine {
     this.#checkOwner()
     try {
       const ensured = await this.#sessions.ensure({
-        workspaceId: item.workspaceId,
+        workspaceId,
         sessionId: item.sessionId,
         agentPreset: item.agentPreset,
+        nodeId,
       })
       this.#checkOwner()
       if (ensured.sessionId !== item.sessionId) throw new Error('session id mismatch')
@@ -618,7 +616,7 @@ export class OpenspecIssuesEngine {
       if (error instanceof ProviderError && !error.definite) throw error
       let exists = false
       try {
-        exists = await this.#sessions.exists(item.sessionId)
+        exists = await this.#sessions.exists(item.sessionId, nodeId)
       } catch {
         exists = false
       }
@@ -966,7 +964,12 @@ export class OpenspecIssuesEngine {
     if (job.prompt === undefined) return
     let result: { readonly outcome: 'accepted' | 'refused' | 'unknown'; readonly cursor?: number }
     try {
-      result = await this.#sessions.prompt(item.sessionId, job.requestId, job.prompt)
+      result = await this.#sessions.prompt(
+        item.sessionId,
+        job.requestId,
+        job.prompt,
+        item.assignedNodeId ?? 'local',
+      )
     } catch {
       this.#checkOwner()
       result = { outcome: 'unknown' }
@@ -1000,6 +1003,20 @@ export class OpenspecIssuesEngine {
   }
 
   async #dispatch(binding: BindingConfig, key: string): Promise<void> {
+    const previous = this.#dispatchLock
+    let release!: () => void
+    this.#dispatchLock = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await previous
+    try {
+      await this.#dispatchLocked(binding, key)
+    } finally {
+      release()
+    }
+  }
+
+  async #dispatchLocked(binding: BindingConfig, key: string): Promise<void> {
     const initial = this.#item(key)
     if (
       initial === undefined ||
@@ -1025,57 +1042,91 @@ export class OpenspecIssuesEngine {
       })
       return
     }
-    if (this.#activeJobsForBinding(binding.id) >= this.#maxActiveItems) return
-    const session = await this.#ensureSession(binding, key)
-    if (session.state === 'attention' || session.sessionConfirmed !== true) return
+    const chosen = await this.#placement.choose({
+      binding,
+      item: initial,
+      items: Object.values(this.#store.read().items),
+      reservations: new Map(this.#nodeReservations),
+      maxLocal: this.#maxActiveItems,
+    })
+    if (chosen === undefined) return
     this.#checkOwner()
-    const current = this.#item(key)
+    const located = this.#item(key)
     if (
-      current === undefined ||
-      current.pending === undefined ||
-      current.phase === undefined ||
-      current.job !== undefined ||
-      current.pendingQuestion !== undefined ||
-      current.state === 'attention'
+      located === undefined ||
+      located.pending === undefined ||
+      located.phase === undefined ||
+      located.job !== undefined ||
+      located.pendingQuestion !== undefined ||
+      located.state === 'attention'
     ) {
       return
     }
-    const pending = current.pending
-    if (pending.phase !== current.phase || pending.generation !== current.generation) {
-      this.#commit(key, (item) => {
-        if (item.pending?.key === pending.key) item.pending = undefined
-      })
+    if (
+      located.pending.phase !== located.phase ||
+      located.pending.generation !== located.generation
+    ) {
       return
     }
-    // Counted and committed without an await so concurrent dispatches cannot exceed the limit.
-    if (this.#activeJobsForBinding(binding.id) >= this.#maxActiveItems) return
-    const jobId = `job:${current.workItemId}:${String(current.generation)}:${pending.key}`
-    const requestId = requestIdFor(jobId)
-    const createdAt = this.#now()
-    const prompt = phasePrompt({
-      binding,
-      item: current,
-      phase: pending.phase,
-      jobId,
-      reason: pending.reason,
-    })
-    const promptDigest = createHash('sha256').update(prompt).digest('hex')
-    this.#commit(key, (item) => {
-      item.job = {
-        id: jobId,
-        requestId,
-        generation: item.generation,
-        phase: pending.phase,
-        promptDigest,
-        state: 'dispatching',
-        prompt,
-        createdAt,
+    this.#nodeReservations.set(chosen.nodeId, (this.#nodeReservations.get(chosen.nodeId) ?? 0) + 1)
+    try {
+      this.#commit(key, (item) => {
+        item.assignedNodeId = chosen.nodeId
+        item.assignedWorkspaceId = chosen.workspaceId
+      })
+      const session = await this.#ensureSession(binding, key)
+      if (session.state === 'attention' || session.sessionConfirmed !== true) return
+      this.#checkOwner()
+      const current = this.#item(key)
+      if (
+        current === undefined ||
+        current.pending === undefined ||
+        current.phase === undefined ||
+        current.job !== undefined ||
+        current.pendingQuestion !== undefined ||
+        current.state === 'attention'
+      ) {
+        return
       }
-      // The job is the durable record of the original observation; anything
-      // queued later in pending is a new follow-up.
-      item.pending = undefined
-    })
-    await this.#deliver(binding, key, jobId)
+      const pending = current.pending
+      if (pending.phase !== current.phase || pending.generation !== current.generation) {
+        this.#commit(key, (item) => {
+          if (item.pending?.key === pending.key) item.pending = undefined
+        })
+        return
+      }
+      const jobId = `job:${current.workItemId}:${String(current.generation)}:${pending.key}`
+      const requestId = requestIdFor(jobId)
+      const createdAt = this.#now()
+      const prompt = phasePrompt({
+        binding,
+        item: current,
+        phase: pending.phase,
+        jobId,
+        reason: pending.reason,
+      })
+      const promptDigest = createHash('sha256').update(prompt).digest('hex')
+      this.#commit(key, (item) => {
+        item.job = {
+          id: jobId,
+          requestId,
+          generation: item.generation,
+          phase: pending.phase,
+          promptDigest,
+          state: 'dispatching',
+          prompt,
+          createdAt,
+        }
+        // The job is the durable record of the original observation; anything
+        // queued later in pending is a new follow-up.
+        item.pending = undefined
+      })
+      await this.#deliver(binding, key, jobId)
+    } finally {
+      const remaining = (this.#nodeReservations.get(chosen.nodeId) ?? 1) - 1
+      if (remaining <= 0) this.#nodeReservations.delete(chosen.nodeId)
+      else this.#nodeReservations.set(chosen.nodeId, remaining)
+    }
   }
 
   async #recoverWorkItemId(
@@ -1458,7 +1509,11 @@ export class OpenspecIssuesEngine {
       let eventPage: readonly SessionEvent[]
       if (events === undefined) {
         try {
-          eventPage = await this.#sessions.events(sessionId, job.cursor ?? 0)
+          eventPage = await this.#sessions.events(
+            sessionId,
+            job.cursor ?? 0,
+            item.assignedNodeId ?? 'local',
+          )
         } catch {
           this.#checkOwner()
           const binding = this.#bindings.get(item.bindingId)
@@ -2455,7 +2510,7 @@ export class OpenspecIssuesEngine {
       this.#checkOwner()
       const item = this.#item(itemKeyValue)
       if (item === undefined) throw new OrchestratorError('item-missing', 'work item is not known')
-      const exists = await this.#sessions.exists(sessionId)
+      const exists = await this.#sessions.exists(sessionId, item.assignedNodeId ?? 'local')
       this.#checkOwner()
       if (!exists)
         throw new OrchestratorError('session-not-found', 'the named session does not exist')
@@ -2563,7 +2618,11 @@ export class OpenspecIssuesEngine {
         } else if (job.state === 'unknown' || job.state === 'dispatching') {
           let events: readonly SessionEvent[]
           try {
-            events = await this.#sessions.events(item.sessionId, job.cursor ?? 0)
+            events = await this.#sessions.events(
+              item.sessionId,
+              job.cursor ?? 0,
+              item.assignedNodeId ?? 'local',
+            )
           } catch {
             this.#checkOwner()
             this.#commit(itemKeyValue, (current) => {

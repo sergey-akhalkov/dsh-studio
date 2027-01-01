@@ -13,13 +13,14 @@ export interface SessionDriver {
         readonly workspaceId: string;
         readonly sessionId: string;
         readonly agentPreset: string;
+        readonly nodeId?: string;
     }): Promise<{
         readonly sessionId: string;
     }>;
-    exists(sessionId: string): Promise<boolean>;
-    prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult>;
+    exists(sessionId: string, nodeId?: string): Promise<boolean>;
+    prompt(sessionId: string, requestId: string, text: string, nodeId?: string): Promise<SessionPromptResult>;
     /** Throws when history availability cannot be established; [] proves there are no events. */
-    events(sessionId: string, afterSeq: number): Promise<readonly SessionEvent[]>;
+    events(sessionId: string, afterSeq: number, nodeId?: string): Promise<readonly SessionEvent[]>;
 }
 export declare class SessionHistoryUnavailableError extends Error {
     constructor(message?: string);

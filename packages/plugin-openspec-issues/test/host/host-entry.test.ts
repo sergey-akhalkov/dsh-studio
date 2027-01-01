@@ -123,6 +123,7 @@ describe('openspec issues Host binding activation', () => {
     )
     const first = await ctx.plugin(OpenspecIssuesPlugin, {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [bindingConfig()],
     })
     await flush()
@@ -146,6 +147,7 @@ describe('openspec issues Host binding activation', () => {
     const beforeWorkspaceChange = requests.length
     const changed = await ctx.plugin(OpenspecIssuesPlugin, {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [bindingConfig({ workspaceId: 'ws-2' })],
     })
     await flush()
@@ -160,6 +162,7 @@ describe('openspec issues Host binding activation', () => {
     const beforeActorChange = requests.length
     const rotated = await ctx.plugin(OpenspecIssuesPlugin, {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [bindingConfig({ credentialRef: 'rotated' })],
     })
     await flush()
@@ -175,6 +178,7 @@ describe('openspec issues Host binding activation', () => {
     const beforeSameActor = requests.length
     const accepted = await ctx.plugin(OpenspecIssuesPlugin, {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [bindingConfig({ credentialRef: 'rotated' })],
     })
     await flush()
@@ -205,6 +209,7 @@ describe('openspec issues Host binding activation', () => {
     )
     const fiber = await ctx.plugin(OpenspecIssuesPlugin, {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [
         bindingConfig({
           id: 'missing',
@@ -261,6 +266,7 @@ describe('openspec issues Host binding activation', () => {
       )
       const fiber = await ctx.plugin(OpenspecIssuesPlugin, {
         stateDir: root,
+        remoteAgentsStateDir: join(root, 'remote-agents'),
         bindings: [bindingConfig({ server })],
       })
       await waitFor(() => requests.some((url) => url.includes('/repos/owner/repo/issues')))
@@ -299,6 +305,7 @@ describe('openspec issues Host binding activation', () => {
     vi.stubGlobal('fetch', unsupportedFetch)
     const rejected = await ctx.plugin(OpenspecIssuesPlugin, {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [bindingConfig({ server: 'https://github.com/owner/repo' })],
     })
     await flush()

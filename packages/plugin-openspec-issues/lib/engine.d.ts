@@ -1,3 +1,4 @@
+import { type Placement } from './cluster.js';
 import { type BindingConfig, type ProviderKind } from './config.js';
 import { type IssueObservation, type ProviderAdapter, type PullObservation } from './provider-contract.js';
 import { type SessionDriver, type SessionEvent } from './sessions.js';
@@ -15,6 +16,7 @@ export interface EngineOptions {
     readonly coordinatorId?: string;
     readonly now?: () => string;
     readonly maxActiveItems?: number;
+    readonly placement?: Placement;
     readonly assertCurrent?: () => void;
     readonly assertOwnerCurrent?: () => void;
 }

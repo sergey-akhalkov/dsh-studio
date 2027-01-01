@@ -175,6 +175,8 @@ function setup(options: {
     fullSweepSeconds: 3600,
     maxActiveItems: 2,
     ...options.config,
+    cluster: options.config?.cluster ?? false,
+    remoteAgentsStateDir: options.config?.remoteAgentsStateDir ?? 'remote-agents',
     bindings: options.bindings,
   }
   const sessions = options.sessions ?? new FakeSessions()

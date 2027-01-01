@@ -18,6 +18,8 @@ export interface Config {
     scanIntervalSeconds?: number;
     fullSweepSeconds?: number;
     maxActiveItems?: number;
+    cluster?: boolean;
+    remoteAgentsStateDir?: string;
     coordinatorId?: string;
     stateDir?: string;
     bindings?: readonly BindingConfig[];
@@ -26,13 +28,15 @@ export interface ResolvedConfig {
     readonly scanIntervalSeconds: number;
     readonly fullSweepSeconds: number;
     readonly maxActiveItems: number;
+    readonly cluster: boolean;
+    readonly remoteAgentsStateDir: string;
     readonly coordinatorId?: string;
     readonly stateDir?: string;
     readonly bindings: readonly BindingConfig[];
 }
 export declare const DEFAULT_SCAN_INTERVAL_SECONDS = 300;
 export declare const DEFAULT_FULL_SWEEP_SECONDS = 3600;
-export declare const DEFAULT_MAX_ACTIVE_ITEMS = 2;
+export declare const DEFAULT_MAX_ACTIVE_ITEMS = 1;
 export declare const MIN_SCAN_INTERVAL_SECONDS = 60;
 export declare const MAX_SCAN_INTERVAL_SECONDS = 3600;
 /** Validate and normalize owner input. No service, secret or provider is read here. */

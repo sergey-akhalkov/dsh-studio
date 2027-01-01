@@ -43,6 +43,8 @@ function scanReconciler(lane: ReturnType<typeof setupLane>): Reconciler {
     scanIntervalSeconds: 60,
     fullSweepSeconds: 3600,
     maxActiveItems: 2,
+    cluster: false,
+    remoteAgentsStateDir: 'remote-agents',
     bindings: [binding],
   }
   return new Reconciler({

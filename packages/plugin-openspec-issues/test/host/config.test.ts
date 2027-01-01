@@ -32,7 +32,8 @@ describe('openspec issues configuration', () => {
     expect(config.fullSweepSeconds).toBe(DEFAULT_FULL_SWEEP_SECONDS)
     expect(config.fullSweepSeconds).toBe(3600)
     expect(config.maxActiveItems).toBe(DEFAULT_MAX_ACTIVE_ITEMS)
-    expect(config.maxActiveItems).toBe(2)
+    expect(config.maxActiveItems).toBe(1)
+    expect(config.cluster).toBe(false)
     expect(config.bindings[0]).toMatchObject({
       id: 'main',
       targetBranch: 'main',
