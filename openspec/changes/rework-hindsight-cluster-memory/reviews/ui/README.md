@@ -1,8 +1,9 @@
 # Final rendered UI evidence
 
 - **Change**: `rework-hindsight-cluster-memory`
-- **Tree**: branch `rework-hindsight-cluster-memory`, commit `35846f519`
-  (`fix(hindsight): clarify cluster credential approval and remove duplicate save error`)
+- **Tree**: branch `hindsight-credential-reuse`, final reviewed tree after `2c63e805b` (client
+  code identical to the accepted tree at `5089e6e47`; owner-approved presentation deviations
+  recorded in `design.md` and spec review round 14)
 - **Client under test**: the reviewed `HindsightSettingsView` from
   `packages/plugin-hindsight/src/client/settings.tsx`, with its real CSS, React JSX, store types,
   settings model and `EN` locale dictionary.
@@ -31,8 +32,8 @@ Every file below is from the reviewed client at the commit above.
 | `desktop-light-ready.png` | 1440×1000 | Ready: writer, backup age, mirror, backup action, reconfiguration, full-backup contents and failover note |
 | `narrow-light-ready.png` | 390×844 | Ready at narrow width, no horizontal clipping |
 | `desktop-light-first-run.png` | 1440×1000 | First run / Not set up with setup and credentials actions |
-| `desktop-light-wizard-step1.png` | 1440×1000 | Wizard step 1 — Repository |
-| `narrow-light-wizard-step1.png` | 390×844 | Wizard step 1 at narrow width, full-width controls |
+| `desktop-light-wizard-step1.png` | 1440×1000 | Wizard step 1 — Repository, first-run branch default `main` |
+| `narrow-light-wizard-step1.png` | 390×844 | Wizard step 1 at narrow width, `main` default, full-width controls |
 | `desktop-light-wizard-step1-invalid.png` | 1440×1000 | Invalid `http://` repository and invalid branch; inline errors and entered values retained |
 | `desktop-light-wizard-step1-credentials-url.png` | 1440×1000 | Synthetic credential/query-bearing URL rejected inline with entered value retained |
 | `desktop-light-wizard-step2-missing.png` | 1440×1000 | Step 2 — Credentials with Git missing; Continue disabled |
@@ -42,9 +43,10 @@ Every file below is from the reviewed client at the commit above.
 | `desktop-light-credentials-missing.png` | 1440×1000 | Credential dialog with both rows missing and cluster owner-approval guidance |
 | `desktop-light-credentials-configured.png` | 1440×1000 | Credential dialog with both rows Configured and Replace actions |
 | `desktop-light-credentials-edit-masked.png` | 1440×1000 | Masked write-only credential entry with empty-value inline error |
-| `desktop-light-owner-waiting.png` | 1440×1000 | Owner confirmation waiting for Initialize memory with exact summary, expiry note, verification link and cancel action |
-| `desktop-light-owner-credential-waiting.png` | 1440×1000 | Credential write owner confirmation waiting with credential kind/mode summary (no value) |
-| `desktop-light-owner-expired.png` | 1440×1000 | Owner confirmation expired with Try again and Close |
+| `desktop-light-owner-waiting.png` | 1440×1000 | Owner confirmation waiting for Initialize memory with exact summary, production memory-unchanged note, expiry note, verification link and cancel action |
+| `desktop-light-owner-applying.png` | 1440×1000 | Owner-approved/applying state with Approved badge, Starting memory status, first-start multi-minute note, hidden expiry note/verification link and disabled Cancel |
+| `desktop-light-owner-credential-waiting.png` | 1440×1000 | Credential write owner confirmation waiting with credential kind/mode summary, credential submission note and no value |
+| `desktop-light-owner-expired.png` | 1440×1000 | Owner confirmation expired with production summary note, Try again and Close |
 | `desktop-light-owner-denied.png` | 1440×1000 | Owner denied with no-mutation message |
 | `desktop-light-owner-cancelled.png` | 1440×1000 | Owner confirmation cancelled with no-mutation message |
 | `desktop-light-owner-browser-unavailable.png` | 1440×1000 | System-browser handoff failure with actionable retry/close |
@@ -60,7 +62,7 @@ Every file below is from the reviewed client at the commit above.
 | `desktop-light-non-owner-readonly.png` | 1440×1000 | Non-owner read-only Ready page with disabled mutations and reason |
 | `desktop-light-loading.png` | 1440×1000 | Explicit status-checking state before Ready |
 | `desktop-light-unavailable.png` | 1440×1000 | Unavailable status with error message and Retry |
-| `hindsight-settings-journey.gif` | 960×695 frames | Sanitized 11-frame guided journey: Ready → First run → step 1 → invalid input → step 2 missing/configured → summary → owner waiting → success → reconfigure → save failure |
+| `hindsight-settings-journey.gif` | 960×695 frames | Sanitized 12-frame guided journey: Ready → First run → step 1 (`main` default) → invalid input → step 2 missing/configured → summary → owner waiting → Approved/applying → success → reconfigure → save failure |
 
 ## Comparison with `design/approved/`
 
@@ -73,12 +75,14 @@ Every file below is from the reviewed client at the commit above.
 - The approved demo bar and faded application background are intentionally not part of the shipped
   section (`design.md` line 83); the harness frames the actual section in a neutral DSH-token panel
   and does not fabricate the DSH Settings navigation shell.
-- Visual differences observed against the prototype and left for the independent integration
-  review/owner decision: the shipped Ready card uses the neutral section border and a secondary
-  “Back up now” button rather than the prototype's tinted card/blue primary button; the shipped
-  pages add the `Runtime`/`Health` metadata line and use a compact status section without the
-  prototype's sidebar. No owner-approved deviation is recorded for those presentation differences,
-  so this record does not claim visual PASS or replace task 5.6.
+- **Owner-approved presentation deviations (2027-01-02)**: the owner explicitly reviewed and
+  approved keeping the shipped UI differences from variant C: neutral Ready card border and
+  secondary “Back up now” button instead of the prototype's tinted card/blue primary; compact
+  status section with the `Runtime`/`Health` metadata line and no prototype sidebar; heading
+  “Hindsight memory settings” without the prototype subtitle; compact first-run copy; and compact
+  owner-confirmation summary/context with the production contextual note rather than a separate
+  operation title. The approval is recorded in `design.md` and covered by spec review round 14
+  PASS. Final captures and the GIF above were refreshed from the reviewed tree.
 - **Visible defects found and repaired during this capture pass**:
   1. Cluster credential dialog previously said “Standalone local settings do not require owner
      approval.” on a cluster page. It now states cluster owner approval is required, keeps the
@@ -89,6 +93,6 @@ Every file below is from the reviewed client at the commit above.
      larger than the requested window; constraining the harness shell to 390 px confirmed the
      component's narrow layout itself has no horizontal clipping.
 - **Boundary**: the external system-browser WebAuthn approval page belongs to DSH's owner
-  verification service, not this client; captures show the waiting state, verification-page link
-  and browser-unavailable state, not a simulated approval page. Live owner ceremony and runtime
-  behavior remain part of the blocked real Windows acceptance (task 5.2).
+  verification service, not this client; captures show the waiting, Approved/applying,
+  verification-page link and browser-unavailable states, not a simulated approval page. Live owner
+  ceremony and runtime behavior passed the real Windows acceptance at `5089e6e47` (30/30 checks).

@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS (round 13); round 12 and round 10 PASS are historical only
-- **Reviewer**: spec-reviewer-r13 (latest round); earlier `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: spec-reviewer-r13 (latest round)
-- **Latest verdict**: PASS (round 13)
-- **Reviewed commit**: 510ce6512d347bb58e1ddfd43a03f6309eab2037
-- **Current status**: **Round 13 returned PASS** at `510ce6512`, approving the branch-default and approved-progress plan amendments. Round 12 and round 10 PASS remain historical for their commits only. Tasks 2.17–2.20 are complete including lane review PASS at `9fc9d737d`; task 5.2 real acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
+- **Verdict**: PASS (round 14); round 13, round 12 and round 10 PASS are historical only
+- **Reviewer**: spec-reviewer-r14 (latest round); earlier `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: spec-reviewer-r14 (latest round)
+- **Latest verdict**: PASS (round 14)
+- **Reviewed commit**: working tree after `2c63e805b` (owner-approved UI deviations)
+- **Current status**: **Round 14 returned PASS** in the working tree, approving the owner-approved presentation deviations from variant C recorded in `design.md`. Task 5.2 real Windows acceptance passed 30/30 at `5089e6e47`; final UI evidence refresh, full gate, integration review and tasks 5.5–5.8 remain open, so no final conformance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -132,6 +132,16 @@ Fresh read-only `subagent_codex` session; scope: owner-requested first-run `main
 - No blocking findings. Default `main` applies only when no saved branch exists and remains editable/validated; Back/Cancel behavior is unchanged. Applying shows Approved plus the multi-minute first-start explanation, hides the two-minute expiry note and verification link, and keeps Cancel disabled. Single-use proof, no-mutation-before-approval, deny/expiry/retry and standalone/cluster boundaries are unaffected.
 - Tasks 2.19/2.20 contain concrete RED expectations and lane review traceability. Non-blocking test suggestion: assert the verification link is hidden while applying; added to `settings-journey.test.ts`.
 
+## Round 14 — reviewer `spec-reviewer-r14`
+
+Fresh read-only review of the owner-approved presentation deviations recorded in `design.md` under “Owner-approved presentation deviations (2027-01-02)”, against variant C and the current plan. Commit not required; reviewed in the working tree without file changes. Verdict: **PASS**.
+
+- The amendment explicitly records the owner’s decision to keep the shipped Hindsight Settings UI and enumerates the presentation deviations: neutral Ready card border and secondary “Back up now” button; compact status section with `Runtime`/`Health` metadata and no prototype sidebar; heading “Hindsight memory settings” without subtitle; compact first-run copy; and compact owner-confirmation summary/context without a separate operation title.
+- No delta-spec conflict exists. `specs/hindsight-memory/spec.md` fixes required labels, content, actions, approval behavior, accessibility and narrow layout, but does not require the prototype’s tinted card, primary-button styling, sidebar, subtitle or operation title. The section label remains “Hindsight memory”; “Hindsight memory settings” is the page heading.
+- The compact first-run card still displays the three-step “Repository → Credentials → Initialize” explanation and the warning that existing memory on other PCs is not merged automatically, satisfying spec line 810 and design line 116.
+- The amendment explicitly preserves the round 13 requirements: first-run `main` prefill (editable and validated) and the distinct Approved/applying state with Approved badge, starting-memory status, hidden expiry note and verification link, multi-minute explanation, and disabled Cancel. This matches design lines 114/118 and spec lines 824–829, 868 and 880–883.
+- Boundary: plan-text review only; code and acceptance were not reviewed. Refreshing final-tree captures and the GIF remains required by the amendment and tasks 5.6–5.8 and was not verified. This PASS covers the specification coverage of the approved deviations, not implementation or acceptance.
+
 ## Current status
 
-**PASS (round 13)** against `510ce6512d347bb58e1ddfd43a03f6309eab2037`. Round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is pending; final conformance, real acceptance and tasks 5.5–5.8 remain open because task 5.2 is BLOCKED on owner-supplied resources, and no final acceptance PASS is claimed.
+**PASS (round 14)** in the working tree after `2c63e805b`. Round 13, round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is complete at `9fc9d737d`. Task 5.2 real Windows acceptance passed 30/30 at `5089e6e47`; final UI evidence refresh, full gate, integration review and tasks 5.5–5.8 remain open, so no final conformance PASS is claimed yet.
