@@ -195,7 +195,7 @@ Legacy `~/.hindsight`, `~/.pg0`, and existing machine-local config are preserved
 4. Add the Hindsight client Settings section, Host workflow routes, schema/draft/owner validation, status cards, three-step wizard, owner-confirmation handoff, write-only credential flow and recovery actions with component/route tests.
 5. Apply capability ownership and the durable emergency journal to Telegram Bridge at every voter count with full Bridge behavior, file sharing, event/receipt copies, command idempotency, and tests for single remaining voters, priority selection, return/yield, reload, partition, and reconciliation.
 6. Update Hindsight plugin defaults, row docs/locales, dependency inventory, setup generation, and installer cleanup; remove legacy Hindsight phase, `setup-hindsight.ps1`, and logon-task creation while preserving old data.
-7. Run targeted tests, changed-module gate, generated-file checks, and Windows owner acceptance on single-, two-, and three-PC setups using a test remote repository supplied by the owner.
+7. Run targeted tests, changed-module gate, generated-file checks, and Windows owner acceptance on a standalone PC plus a real two-PC failover setup using a test remote repository supplied by the owner; three-or-more-voter ownership policies are covered by the automated cross-package tests and are not part of the live acceptance run.
 
 Rollback: disable the Hindsight row or return the cluster to a previous release while keeping old databases and Git generations. Never delete legacy Hindsight directories or rewrite Git history; restore the last valid generation or runtime generation instead. Secrets and repository configuration stay outside tracked files and can be rotated independently.
 

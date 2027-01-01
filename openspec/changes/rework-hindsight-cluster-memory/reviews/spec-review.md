@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS (round 14); round 13, round 12 and round 10 PASS are historical only
-- **Reviewer**: spec-reviewer-r14 (latest round); earlier `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: spec-reviewer-r14 (latest round)
-- **Latest verdict**: PASS (round 14)
-- **Reviewed commit**: working tree after `2c63e805b` (owner-approved UI deviations)
-- **Current status**: **Round 14 returned PASS** in the working tree, approving the owner-approved presentation deviations from variant C recorded in `design.md`. Task 5.2 real Windows acceptance passed 30/30 at `5089e6e47`; final UI evidence refresh, full gate, integration review and tasks 5.5–5.8 remain open, so no final conformance PASS is claimed.
+- **Verdict**: FINDINGS (independent Codex audit); round 14 PASS is historical
+- **Reviewer**: Codex (`subagent_codex`, latest audit); earlier rounds `spec-reviewer-r14`, `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: `spec-reviewer-codex-hindsight` (latest audit)
+- **Latest verdict**: FINDINGS — both documentation/scope findings repaired in the working tree; fresh Codex re-review pending
+- **Reviewed commit**: `700bc9ee5` (independent Codex audit)
+- **Current status**: Independent Codex audit at `700bc9ee5` returned FINDINGS: (1) design.md required live acceptance on single-, two- and three-PC setups while tasks/acceptance scope is standalone plus two-PC live with 3+ automated; (2) stale status text in spec-review.md and conformance.md still called tasks 5.5–5.8/PR/GIF pending. Both are repaired: design.md now scopes live acceptance to standalone + two-PC and automated 3+ voter tests; delivery statuses now reflect complete tasks 5.5–5.8 with PR #144 open/mergeable and GIF attached. Fresh Codex re-review pending.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -144,4 +144,18 @@ Fresh read-only review of the owner-approved presentation deviations recorded in
 
 ## Current status
 
-**PASS (round 14)** in the working tree after `2c63e805b`. Round 13, round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is complete at `9fc9d737d`. Task 5.2 real Windows acceptance passed 30/30 at `5089e6e47`; final UI evidence refresh, full gate, integration review and tasks 5.5–5.8 remain open, so no final conformance PASS is claimed yet.
+**PASS (round 14)** in the working tree after `2c63e805b`. Round 13, round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is complete at `9fc9d737d`. Task 5.2 real Windows acceptance passed 30/30 at `5089e6e47`; refreshed UI evidence, merged-tree full gate, independent integration review PASS and PR #144 close tasks 5.5–5.8.
+
+## Independent Codex plan audit — 2027-01-02
+
+- **Reviewer/session**: Codex (subagent_codex), session `spec-reviewer-codex-hindsight`.
+- **Working tree**: D:\sa-gh\dsh-setup\.agents\worktrees\rework-hindsight-cluster-memory.
+- **Branch**: `hindsight-credential-reuse`.
+- **Audited commit**: `700bc9ee5c7a2a143dbdd11da26afe1096bdd4ff`.
+- **Verdict**: **FINDINGS** (plan/evidence consistency only; no code changes required).
+
+Findings at audit time:
+1. **P2 — live acceptance scope mismatch**: `design.md:198` required Windows owner acceptance on single-, two-, and three-PC setups, while `tasks.md:56` and the acceptance report's limitations describe standalone plus a two-PC failover run. Repaired by scoping design.md live acceptance to a standalone PC plus real two-PC failover with a test remote, and stating that three-or-more-voter ownership policies are covered by automated cross-package tests.
+2. **P2 — stale delivery statuses**: `reviews/spec-review.md` and `reviews/conformance.md` still described tasks 5.5–5.8 as open and PR/GIF attachment as pending, contradicting ticked tasks and conformance rows. Repaired: tasks 5.5–5.8 are complete; PR [#144](https://github.com/sergey-akhalkov/dsh-studio/pull/144) is open and mergeable with the GIF uploaded via `user-attachments`; integration review round 3 PASS at `2ed3f6312` is recorded.
+
+Confirmed by the audit: owner-approved presentation deviations and round 13 requirements are compatible with the delta specs; acceptance report is 30 passed / 0 failed / 0 blocked at `5089e6e47` (no new run at HEAD was claimed). This was a plan/evidence-record audit, not an implementation review; files were not modified and no tests/build were run by the reviewer.
