@@ -104,11 +104,11 @@ stable or rc. `scripts/update-dsh.ts` owns the pin rewrite.
 
 **A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. Use one of three channels:
 
-- `X.Y.Z-alpha.N` — optional agent-internal test release, published without owner approval only when the agent needs a deployed build to test unfinished work (for example live rollout on one or more PCs). The owner is not expected to install or test it. `pnpm release:prepare --version X.Y.Z-alpha.N` runs `verify:changed:static` (no affected-module Vitest); push to `main`. CI publishes a GitHub prerelease, keeps the market entry, and closes no issues. Alpha may publish with a blocked Hindsight acceptance report and never counts as delivery completion.
-- `X.Y.Z-rc.N` — the agent's final delivery release. Publish without owner approval once at least one change is complete, all changes in `main` are finalized, and the agent has verified and tested the released content itself (no live alpha test active). Use full `verify:changed` and a passing Hindsight acceptance report; while Hindsight still uses its old flow, an explicit owner-requested interim RC commit carrying `Hindsight-Interim-Release: owner-requested` may publish only with a structurally valid blocked report without failed checks; it is not an acceptance pass or verified delivery RC and does not complete delivery; stable still requires a passing report. CI publishes a prerelease and closes no issues. The agent's work ends at this verified RC. A defect fix may return to the next unused alpha when deployed testing is needed, or go directly to the next unused same-base RC.
-- `X.Y.Z` — stable release only on an explicit owner request naming the published same-base RC. Run `pnpm release:prepare --version X.Y.Z --from-rc vX.Y.Z-rc.N`; the tree may differ from that RC only by deterministic version transforms, release notes, and archive-only OpenSpec records (additions or edits in `openspec/specs/` and `openspec/changes/archive/`, plus active change files deleted only when matched in an archive folder whose exact name is `YYYY-MM-DD-<change>`), and the stable gate runs with `DSH_SKIP_UPDATE=1`. CI publishes the normal stable release and closes issues; the installer selects stable by default.
+- `X.Y.Z-alpha.N` — optional agent-internal test release, published without owner approval only when the agent needs a deployed build to test unfinished work (for example live rollout on one or more PCs). The owner is not expected to install or test it. Local `pnpm release:prepare --version X.Y.Z-alpha.N` still runs `verify:changed:static` (no affected-module Vitest); push to `main`. CI skips the whole `validate` job, publishes a GitHub prerelease, and closes no issues. Alpha may publish with a blocked Hindsight acceptance report and never counts as delivery completion.
+- `X.Y.Z-rc.N` — the agent's final delivery release. Publish without owner approval once at least one change is complete, all changes in `main` are finalized, and the agent has verified and tested the released content itself (no live alpha test active). Local preparation still uses full `verify:changed` and a passing Hindsight acceptance report; while Hindsight still uses its old flow, an explicit owner-requested interim RC commit carrying `Hindsight-Interim-Release: owner-requested` may publish only with a structurally valid blocked report without failed checks; it is not an acceptance pass or verified delivery RC and does not complete delivery; stable still requires a passing report. CI skips `validate` but keeps Hindsight acceptance in the release gate, publishes a prerelease, and closes no issues. The agent's work ends at this verified RC. A defect fix may return to the next unused alpha when deployed testing is needed, or go directly to the next unused same-base RC.
+- `X.Y.Z` — stable release only on an explicit owner request naming the published same-base RC. Run `pnpm release:prepare --version X.Y.Z --from-rc vX.Y.Z-rc.N`; the tree may differ from that RC only by deterministic version transforms, release notes, and archive-only OpenSpec records (additions or edits in `openspec/specs/` and `openspec/changes/archive/`, plus active change files deleted only when matched in an archive folder whose exact name is `YYYY-MM-DD-<change>`), and the local stable gate runs with `DSH_SKIP_UPDATE=1`. CI runs full validation—whole Vitest and unconditional composition/installer—then publishes the normal stable release and closes issues; the installer selects stable by default.
 
-Legacy `11.0.0-rc141` remains history; the first release under this format is `11.1.0-alpha.1`. Alpha and RC use the manual version-bump path (automated trailers, tracked notes and recovery stay stable-only). Run `validate:composition`/`validate:installer` only when setup inputs change.
+Legacy `11.0.0-rc141` remains history; the first release under this format is `11.1.0-alpha.1`. Alpha and RC use the manual version-bump path (automated trailers, tracked notes and recovery stay stable-only). Locally, run `validate:composition`/`validate:installer` only when setup inputs change; stable CI always runs both.
 **After every release:** after green CI/release/index, run `pnpm dogfood`, back up profile files, apply released setup in-process via `plugin_manager` (`install_bundle`, released commit spec), and verify version/bundle; never restart/reload or run `install.ps1` from a hosted shell.
 
 ## 9. Tests
@@ -120,11 +120,15 @@ all.
 
 ## 10. CI gate
 
-`.github/workflows/release.yml` is the only CI workflow: a push to `main`, a PR, or dispatch runs
-build, drift, typecheck, lint, affected-module Vitest (skipped for alpha), repo validation, and setup/composition
-validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
-are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
-Any failing step blocks merge or release; a main push with an untagged version also publishes.
+`.github/workflows/release.yml` is the only CI workflow. `prepare` classifies before DSH lookup: a
+main push bumping to alpha/RC skips the whole `validate` job; PRs, ordinary pushes, and plain
+dispatches keep affected-module validation; stable runs full validation on `windows-latest`—build,
+drift, generation, type-check, lint, whole `pnpm test`, repo validation, and unconditional
+composition/installer exercises on the newest compatible DSH. The gate enforces Hindsight on every
+route (RC pass or documented interim) and admits stable only after full validation. A lane branch
+without a PR gets no run, so local checks are authoritative — narrow per commit/handoff,
+`pnpm verify:changed` per batch/release. Any failing required step blocks merge or release; a main
+push with an untagged version also publishes.
 
 ## 11. Hard rules and gotchas
 
@@ -181,8 +185,9 @@ Any failing step blocks merge or release; a main push with an untagged version a
   commit there — never keep working in the main checkout.
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
   work on your own branch/worktree.
-- **Never bypass release validation.** No skip markers or manual publication: only alpha releases skip
-  affected-module Vitest automatically; all other required checks run.
+- **Never bypass release validation.** No skip markers or manual publication: only the version
+  classifier selects release-only CI for alpha/RC; stable requires full validation and RC keeps its
+  Hindsight gate.
 
 ## 12. Where to look
 
