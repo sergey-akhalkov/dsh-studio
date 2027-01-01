@@ -239,8 +239,10 @@ describe('full multi-session lifecycle across two providers', () => {
   it('unloads during an in-flight page, fences the old epoch, refuses a second coordinator and resumes under a new epoch', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openspec-epoch-'))
     const binding = makeBinding('github')
-    const lease1 = acquireOwner(root, { ownerId: 'coord-a' })
-    expect(() => acquireOwner(root, { ownerId: 'intruder' })).toThrow(/another live coordinator/u)
+    const lease1 = await acquireOwner(root, { ownerId: 'coord-a' })
+    await expect(acquireOwner(root, { ownerId: 'intruder' })).rejects.toThrow(
+      /another live coordinator/u,
+    )
     const store = new StateStore(join(root, 'state.json'))
     const tracker = new ScriptedTracker('github')
     const sessions = new ScriptedSessions()
@@ -282,9 +284,11 @@ describe('full multi-session lifecycle across two providers', () => {
 
     reconciler1.stop()
     lease1.release()
-    const lease2 = acquireOwner(root, { ownerId: 'coord-b' })
+    const lease2 = await acquireOwner(root, { ownerId: 'coord-b' })
     expect(lease2.epoch).toBeGreaterThan(lease1.epoch)
-    expect(() => acquireOwner(root, { ownerId: 'third' })).toThrow(/another live coordinator/u)
+    await expect(acquireOwner(root, { ownerId: 'third' })).rejects.toThrow(
+      /another live coordinator/u,
+    )
     const store2 = new StateStore(join(root, 'state.json'))
     const engine2 = new OpenspecIssuesEngine({
       store: store2,

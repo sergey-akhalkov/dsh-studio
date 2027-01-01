@@ -5,7 +5,7 @@ import { COMMAND_DEFINITION_ID, COMMAND_USAGE, commandHandler } from './commands
 import { resolveConfig } from './config.js'
 import { OpenspecIssuesEngine } from './engine.js'
 import { HostSessionDriver } from './host-sessions.js'
-import { acquireOwner } from './ownership.js'
+import { acquireOwner, type OwnerLease } from './ownership.js'
 import type { ProviderAdapter } from './provider-contract.js'
 import { GitHubAdapter } from './provider-github.js'
 import { fetchTransport } from './provider-http.js'
@@ -49,7 +49,7 @@ function log(message: string): void {
   console.error(`[${name}] ${message}`)
 }
 
-export function apply(ctx: Context, rawConfig: unknown = {}): void {
+export async function apply(ctx: Context, rawConfig: unknown = {}): Promise<void> {
   let config: ReturnType<typeof resolveConfig>
   try {
     config = resolveConfig(rawConfig)
@@ -61,158 +61,171 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
 
   const root =
     config.stateDir ?? join(homedir(), '.dsh', 'openspec-issues', config.coordinatorId ?? 'default')
-  let lease: ReturnType<typeof acquireOwner>
+  let lease: OwnerLease
   try {
-    lease = acquireOwner(root, { ownerId: config.coordinatorId ?? 'openspec-issues' })
+    lease = await acquireOwner(root, { ownerId: config.coordinatorId ?? 'openspec-issues' })
   } catch (error) {
     log(error instanceof Error ? error.message : 'ownership could not be acquired')
     return
   }
-  const store = new StateStore(join(root, 'state.json'))
-  const host = ctx as unknown as HostContextLike
-  const get = (service: string): unknown => {
-    try {
-      return host.get?.(service)
-    } catch {
-      return undefined
+  try {
+    const store = new StateStore(join(root, 'state.json'))
+    const host = ctx as unknown as HostContextLike
+    const get = (service: string): unknown => {
+      try {
+        return host.get?.(service)
+      } catch {
+        return undefined
+      }
     }
-  }
-  const tokenFor = async (ref: string): Promise<string> => {
-    const credentials = get('credentials') as CredentialsLike | undefined
-    const record = await credentials?.readRecord(ref)
-    if (record?.kind !== 'api-key' || typeof record.key !== 'string' || record.key === '') {
-      throw new Error('bot credential is unavailable')
+    const tokenFor = async (ref: string): Promise<string> => {
+      const credentials = get('credentials') as CredentialsLike | undefined
+      const record = await credentials?.readRecord(ref)
+      if (record?.kind !== 'api-key' || typeof record.key !== 'string' || record.key === '') {
+        throw new Error('bot credential is unavailable')
+      }
+      return record.key
     }
-    return record.key
-  }
-  const bindingAdapters = new Map<string, ProviderAdapter>()
-  for (const binding of config.bindings) {
-    bindingAdapters.set(
-      binding.id,
-      binding.provider === 'github'
-        ? new GitHubAdapter({
-            transport: fetchTransport(),
-            getToken: () => tokenFor(binding.credentialRef),
-          })
-        : new OneDevAdapter(
-            new OneDevHttpBackend({
+    const bindingAdapters = new Map<string, ProviderAdapter>()
+    for (const binding of config.bindings) {
+      bindingAdapters.set(
+        binding.id,
+        binding.provider === 'github'
+          ? new GitHubAdapter({
               transport: fetchTransport(),
               getToken: () => tokenFor(binding.credentialRef),
-              server: binding.server,
-            }),
-          ),
-    )
-  }
-  const sessions = new HostSessionDriver(get, () => lease.assertCurrent())
-  const engine = new OpenspecIssuesEngine({
-    store,
-    bindingAdapters,
-    bindings: config.bindings,
-    sessions,
-    coordinatorId: config.coordinatorId ?? 'openspec-issues',
-    assertOwnerCurrent: () => lease.assertCurrent(),
-  })
-  const reconciler = new Reconciler({
-    config,
-    bindingAdapters,
-    engine,
-    store,
-    assertOwnerCurrent: () => lease.assertCurrent(),
-  })
-  const dispose: Array<() => void> = []
-  const logError = (message: string): void => log(message)
+            })
+          : new OneDevAdapter(
+              new OneDevHttpBackend({
+                transport: fetchTransport(),
+                getToken: () => tokenFor(binding.credentialRef),
+                server: binding.server,
+              }),
+            ),
+      )
+    }
+    const sessions = new HostSessionDriver(get, () => lease.assertCurrent())
+    const engine = new OpenspecIssuesEngine({
+      store,
+      bindingAdapters,
+      bindings: config.bindings,
+      sessions,
+      coordinatorId: config.coordinatorId ?? 'openspec-issues',
+      assertOwnerCurrent: () => lease.assertCurrent(),
+    })
+    const reconciler = new Reconciler({
+      config,
+      bindingAdapters,
+      engine,
+      store,
+      assertOwnerCurrent: () => lease.assertCurrent(),
+    })
+    const dispose: Array<() => void> = []
+    const logError = (message: string): void => log(message)
 
-  const whenService = (service: string, setup: (owner: HostContextLike) => void): void => {
-    if (typeof host.inject === 'function') {
-      try {
-        host.inject([service], setup)
-      } catch (error) {
-        logError(
-          `failed to wait for ${service}: ${error instanceof Error ? error.message : 'error'}`,
-        )
+    const whenService = (service: string, setup: (owner: HostContextLike) => void): void => {
+      if (typeof host.inject === 'function') {
+        try {
+          host.inject([service], setup)
+        } catch (error) {
+          logError(
+            `failed to wait for ${service}: ${error instanceof Error ? error.message : 'error'}`,
+          )
+        }
+        return
       }
-      return
+      if (get(service) !== undefined) setup(host)
     }
-    if (get(service) !== undefined) setup(host)
-  }
-  const useEffect = (owner: HostContextLike, run: () => () => void): void => {
-    if (typeof owner.effect === 'function') owner.effect(run, 'openspec-issues registration')
-    else {
-      const release = run()
-      dispose.push(release)
+    const useEffect = (owner: HostContextLike, run: () => () => void): void => {
+      if (typeof owner.effect === 'function') owner.effect(run, 'openspec-issues registration')
+      else {
+        const release = run()
+        dispose.push(release)
+      }
     }
-  }
 
-  whenService('tools', (owner) => {
-    const tools = owner.get('tools') as ToolRegistryLike | undefined
-    if (tools === undefined || typeof tools.register !== 'function') return
-    useEffect(owner, () =>
-      tools.register({
-        name: 'openspec_issues_publish',
-        description:
-          'Publish the current tracker work item result as summary, answer, question, pull request, phase-ready report, or parked attention. Tracker-visible writes only; never merges, releases or approves.',
-        parameters: {
-          type: 'object',
-          properties: {
-            op: {
-              type: 'string',
-              enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park', 'artifact'],
+    whenService('tools', (owner) => {
+      const tools = owner.get('tools') as ToolRegistryLike | undefined
+      if (tools === undefined || typeof tools.register !== 'function') return
+      useEffect(owner, () =>
+        tools.register({
+          name: 'openspec_issues_publish',
+          description:
+            'Publish the current tracker work item result as summary, answer, question, pull request, phase-ready report, or parked attention. Tracker-visible writes only; never merges, releases or approves.',
+          parameters: {
+            type: 'object',
+            properties: {
+              op: {
+                type: 'string',
+                enum: [
+                  'summary',
+                  'answer',
+                  'ask',
+                  'ensurePr',
+                  'reportPublished',
+                  'park',
+                  'artifact',
+                ],
+              },
+              jobId: { type: 'string' },
+              body: { type: 'string' },
+              title: { type: 'string' },
+              question: { type: 'string' },
+              operationId: { type: 'string' },
+              targetType: { type: 'string', enum: ['issue', 'pr'] },
+              number: { type: 'number' },
+              reason: { type: 'string' },
+              name: { type: 'string' },
+              mediaType: { type: 'string' },
+              contentBase64: { type: 'string' },
             },
-            jobId: { type: 'string' },
-            body: { type: 'string' },
-            title: { type: 'string' },
-            question: { type: 'string' },
-            operationId: { type: 'string' },
-            targetType: { type: 'string', enum: ['issue', 'pr'] },
-            number: { type: 'number' },
-            reason: { type: 'string' },
-            name: { type: 'string' },
-            mediaType: { type: 'string' },
-            contentBase64: { type: 'string' },
+            required: ['op', 'jobId'],
+            additionalProperties: false,
           },
-          required: ['op', 'jobId'],
-          additionalProperties: false,
-        },
-        output: OUTPUT,
-        execute: async (args: unknown, exec: { agent?: { id?: string } }) => {
-          const sessionId = exec.agent?.id
-          if (typeof sessionId !== 'string') throw new Error('active session is unavailable')
-          return await engine.publish(sessionId, args)
-        },
-      }),
-    )
-  })
+          output: OUTPUT,
+          execute: async (args: unknown, exec: { agent?: { id?: string } }) => {
+            const sessionId = exec.agent?.id
+            if (typeof sessionId !== 'string') throw new Error('active session is unavailable')
+            return await engine.publish(sessionId, args)
+          },
+        }),
+      )
+    })
 
-  whenService('commands', (owner) => {
-    const commands = owner.get('commands') as CommandsLike | undefined
-    if (commands === undefined || typeof commands.register !== 'function') return
-    const handler = commandHandler({ engine, reconciler })
-    useEffect(owner, () =>
-      commands.register({
-        definitionId: COMMAND_DEFINITION_ID,
-        name: 'openspec-issues',
-        description: 'Inspect or operate issue-driven OpenSpec orchestration',
-        input: { hint: COMMAND_USAGE.replace('usage: /openspec-issues ', '') },
-        handler,
-      }),
-    )
-  })
+    whenService('commands', (owner) => {
+      const commands = owner.get('commands') as CommandsLike | undefined
+      if (commands === undefined || typeof commands.register !== 'function') return
+      const handler = commandHandler({ engine, reconciler })
+      useEffect(owner, () =>
+        commands.register({
+          definitionId: COMMAND_DEFINITION_ID,
+          name: 'openspec-issues',
+          description: 'Inspect or operate issue-driven OpenSpec orchestration',
+          input: { hint: COMMAND_USAGE.replace('usage: /openspec-issues ', '') },
+          handler,
+        }),
+      )
+    })
 
-  const on = host.on
-  const off = on?.call(ctx, 'session/event', (session: unknown) => {
-    const id = (session as { id?: unknown } | undefined)?.id
-    if (typeof id === 'string') void engine.syncSession(id)
-  })
-  if (off !== undefined) dispose.push(off)
+    const on = host.on
+    const off = on?.call(ctx, 'session/event', (session: unknown) => {
+      const id = (session as { id?: unknown } | undefined)?.id
+      if (typeof id === 'string') void engine.syncSession(id)
+    })
+    if (off !== undefined) dispose.push(off)
 
-  host.provide?.('openspecIssues', Object.freeze({ status: () => engine.status() }))
+    host.provide?.('openspecIssues', Object.freeze({ status: () => engine.status() }))
 
-  ctx.effect(() => {
-    reconciler.start()
-    return () => {
-      reconciler.stop()
-      for (const disposer of dispose.splice(0)) disposer()
-      lease.release()
-    }
-  })
+    ctx.effect(() => {
+      reconciler.start()
+      return () => {
+        reconciler.stop()
+        for (const disposer of dispose.splice(0)) disposer()
+        lease.release()
+      }
+    })
+  } catch (error) {
+    lease.release()
+    throw error
+  }
 }

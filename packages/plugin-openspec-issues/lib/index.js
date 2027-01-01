@@ -22,7 +22,7 @@ const OUTPUT = {
 function log(message) {
     console.error(`[${name}] ${message}`);
 }
-export function apply(ctx, rawConfig = {}) {
+export async function apply(ctx, rawConfig = {}) {
     let config;
     try {
         config = resolveConfig(rawConfig);
@@ -36,149 +36,163 @@ export function apply(ctx, rawConfig = {}) {
     const root = config.stateDir ?? join(homedir(), '.dsh', 'openspec-issues', config.coordinatorId ?? 'default');
     let lease;
     try {
-        lease = acquireOwner(root, { ownerId: config.coordinatorId ?? 'openspec-issues' });
+        lease = await acquireOwner(root, { ownerId: config.coordinatorId ?? 'openspec-issues' });
     }
     catch (error) {
         log(error instanceof Error ? error.message : 'ownership could not be acquired');
         return;
     }
-    const store = new StateStore(join(root, 'state.json'));
-    const host = ctx;
-    const get = (service) => {
-        try {
-            return host.get?.(service);
-        }
-        catch {
-            return undefined;
-        }
-    };
-    const tokenFor = async (ref) => {
-        const credentials = get('credentials');
-        const record = await credentials?.readRecord(ref);
-        if (record?.kind !== 'api-key' || typeof record.key !== 'string' || record.key === '') {
-            throw new Error('bot credential is unavailable');
-        }
-        return record.key;
-    };
-    const bindingAdapters = new Map();
-    for (const binding of config.bindings) {
-        bindingAdapters.set(binding.id, binding.provider === 'github'
-            ? new GitHubAdapter({
-                transport: fetchTransport(),
-                getToken: () => tokenFor(binding.credentialRef),
-            })
-            : new OneDevAdapter(new OneDevHttpBackend({
-                transport: fetchTransport(),
-                getToken: () => tokenFor(binding.credentialRef),
-                server: binding.server,
-            })));
-    }
-    const sessions = new HostSessionDriver(get, () => lease.assertCurrent());
-    const engine = new OpenspecIssuesEngine({
-        store,
-        bindingAdapters,
-        bindings: config.bindings,
-        sessions,
-        coordinatorId: config.coordinatorId ?? 'openspec-issues',
-        assertOwnerCurrent: () => lease.assertCurrent(),
-    });
-    const reconciler = new Reconciler({
-        config,
-        bindingAdapters,
-        engine,
-        store,
-        assertOwnerCurrent: () => lease.assertCurrent(),
-    });
-    const dispose = [];
-    const logError = (message) => log(message);
-    const whenService = (service, setup) => {
-        if (typeof host.inject === 'function') {
+    try {
+        const store = new StateStore(join(root, 'state.json'));
+        const host = ctx;
+        const get = (service) => {
             try {
-                host.inject([service], setup);
+                return host.get?.(service);
             }
-            catch (error) {
-                logError(`failed to wait for ${service}: ${error instanceof Error ? error.message : 'error'}`);
+            catch {
+                return undefined;
             }
-            return;
-        }
-        if (get(service) !== undefined)
-            setup(host);
-    };
-    const useEffect = (owner, run) => {
-        if (typeof owner.effect === 'function')
-            owner.effect(run, 'openspec-issues registration');
-        else {
-            const release = run();
-            dispose.push(release);
-        }
-    };
-    whenService('tools', (owner) => {
-        const tools = owner.get('tools');
-        if (tools === undefined || typeof tools.register !== 'function')
-            return;
-        useEffect(owner, () => tools.register({
-            name: 'openspec_issues_publish',
-            description: 'Publish the current tracker work item result as summary, answer, question, pull request, phase-ready report, or parked attention. Tracker-visible writes only; never merges, releases or approves.',
-            parameters: {
-                type: 'object',
-                properties: {
-                    op: {
-                        type: 'string',
-                        enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park', 'artifact'],
-                    },
-                    jobId: { type: 'string' },
-                    body: { type: 'string' },
-                    title: { type: 'string' },
-                    question: { type: 'string' },
-                    operationId: { type: 'string' },
-                    targetType: { type: 'string', enum: ['issue', 'pr'] },
-                    number: { type: 'number' },
-                    reason: { type: 'string' },
-                    name: { type: 'string' },
-                    mediaType: { type: 'string' },
-                    contentBase64: { type: 'string' },
-                },
-                required: ['op', 'jobId'],
-                additionalProperties: false,
-            },
-            output: OUTPUT,
-            execute: async (args, exec) => {
-                const sessionId = exec.agent?.id;
-                if (typeof sessionId !== 'string')
-                    throw new Error('active session is unavailable');
-                return await engine.publish(sessionId, args);
-            },
-        }));
-    });
-    whenService('commands', (owner) => {
-        const commands = owner.get('commands');
-        if (commands === undefined || typeof commands.register !== 'function')
-            return;
-        const handler = commandHandler({ engine, reconciler });
-        useEffect(owner, () => commands.register({
-            definitionId: COMMAND_DEFINITION_ID,
-            name: 'openspec-issues',
-            description: 'Inspect or operate issue-driven OpenSpec orchestration',
-            input: { hint: COMMAND_USAGE.replace('usage: /openspec-issues ', '') },
-            handler,
-        }));
-    });
-    const on = host.on;
-    const off = on?.call(ctx, 'session/event', (session) => {
-        const id = session?.id;
-        if (typeof id === 'string')
-            void engine.syncSession(id);
-    });
-    if (off !== undefined)
-        dispose.push(off);
-    host.provide?.('openspecIssues', Object.freeze({ status: () => engine.status() }));
-    ctx.effect(() => {
-        reconciler.start();
-        return () => {
-            reconciler.stop();
-            for (const disposer of dispose.splice(0))
-                disposer();
-            lease.release();
         };
-    });
+        const tokenFor = async (ref) => {
+            const credentials = get('credentials');
+            const record = await credentials?.readRecord(ref);
+            if (record?.kind !== 'api-key' || typeof record.key !== 'string' || record.key === '') {
+                throw new Error('bot credential is unavailable');
+            }
+            return record.key;
+        };
+        const bindingAdapters = new Map();
+        for (const binding of config.bindings) {
+            bindingAdapters.set(binding.id, binding.provider === 'github'
+                ? new GitHubAdapter({
+                    transport: fetchTransport(),
+                    getToken: () => tokenFor(binding.credentialRef),
+                })
+                : new OneDevAdapter(new OneDevHttpBackend({
+                    transport: fetchTransport(),
+                    getToken: () => tokenFor(binding.credentialRef),
+                    server: binding.server,
+                })));
+        }
+        const sessions = new HostSessionDriver(get, () => lease.assertCurrent());
+        const engine = new OpenspecIssuesEngine({
+            store,
+            bindingAdapters,
+            bindings: config.bindings,
+            sessions,
+            coordinatorId: config.coordinatorId ?? 'openspec-issues',
+            assertOwnerCurrent: () => lease.assertCurrent(),
+        });
+        const reconciler = new Reconciler({
+            config,
+            bindingAdapters,
+            engine,
+            store,
+            assertOwnerCurrent: () => lease.assertCurrent(),
+        });
+        const dispose = [];
+        const logError = (message) => log(message);
+        const whenService = (service, setup) => {
+            if (typeof host.inject === 'function') {
+                try {
+                    host.inject([service], setup);
+                }
+                catch (error) {
+                    logError(`failed to wait for ${service}: ${error instanceof Error ? error.message : 'error'}`);
+                }
+                return;
+            }
+            if (get(service) !== undefined)
+                setup(host);
+        };
+        const useEffect = (owner, run) => {
+            if (typeof owner.effect === 'function')
+                owner.effect(run, 'openspec-issues registration');
+            else {
+                const release = run();
+                dispose.push(release);
+            }
+        };
+        whenService('tools', (owner) => {
+            const tools = owner.get('tools');
+            if (tools === undefined || typeof tools.register !== 'function')
+                return;
+            useEffect(owner, () => tools.register({
+                name: 'openspec_issues_publish',
+                description: 'Publish the current tracker work item result as summary, answer, question, pull request, phase-ready report, or parked attention. Tracker-visible writes only; never merges, releases or approves.',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        op: {
+                            type: 'string',
+                            enum: [
+                                'summary',
+                                'answer',
+                                'ask',
+                                'ensurePr',
+                                'reportPublished',
+                                'park',
+                                'artifact',
+                            ],
+                        },
+                        jobId: { type: 'string' },
+                        body: { type: 'string' },
+                        title: { type: 'string' },
+                        question: { type: 'string' },
+                        operationId: { type: 'string' },
+                        targetType: { type: 'string', enum: ['issue', 'pr'] },
+                        number: { type: 'number' },
+                        reason: { type: 'string' },
+                        name: { type: 'string' },
+                        mediaType: { type: 'string' },
+                        contentBase64: { type: 'string' },
+                    },
+                    required: ['op', 'jobId'],
+                    additionalProperties: false,
+                },
+                output: OUTPUT,
+                execute: async (args, exec) => {
+                    const sessionId = exec.agent?.id;
+                    if (typeof sessionId !== 'string')
+                        throw new Error('active session is unavailable');
+                    return await engine.publish(sessionId, args);
+                },
+            }));
+        });
+        whenService('commands', (owner) => {
+            const commands = owner.get('commands');
+            if (commands === undefined || typeof commands.register !== 'function')
+                return;
+            const handler = commandHandler({ engine, reconciler });
+            useEffect(owner, () => commands.register({
+                definitionId: COMMAND_DEFINITION_ID,
+                name: 'openspec-issues',
+                description: 'Inspect or operate issue-driven OpenSpec orchestration',
+                input: { hint: COMMAND_USAGE.replace('usage: /openspec-issues ', '') },
+                handler,
+            }));
+        });
+        const on = host.on;
+        const off = on?.call(ctx, 'session/event', (session) => {
+            const id = session?.id;
+            if (typeof id === 'string')
+                void engine.syncSession(id);
+        });
+        if (off !== undefined)
+            dispose.push(off);
+        host.provide?.('openspecIssues', Object.freeze({ status: () => engine.status() }));
+        ctx.effect(() => {
+            reconciler.start();
+            return () => {
+                reconciler.stop();
+                for (const disposer of dispose.splice(0))
+                    disposer();
+                lease.release();
+            };
+        });
+    }
+    catch (error) {
+        lease.release();
+        throw error;
+    }
 }
