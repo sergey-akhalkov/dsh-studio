@@ -1,9 +1,9 @@
 import type { BindingConfig, ProviderKind, ResolvedConfig } from './config.js'
 import type { OpenspecIssuesEngine } from './engine.js'
 import {
-  ProviderError,
   type IssueObservation,
   type ProviderAdapter,
+  ProviderError,
   type PullObservation,
 } from './provider-contract.js'
 import type { StateStore } from './store.js'
