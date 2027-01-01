@@ -216,7 +216,7 @@ A lead session SHALL publish a material question or requested owner decision to 
 
 ### Requirement: Pending owner questions survive until answered
 
-The plugin SHALL persist at most one unresolved material question per work item with its phase, job generation, publication target and question identifier. A phase waiting for an answer MUST stay in work, keep its intent label and MUST NOT become review. A maintainer answer after that question SHALL consume it once and queue one follow-up for the same lead session, including after a Host restart.
+The plugin SHALL persist at most one unresolved material question per work item with its phase, job generation, target and identifier. Waiting MUST preserve the phase's prior state: unpublished work keeps its intent and no review; a reviewed phase keeps its review label and active PR. One later maintainer answer SHALL resume that same lead session once, including after a Host restart.
 
 #### Scenario: Question is not a phase result
 
@@ -227,6 +227,16 @@ The plugin SHALL persist at most one unresolved material question per work item 
 
 - **WHEN** the Host restarts while the question is pending and a maintainer answers it afterward
 - **THEN** the plugin resumes the same lead session once with that answer and does not mark the phase reviewed until its result is actually published
+
+#### Scenario: Review question keeps the reviewed phase
+
+- **WHEN** a session for an already open PR publishes a material question and ends its turn
+- **THEN** the item shows waiting-owner while keeping its review label and current PR, restores no intent label, and resumes that same session once after a maintainer answer revision following a restart
+
+#### Scenario: Review question does not publish a premature result
+
+- **WHEN** the lead session resumes after a maintainer answers a question asked during review
+- **THEN** it updates or answers through the existing PR path, the phase stays in review and no new phase or duplicate answer is created
 
 #### Scenario: Answer is observed again
 
