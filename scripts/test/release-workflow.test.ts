@@ -33,6 +33,9 @@ const document = parse(readFileSync(join(workflowDir, 'release.yml'), 'utf8')) a
 const jobs = document.jobs ?? {}
 const runOf = (job: string, pattern: string): string =>
   jobs[job]?.steps?.find((step) => step.run?.includes(pattern))?.run ?? ''
+const normalized = (value: string | undefined): string => (value ?? '').replace(/\s+/gu, ' ').trim()
+const publishIf =
+  "always() && !cancelled() && needs.gate.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) ) && needs.gate.outputs.publish == 'true'"
 
 describe('release workflow', () => {
   it('is the only CI workflow and serves main pushes, pull requests, and dispatch', () => {
@@ -48,8 +51,8 @@ describe('release workflow', () => {
     expect(jobs.prepare).toBeDefined()
     expect(jobs.versions).toBeUndefined()
     expect(jobs.validate?.needs).toBe('prepare')
-    expect(jobs.gate?.needs).toEqual(['prepare', 'validate'])
-    expect(jobs.publish?.needs).toBe('gate')
+    expect(jobs.gate?.needs).toBe('prepare')
+    expect(jobs.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
     expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
     expect(document['run-name']).toContain(
@@ -60,7 +63,7 @@ describe('release workflow', () => {
   it('publishes only a version whose tag does not exist yet', () => {
     expect(jobs.gate?.if).toContain("github.event_name == 'push'")
     expect(jobs.gate?.if).toContain("github.ref == 'refs/heads/main'")
-    expect(jobs.publish?.if).toBe("needs.gate.outputs.publish == 'true'")
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
     const run = runOf('gate', 'scripts/check-automated-release.ts')
     expect(run).toContain('scripts/check-automated-release.ts')
     expect(run).toContain('scripts/release-recover.ts')
@@ -135,8 +138,8 @@ describe('release workflow', () => {
     })
     expect(jobs.gate?.if).toContain("github.event_name == 'workflow_dispatch'")
     expect(runOf('gate', 'release-recover.ts')).toContain('--stage "$RESUME_STAGE"')
-    expect(jobs.publish?.needs).toBe('gate')
-    expect(jobs.publish?.if).toBe("needs.gate.outputs.publish == 'true'")
+    expect(jobs.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
     expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs.release?.if).toContain("needs.gate.outputs.resume_stage == 'release'")
     expect(jobs.release?.if).toContain("needs.publish.result == 'success'")
@@ -343,12 +346,14 @@ describe('release workflow', () => {
     expect(jobs.validate?.if).toBe("needs.prepare.outputs.validation_mode != 'skip'")
   })
 
-  it('permits the gate only for successful prepare and the exact mode/result pairs', () => {
+  it('permits the gate after successful prepare and checks validation before publication', () => {
     const gateIf = (jobs.gate?.if ?? '').replace(/\s+/gu, ' ').trim()
     expect(gateIf).toBe(
-      "always() && !cancelled() && ( (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '') ) && needs.prepare.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) )",
+      "always() && !cancelled() && ( (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '') ) && needs.prepare.result == 'success'",
     )
     expect(gateIf).not.toContain("validation_mode != 'skip'")
+    expect(gateIf).not.toContain('needs.validate')
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
   })
 
   it('keeps Hindsight in the release gate on every route', () => {
@@ -357,8 +362,8 @@ describe('release workflow', () => {
     )
     expect(hindsight?.if).toBeUndefined()
     expect(hindsight?.run).toContain('scripts/check-hindsight-acceptance.ts')
-    expect(jobs.publish?.needs).toBe('gate')
-    expect(jobs.publish?.if).toBe("needs.gate.outputs.publish == 'true'")
+    expect(jobs.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
   })
 
   it('runs the whole suite and installation exercises for stable, and affected tests for affected mode', () => {

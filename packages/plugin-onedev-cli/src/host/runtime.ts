@@ -234,6 +234,7 @@ export class TodRuntimeManager {
   #validated = false
   #validatePromise: Promise<string | undefined> | undefined
   #refreshPromise: Promise<string | undefined> | undefined
+  #autoPromise: Promise<void> | undefined
   #timer: NodeJS.Timeout | undefined
   #onChange: ((executable: string | undefined) => void) | undefined
   #disposed = false
@@ -721,7 +722,7 @@ export class TodRuntimeManager {
       }, delay)
       this.#timer.unref()
     }
-    void run().catch((error: unknown) => {
+    this.#autoPromise = run().catch((error: unknown) => {
       if (!this.#disposed)
         this.#log(`OneDev CLI refresh scheduler failed: ${redactSecrets(String(error))}`)
     })
@@ -736,6 +737,10 @@ export class TodRuntimeManager {
     this.#lifecycle.abort(new Error('OneDev CLI runtime manager disposed'))
     const running = this.#refreshPromise
     if (running !== undefined) await running.catch(() => {})
+    const auto = this.#autoPromise
+    if (auto !== undefined) await auto
+    const validating = this.#validatePromise
+    if (validating !== undefined) await validating.catch(() => {})
     await this.#removeLease()
   }
 

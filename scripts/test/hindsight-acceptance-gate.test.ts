@@ -440,7 +440,7 @@ describe('Hindsight acceptance release gate', () => {
         'utf8',
       ),
     ) as {
-      jobs?: Record<string, { needs?: string; steps?: Array<{ run?: string }> }>
+      jobs?: Record<string, { needs?: string | string[]; steps?: Array<{ run?: string }> }>
     }
     const gateSteps = workflow.jobs?.gate?.steps ?? []
     const gateIndex = gateSteps.findIndex((step) =>
@@ -451,7 +451,7 @@ describe('Hindsight acceptance release gate', () => {
     )
     expect(gateIndex).toBeGreaterThanOrEqual(0)
     expect(gateIndex).toBeLessThan(classifyIndex)
-    expect(workflow.jobs?.publish?.needs).toBe('gate')
+    expect(workflow.jobs?.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
     const market = readFileSync(join(import.meta.dirname, '..', 'generate-market.ts'), 'utf8')
     expect(market).toContain('verifyHindsightAcceptance()')
   })
