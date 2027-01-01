@@ -33,6 +33,10 @@ const document = parse(readFileSync(join(workflowDir, 'release.yml'), 'utf8')) a
 const jobs = document.jobs ?? {}
 const runOf = (job: string, pattern: string): string =>
   jobs[job]?.steps?.find((step) => step.run?.includes(pattern))?.run ?? ''
+const normalized = (value: string | undefined): string =>
+  (value ?? '').replace(/\s+/gu, ' ').trim()
+const publishIf =
+  "always() && !cancelled() && needs.gate.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) ) && needs.gate.outputs.publish == 'true'"
 
 describe('release workflow', () => {
   it('is the only CI workflow and serves main pushes, pull requests, and dispatch', () => {
@@ -48,9 +52,9 @@ describe('release workflow', () => {
     expect(jobs.prepare).toBeDefined()
     expect(jobs.versions).toBeUndefined()
     expect(jobs.validate?.needs).toBe('prepare')
-    expect(jobs.gate?.needs).toEqual(['prepare', 'validate'])
-    expect(jobs.publish?.needs).toEqual(['prepare', 'gate'])
-    expect(jobs.release?.needs).toEqual(['prepare', 'gate', 'publish'])
+    expect(jobs.gate?.needs).toBe('prepare')
+    expect(jobs.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
+    expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
     expect(document['run-name']).toContain(
       "format('release recovery {0} {1}', inputs.resume_sha, inputs.resume_stage)",
@@ -60,9 +64,7 @@ describe('release workflow', () => {
   it('publishes only a version whose tag does not exist yet', () => {
     expect(jobs.gate?.if).toContain("github.event_name == 'push'")
     expect(jobs.gate?.if).toContain("github.ref == 'refs/heads/main'")
-    expect(jobs.publish?.if).toBe(
-      "needs.prepare.outputs.release_publish == 'true' || needs.gate.outputs.publish == 'true'",
-    )
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
     const run = runOf('gate', 'scripts/check-automated-release.ts')
     expect(run).toContain('scripts/check-automated-release.ts')
     expect(run).toContain('scripts/release-recover.ts')
@@ -81,17 +83,6 @@ describe('release workflow', () => {
       resume_stage: '${{ steps.check.outputs.resume_stage }}',
       closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
     })
-    expect(jobs.prepare?.outputs).toMatchObject({
-      release_version: '${{ steps.release.outputs.version }}',
-      release_channel: '${{ steps.release.outputs.channel }}',
-      release_publish: '${{ steps.release.outputs.publish }}',
-      release_automated: '${{ steps.release.outputs.automated }}',
-      release_sha: '${{ steps.release.outputs.release_sha }}',
-    })
-    const publishStep = jobs.prepare?.steps?.find((step) => step.id === 'release')
-    expect(publishStep?.if).toBe("github.event_name == 'push' && github.ref == 'refs/heads/main'")
-    expect(publishStep?.run).toContain('scripts/check-automated-release.ts')
-    expect(publishStep?.run).toContain('>> "$GITHUB_OUTPUT"')
   })
 
   it('installs the pinned pnpm dependencies before the gate runs either release script', () => {
@@ -116,9 +107,7 @@ describe('release workflow', () => {
   it('classifies automated trailers and preserves manual notes paths in the release job', () => {
     const run = runOf('release', 'gh release create')
     expect(run).toContain('AUTOMATED')
-    expect(run).toContain(
-      'NOTES="release-notes/v${{ needs.prepare.outputs.release_version || needs.gate.outputs.version }}.md"',
-    )
+    expect(run).toContain('NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"')
     expect(run).toContain('if [ ! -s "$NOTES" ]')
     expect(run).toContain('--prerelease')
     expect(run).toContain('if [ "$CHANNEL" = "alpha" ] || [ "$CHANNEL" = "rc" ]; then')
@@ -133,12 +122,9 @@ describe('release workflow', () => {
     expect(
       jobs.release?.steps?.some(
         (step) =>
-          step.env?.RELEASE_SHA ===
-            '${{ needs.prepare.outputs.release_sha || needs.gate.outputs.release_sha }}' &&
-          step.env?.AUTOMATED ===
-            '${{ needs.prepare.outputs.release_automated || needs.gate.outputs.automated }}' &&
-          step.env?.CHANNEL ===
-            '${{ needs.prepare.outputs.release_channel || needs.gate.outputs.channel }}' &&
+          step.env?.RELEASE_SHA === '${{ needs.gate.outputs.release_sha }}' &&
+          step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}' &&
+          step.env?.CHANNEL === '${{ needs.gate.outputs.channel }}' &&
           step.env?.GITHUB_SHA === undefined,
       ),
     ).toBe(true)
@@ -153,11 +139,9 @@ describe('release workflow', () => {
     })
     expect(jobs.gate?.if).toContain("github.event_name == 'workflow_dispatch'")
     expect(runOf('gate', 'release-recover.ts')).toContain('--stage "$RESUME_STAGE"')
-    expect(jobs.publish?.needs).toEqual(['prepare', 'gate'])
-    expect(jobs.publish?.if).toBe(
-      "needs.prepare.outputs.release_publish == 'true' || needs.gate.outputs.publish == 'true'",
-    )
-    expect(jobs.release?.needs).toEqual(['prepare', 'gate', 'publish'])
+    expect(jobs.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
+    expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs.release?.if).toContain("needs.gate.outputs.resume_stage == 'release'")
     expect(jobs.release?.if).toContain("needs.publish.result == 'success'")
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
@@ -165,16 +149,10 @@ describe('release workflow', () => {
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.closeout_completed != 'true'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.channel == 'stable'")
-    for (const job of ['publish', 'release']) {
+    for (const job of ['publish', 'release', 'close-issues']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
-      expect(checkout?.with?.ref).toBe(
-        '${{ needs.prepare.outputs.release_sha || needs.gate.outputs.release_sha }}',
-      )
+      expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
-    const closeout = jobs['close-issues']?.steps?.find(
-      (step) => step.uses === 'actions/checkout@v7',
-    )
-    expect(closeout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
   })
 
   it('checks out the same dispatch SHA for prepare, validate, and gate and binds later jobs to the verified SHA', () => {
@@ -184,16 +162,10 @@ describe('release workflow', () => {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe(resolved)
     }
-    for (const job of ['publish', 'release']) {
+    for (const job of ['publish', 'release', 'close-issues']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
-      expect(checkout?.with?.ref).toBe(
-        '${{ needs.prepare.outputs.release_sha || needs.gate.outputs.release_sha }}',
-      )
+      expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
-    const closeout = jobs['close-issues']?.steps?.find(
-      (step) => step.uses === 'actions/checkout@v7',
-    )
-    expect(closeout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     const prepareCheckout = jobs.prepare?.steps?.find((step) => step.uses === 'actions/checkout@v7')
     expect(prepareCheckout?.with?.['fetch-depth']).toBe(0)
     expect(runOf('gate', 'git fetch --tags')).toMatch(/origin\s+main/u)
@@ -272,11 +244,7 @@ describe('release workflow', () => {
     expect(run).not.toContain('--verify-tag')
     expect(run).not.toContain('gh release edit')
     expect(
-      jobs.release?.steps?.some(
-        (step) =>
-          step.env?.TAG ===
-          'v${{ needs.prepare.outputs.release_version || needs.gate.outputs.version }}',
-      ),
+      jobs.release?.steps?.some((step) => step.env?.TAG?.includes('needs.gate.outputs.version')),
     ).toBe(true)
   })
 
@@ -379,12 +347,14 @@ describe('release workflow', () => {
     expect(jobs.validate?.if).toBe("needs.prepare.outputs.validation_mode != 'skip'")
   })
 
-  it('permits the gate only for successful prepare and the exact mode/result pairs', () => {
+  it('permits the gate after successful prepare and checks validation before publication', () => {
     const gateIf = (jobs.gate?.if ?? '').replace(/\s+/gu, ' ').trim()
     expect(gateIf).toBe(
-      "always() && !cancelled() && ( (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '') ) && needs.prepare.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) )",
+      "always() && !cancelled() && ( (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '') ) && needs.prepare.result == 'success'",
     )
     expect(gateIf).not.toContain("validation_mode != 'skip'")
+    expect(gateIf).not.toContain('needs.validate')
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
   })
 
   it('keeps Hindsight in the release gate on every route', () => {
@@ -393,10 +363,8 @@ describe('release workflow', () => {
     )
     expect(hindsight?.if).toBeUndefined()
     expect(hindsight?.run).toContain('scripts/check-hindsight-acceptance.ts')
-    expect(jobs.publish?.needs).toEqual(['prepare', 'gate'])
-    expect(jobs.publish?.if).toBe(
-      "needs.prepare.outputs.release_publish == 'true' || needs.gate.outputs.publish == 'true'",
-    )
+    expect(jobs.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
+    expect(normalized(jobs.publish?.if)).toBe(publishIf)
   })
 
   it('runs the whole suite and installation exercises for stable, and affected tests for affected mode', () => {

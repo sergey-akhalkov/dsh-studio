@@ -451,7 +451,7 @@ describe('Hindsight acceptance release gate', () => {
     )
     expect(gateIndex).toBeGreaterThanOrEqual(0)
     expect(gateIndex).toBeLessThan(classifyIndex)
-    expect(workflow.jobs?.publish?.needs).toEqual(['prepare', 'gate'])
+    expect(workflow.jobs?.publish?.needs).toEqual(['prepare', 'gate', 'validate'])
     const market = readFileSync(join(import.meta.dirname, '..', 'generate-market.ts'), 'utf8')
     expect(market).toContain('verifyHindsightAcceptance()')
   })
