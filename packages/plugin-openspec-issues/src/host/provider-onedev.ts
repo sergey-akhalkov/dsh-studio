@@ -536,6 +536,20 @@ export class OneDevAdapter implements ProviderAdapter {
     }
   }
 
+  async findArtifact(
+    binding: BindingConfig,
+    target: LabelTarget,
+    marker: string,
+    name: string,
+    mediaType: string,
+  ): Promise<RemoteRef | undefined> {
+    const findArtifact = this.#backend.findArtifact
+    if (!this.capabilities.artifacts || findArtifact === undefined) return undefined
+    return await this.#call(() =>
+      findArtifact.call(this.#backend, binding, target, marker, name, mediaType),
+    )
+  }
+
   async publishArtifact(
     binding: BindingConfig,
     target: LabelTarget,
@@ -630,6 +644,16 @@ function encodePath(path: string): string {
     .filter((segment) => segment !== '')
     .map((segment) => encodeURIComponent(segment))
     .join('/')
+}
+
+function artifactDownloadPath(
+  baseUrl: URL,
+  projectId: number,
+  uuid: string,
+  fileName: string,
+): string {
+  const basePath = baseUrl.pathname.replace(/\/+$/u, '')
+  return `${basePath}/~downloads/projects/${String(projectId)}/attachments/${encodeURIComponent(uuid)}/${encodeURIComponent(fileName)}`
 }
 
 function normalizeMediaType(value: string): string {
@@ -780,7 +804,8 @@ export class OneDevHttpBackend implements OneDevBackend {
     this.capabilities = {
       ...DEFAULT_CAPABILITIES,
       artifacts,
-      htmlArtifacts: artifacts && options.htmlArtifacts === true,
+      // No verified server capability probe exists, so flags cannot enable HTML.
+      htmlArtifacts: false,
     }
   }
 
@@ -1736,6 +1761,12 @@ export class OneDevHttpBackend implements OneDevBackend {
     if (returnedName !== fileName) {
       throw onedevError('invalid-response', 'onedev: uploaded artifact name did not match', true)
     }
+    if (
+      absolute.pathname !==
+      artifactDownloadPath(baseUrl, resolved.projectId, resolved.uuid, fileName)
+    ) {
+      throw onedevError('invalid-response', 'onedev: uploaded artifact URL is invalid', true)
+    }
     return { id: returned, url: absolute.toString() }
   }
 
@@ -1782,6 +1813,9 @@ export class OneDevHttpBackend implements OneDevBackend {
     }
     if (uuid.trim() === '') {
       throw onedevError('invalid-response', 'onedev: artifact identity is invalid', true)
+    }
+    if (url.pathname !== artifactDownloadPath(baseUrl, expectedProjectId, uuid, fileName)) {
+      throw onedevError('invalid-response', 'onedev: artifact URL is invalid', true)
     }
     const decoded = decodeArtifactFileName(fileName)
     if (decoded === undefined) {

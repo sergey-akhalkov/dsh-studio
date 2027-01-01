@@ -29,7 +29,7 @@ export function outboxTarget(record) {
     return { target: match[1], number: Number(match[2]) };
 }
 export function labelFromOutboxId(id) {
-    const match = /^label:(?:issue|pr):\d+:([\s\S]+):(add|remove):\d+$/u.exec(id);
+    const match = /^label:(?:issue|pr):\d+:([\s\S]+):(add|remove):\d+(?::\d+)?$/u.exec(id);
     if (match === null)
         return undefined;
     return { label: match[1], present: match[2] === 'add' };

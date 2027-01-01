@@ -113,6 +113,7 @@ export interface ProviderAdapter {
     ensurePullRequest(binding: BindingConfig, input: PullRequestInput): Promise<NormalizedPullRequest>;
     setLabel(binding: BindingConfig, target: LabelTarget, label: string, present: boolean): Promise<void>;
     publishArtifact?(binding: BindingConfig, target: LabelTarget, name: string, mediaType: string, bytes: Uint8Array, marker: string): Promise<RemoteRef>;
+    findArtifact?(binding: BindingConfig, target: LabelTarget, marker: string, name: string, mediaType: string): Promise<RemoteRef | undefined>;
 }
 export declare function markerFor(id: string): string;
 export declare function markerOf(text: string): string | undefined;

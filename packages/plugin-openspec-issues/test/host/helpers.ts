@@ -41,6 +41,7 @@ export class ScriptedTracker extends FakeTracker {
   setLabelCalls = 0
   ensurePullCalls = 0
   artifactCalls = 0
+  findArtifactCalls = 0
   readonly upsertFailures: FailureMode[] = []
   readonly setLabelFailures: FailureMode[] = []
   readonly ensurePullFailures: FailureMode[] = []
@@ -165,6 +166,27 @@ export class ScriptedTracker extends FakeTracker {
     if (mode === 'unknown-after') failure(mode, 'artifact write outcome is unknown')
     return { id: record.id, url: record.url }
   }
+
+  async findArtifact(
+    _binding: BindingConfig,
+    target: LabelTarget,
+    marker: string,
+    name: string,
+    mediaType: string,
+  ): Promise<RemoteRef | undefined> {
+    this.findArtifactCalls += 1
+    const existing = this.artifacts.get(marker)
+    if (existing === undefined) return undefined
+    if (
+      existing.target.target !== target.target ||
+      existing.target.number !== target.number ||
+      existing.name !== name ||
+      existing.mediaType !== mediaType
+    ) {
+      return undefined
+    }
+    return { id: existing.id, url: existing.url }
+  }
 }
 
 export class ScriptedSessions extends FakeSessions {
@@ -285,4 +307,19 @@ export function onlyItem(store: StateStore): WorkItemRecord {
   const list = items(store)
   if (list.length !== 1 || list[0] === undefined) throw new Error('expected exactly one work item')
   return list[0]
+}
+
+/** Test-facing publish wrapper that binds the call to the item's current job. */
+export async function publish(
+  engine: OpenspecIssuesEngine,
+  store: StateStore,
+  sessionId: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const item = items(store).find((entry) => entry.sessionId === sessionId)
+  const jobId = item?.job?.id
+  return await engine.publish(sessionId, {
+    ...args,
+    ...(jobId === undefined ? {} : { jobId }),
+  })
 }

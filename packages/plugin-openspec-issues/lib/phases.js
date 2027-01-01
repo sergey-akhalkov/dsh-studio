@@ -7,7 +7,7 @@ export function phasePrompt(input) {
         input.item.prs.length === 0
             ? 'No phase pull request is recorded yet.'
             : `Current phase pull request: ${input.item.prs.at(-1)?.url ?? 'none'}.`,
-        'Publish tracker-visible results only with `openspec_issues_publish` and the current job identity.',
+        `Publish tracker-visible results only with \`openspec_issues_publish\`, passing the current job id (${input.jobId}) as \`jobId\`.`,
         'Never merge a PR, publish a release, approve your own work, or request the next phase.',
         'If you need an owner decision, publish one material question through the tool and end the turn. Do not wait on an interactive question.',
         'If a required review, merge, release or evidence precondition is missing, use the tool to park the item with the reason.',

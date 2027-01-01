@@ -15,6 +15,8 @@ export interface OutboxRecord {
     generation?: number;
     phase?: Phase;
     target?: string;
+    name?: string;
+    mediaType?: string;
     remoteId?: string;
     url?: string;
     payloadDigest?: string;
@@ -57,6 +59,13 @@ export interface PendingObservation {
     generation: number;
     reason: 'intent' | 'comments' | 'question-answer' | 'phase-start' | 'reconcile';
 }
+export interface PublicationEvidence {
+    jobId: string;
+    generation: number;
+    phase: Phase;
+    summaryDigest?: string;
+    prNumber?: number;
+}
 export interface WorkItemRecord {
     workItemId: string;
     bindingId: string;
@@ -78,6 +87,8 @@ export interface WorkItemRecord {
     prs: PhasePr[];
     outbox: OutboxRecord[];
     pendingQuestion?: PendingQuestion;
+    reviewed?: boolean;
+    publicationEvidence?: PublicationEvidence;
     job?: JobRecord;
     pending?: PendingObservation;
     lastCompletedJob?: string;

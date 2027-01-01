@@ -97,6 +97,8 @@ function validateOutbox(value, label) {
         'generation',
         'phase',
         'target',
+        'name',
+        'mediaType',
         'remoteId',
         'url',
         'payloadDigest',
@@ -111,7 +113,7 @@ function validateOutbox(value, label) {
     optionalInteger(record, 'attempts', label);
     if (record.phase !== undefined)
         phaseOf(record.phase, `${label}.phase`);
-    for (const key of ['target', 'remoteId', 'url', 'payloadDigest', 'reason'])
+    for (const key of ['target', 'name', 'mediaType', 'remoteId', 'url', 'payloadDigest', 'reason'])
         optionalString(record, key, label);
 }
 function validatePr(value, label) {
@@ -138,6 +140,19 @@ function validateQuestion(value, label) {
     if (!Array.isArray(record.consumedAnswers) ||
         record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
         invalid(`${label}.consumedAnswers`);
+    }
+}
+function validatePublicationEvidence(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['jobId', 'generation', 'phase', 'summaryDigest', 'prNumber'], label);
+    requiredString(record, 'jobId', label);
+    nonNegativeInteger(record, 'generation', label);
+    phaseOf(record.phase, `${label}.phase`);
+    optionalString(record, 'summaryDigest', label);
+    if (record.prNumber !== undefined) {
+        nonNegativeInteger(record, 'prNumber', label);
+        if (record.prNumber < 1)
+            invalid(`${label}.prNumber must be positive`);
     }
 }
 function validateJob(value, label) {
@@ -202,6 +217,8 @@ function validateItem(value, label) {
         'prs',
         'outbox',
         'pendingQuestion',
+        'reviewed',
+        'publicationEvidence',
         'job',
         'pending',
         'lastCompletedJob',
@@ -261,6 +278,12 @@ function validateItem(value, label) {
     }
     if (record.pendingQuestion !== undefined)
         validateQuestion(record.pendingQuestion, `${label}.pendingQuestion`);
+    if (record.reviewed !== undefined && typeof record.reviewed !== 'boolean') {
+        invalid(`${label}.reviewed`);
+    }
+    if (record.publicationEvidence !== undefined) {
+        validatePublicationEvidence(record.publicationEvidence, `${label}.publicationEvidence`);
+    }
     if (record.job !== undefined)
         validateJob(record.job, `${label}.job`);
     if (record.pending !== undefined)

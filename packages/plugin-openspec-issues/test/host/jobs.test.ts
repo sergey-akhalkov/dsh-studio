@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { itemKey, OpenspecIssuesEngine } from '../../lib/engine.js'
-import { finishTurn, observe, onlyItem, setupLane } from './helpers.js'
+import { finishTurn, observe, onlyItem, publish, setupLane } from './helpers.js'
 
 describe('serialized jobs, coalesced observations and delivery recovery', () => {
   it('coalesces comments during a busy turn and keeps one follow-up across reportPublished', async () => {
@@ -20,8 +20,8 @@ describe('serialized jobs, coalesced observations and delivery recovery', () => 
     expect(Object.keys(item.processedRevisions)).toHaveLength(2)
     expect(sessions.prompts).toHaveLength(1)
 
-    await engine.publish(sessionId, { op: 'summary', body: 'Explore notes' })
-    await engine.publish(sessionId, { op: 'reportPublished' })
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore notes' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
     item = onlyItem(store)
     expect(item.state).toBe('review')
     expect(item.pending?.reason).toBe('comments')
@@ -73,16 +73,18 @@ describe('serialized jobs, coalesced observations and delivery recovery', () => 
     const labelsBefore = (tracker.issues.get(1)?.labels ?? []).join(',')
     const setLabelCalls = tracker.setLabelCalls
     const upsertCalls = tracker.upsertCalls
-    await expect(engine.publish(sessionId, { op: 'summary', body: 'stale' })).rejects.toMatchObject(
-      {
-        code: 'stale-generation',
-      },
-    )
-    await expect(engine.publish(sessionId, { op: 'reportPublished' })).rejects.toMatchObject({
+    await expect(
+      publish(engine, store, sessionId, { op: 'summary', body: 'stale' }),
+    ).rejects.toMatchObject({
       code: 'stale-generation',
     })
     await expect(
-      engine.publish(sessionId, { op: 'answer', body: 'stale', operationId: 'old' }),
+      publish(engine, store, sessionId, { op: 'reportPublished' }),
+    ).rejects.toMatchObject({
+      code: 'stale-generation',
+    })
+    await expect(
+      publish(engine, store, sessionId, { op: 'answer', body: 'stale', operationId: 'old' }),
     ).rejects.toMatchObject({ code: 'stale-generation' })
     expect(tracker.setLabelCalls).toBe(setLabelCalls)
     expect(tracker.upsertCalls).toBe(upsertCalls)
@@ -249,5 +251,38 @@ describe('serialized jobs, coalesced observations and delivery recovery', () => 
     expect(updated.pending).toBeUndefined()
     await finishTurn(sessions, engine, 'session-new')
     expect(onlyItem(store).job).toBeUndefined()
+  })
+
+  it('keeps a question-answer observation across reportPublished until the turn ends', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const sessionId = onlyItem(store).sessionId
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore notes' })
+    await publish(engine, store, sessionId, {
+      op: 'ask',
+      question: 'Which scope?',
+      operationId: 'q1',
+    })
+    tracker.addComment(1, 'owner', 'Issue-only scope')
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    expect(item.pendingQuestion).toBeUndefined()
+    expect(item.pending?.reason).toBe('question-answer')
+    expect(item.state).toBe('working')
+    expect(sessions.prompts).toHaveLength(1)
+
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
+    item = onlyItem(store)
+    expect(item.state).toBe('review')
+    expect(item.pending?.reason).toBe('question-answer')
+    expect(sessions.prompts).toHaveLength(1)
+
+    await finishTurn(sessions, engine, sessionId)
+    item = onlyItem(store)
+    expect(sessions.prompts).toHaveLength(2)
+    expect(item.pending).toBeUndefined()
+    expect(item.job?.state).toBe('queued')
+    expect(item.generation).toBe(1)
   })
 })

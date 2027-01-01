@@ -3,6 +3,7 @@ import { finishOutbox, isSupersededOutbox, isUnresolvedOutbox, labelFromOutboxId
 import { phasePrompt, summaryBody } from './phases.js';
 import { markerFor, ProviderError, } from './provider-contract.js';
 import { promptCompletion } from './sessions.js';
+import { projectStatus } from './status.js';
 import { decideIntent, intentPhases, OWNED_LABELS, phasePr, prerequisitesMet } from './workflow.js';
 import { ATTENTION_LABEL, DONE_LABEL, INTENT_LABELS, REVIEW_LABEL, } from './workflow-types.js';
 export class OrchestratorError extends Error {
@@ -40,6 +41,29 @@ function digestBytes(name, mediaType, bytes) {
     hash.update(name).update('\0').update(mediaType).update('\0').update(bytes);
     return hash.digest('hex');
 }
+function commentDigest(target, body) {
+    return digestText(`${target.target}:${String(target.number)}\0${body.trimEnd()}`);
+}
+function pullDigest(headBranch, baseBranch, title, body) {
+    return digestText(`${headBranch}\0${baseBranch}\0${title}\0${body.trimEnd()}`);
+}
+function contentWithoutMarker(body, marker) {
+    const trimmed = body.trimEnd();
+    if (!trimmed.endsWith(marker))
+        return trimmed;
+    return trimmed.slice(0, -marker.length).trimEnd();
+}
+function commentMatchesDigest(record, target, comment) {
+    if (record.payloadDigest === undefined)
+        return false;
+    return (commentDigest(target, contentWithoutMarker(comment.body, record.marker)) ===
+        record.payloadDigest);
+}
+function pullMatchesDigest(record, headBranch, baseBranch, pull) {
+    if (record.payloadDigest === undefined)
+        return false;
+    return (pullDigest(headBranch, baseBranch, pull.title, contentWithoutMarker(pull.body, record.marker)) === record.payloadDigest);
+}
 function sanitizeError(error) {
     if (error instanceof ProviderError)
         return `${error.code}: ${error.message}`.slice(0, 200);
@@ -52,6 +76,13 @@ function isPublicationAttention(reason) {
         reason.startsWith('provider write was refused') ||
         reason.startsWith('publication outcome is unknown') ||
         reason.startsWith('publication outcome is unresolved'));
+}
+function isAnswerAfterQuestion(comment, index, questionIndex, publishedAt) {
+    if (questionIndex !== -1)
+        return index > questionIndex;
+    const created = Date.parse(comment.createdAt);
+    const published = Date.parse(publishedAt);
+    return Number.isFinite(created) && Number.isFinite(published) && created > published;
 }
 function commentRef(record) {
     return {
@@ -78,6 +109,7 @@ function prValue(item, phase, iteration) {
 export class OpenspecIssuesEngine {
     #store;
     #adapters;
+    #bindingAdapters;
     #sessions;
     #coordinatorId;
     #now;
@@ -86,7 +118,8 @@ export class OpenspecIssuesEngine {
     #bindings;
     constructor(options) {
         this.#store = options.store;
-        this.#adapters = options.adapters;
+        this.#adapters = options.adapters ?? new Map();
+        this.#bindingAdapters = options.bindingAdapters ?? new Map();
         this.#bindings = new Map(options.bindings.map((binding) => [binding.id, binding]));
         this.#sessions = options.sessions;
         this.#coordinatorId = options.coordinatorId ?? 'openspec-issues';
@@ -97,17 +130,17 @@ export class OpenspecIssuesEngine {
         this.#assertCurrent?.();
     }
     #adapter(binding) {
-        const adapter = this.#adapters.get(binding.provider);
+        const adapter = this.#bindingAdapters.get(binding.id) ?? this.#adapters.get(binding.provider);
         if (adapter === undefined) {
             throw new OrchestratorError('provider-unavailable', `no adapter for ${binding.provider}`);
         }
         return adapter;
     }
     async #actor(binding, adapter) {
-        let cached = this.#actorCache.get(binding.provider);
+        let cached = this.#actorCache.get(binding.id);
         if (cached === undefined) {
             cached = adapter.getActor();
-            this.#actorCache.set(binding.provider, cached);
+            this.#actorCache.set(binding.id, cached);
         }
         try {
             const actor = await cached;
@@ -116,7 +149,7 @@ export class OpenspecIssuesEngine {
             return actor;
         }
         catch {
-            this.#actorCache.delete(binding.provider);
+            this.#actorCache.delete(binding.id);
             throw new OrchestratorError('bot-actor-unavailable', 'provider bot actor could not be verified');
         }
     }
@@ -210,6 +243,10 @@ export class OpenspecIssuesEngine {
                 current.phase = record.phase;
             if (record.target !== undefined)
                 current.target = record.target;
+            if (record.name !== undefined)
+                current.name = record.name;
+            if (record.mediaType !== undefined)
+                current.mediaType = record.mediaType;
             if (record.payloadDigest !== undefined)
                 current.payloadDigest = record.payloadDigest;
             if (current.state === 'done')
@@ -261,7 +298,7 @@ export class OpenspecIssuesEngine {
     }
     async #writeComment(binding, key, input) {
         const adapter = this.#adapter(binding);
-        const digest = digestText(`${input.target.target}:${String(input.target.number)}\0${input.body}`);
+        const digest = commentDigest(input.target, input.body);
         const record = {
             id: input.id,
             kind: input.kind,
@@ -367,25 +404,65 @@ export class OpenspecIssuesEngine {
             return;
         await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, ATTENTION_LABEL, true, guard);
     }
-    #labelId(item, target, label, present) {
-        return `label:${target.target}:${String(target.number)}:${label}:${present ? 'add' : 'remove'}:${String(item.generation)}`;
-    }
-    async #label(binding, key, target, label, present, guard) {
+    async #label(binding, key, target, label, present, guard, options = {}) {
         const adapter = this.#adapter(binding);
         const item = this.#item(key);
         if (item === undefined)
             return;
-        const id = this.#labelId(item, target, label, present);
-        const existing = item.outbox.find((entry) => entry.id === id);
-        if (existing?.state === 'done')
-            return;
+        const generation = item.generation;
+        const targetKey = `${target.target}:${String(target.number)}`;
+        let latest;
+        for (const entry of item.outbox) {
+            if (entry.kind !== 'label' || isSupersededOutbox(entry))
+                continue;
+            if (entry.target !== targetKey)
+                continue;
+            if (labelFromOutboxId(entry.id)?.label !== label)
+                continue;
+            latest = entry;
+        }
+        if (latest !== undefined) {
+            const parsed = labelFromOutboxId(latest.id);
+            const sameAction = parsed?.present === present;
+            if (sameAction && latest.generation === generation) {
+                if (latest.state === 'done') {
+                    if (options.force !== true)
+                        return;
+                }
+                else {
+                    const record = {
+                        id: latest.id,
+                        kind: 'label',
+                        state: 'pending',
+                        marker: markerFor(latest.id),
+                        target: targetKey,
+                        generation,
+                        ...(item.phase === undefined ? {} : { phase: item.phase }),
+                    };
+                    await this.#attemptOutbox(key, record, async () => {
+                        await adapter.setLabel(binding, target, label, present);
+                    }, () => ({}), {
+                        ...(guard === undefined ? {} : { guard }),
+                        whenDone: () => ({ value: undefined }),
+                    });
+                    return;
+                }
+            }
+        }
+        const count = item.outbox.filter((entry) => entry.kind === 'label' &&
+            entry.target === targetKey &&
+            entry.generation === generation &&
+            labelFromOutboxId(entry.id)?.label === label &&
+            labelFromOutboxId(entry.id)?.present === present).length;
+        const base = `label:${target.target}:${String(target.number)}:${label}:${present ? 'add' : 'remove'}:${String(generation)}`;
+        const id = count === 0 ? base : `${base}:${String(count + 1)}`;
         const record = {
             id,
             kind: 'label',
             state: 'pending',
             marker: markerFor(id),
-            target: `${target.target}:${String(target.number)}`,
-            generation: item.generation,
+            target: targetKey,
+            generation,
             ...(item.phase === undefined ? {} : { phase: item.phase }),
         };
         await this.#attemptOutbox(key, record, async () => {
@@ -394,6 +471,50 @@ export class OpenspecIssuesEngine {
             ...(guard === undefined ? {} : { guard }),
             whenDone: () => ({ value: undefined }),
         });
+    }
+    #reviewed(item) {
+        return item.reviewed === true || (item.phase !== undefined && item.state === 'review');
+    }
+    async #reconcileIssueLabels(binding, key, observation) {
+        const item = this.#item(key);
+        if (item === undefined)
+            return;
+        const observed = new Set(observation.issue.labels);
+        if (item.state === 'attention') {
+            if (!observed.has(ATTENTION_LABEL)) {
+                await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, ATTENTION_LABEL, true, undefined, { force: true });
+            }
+            return;
+        }
+        if (item.phase === undefined)
+            return;
+        const phase = item.phase;
+        const reviewed = this.#reviewed(item);
+        const desired = new Map();
+        for (const label of Object.values(REVIEW_LABEL))
+            desired.set(label, false);
+        for (const label of Object.values(DONE_LABEL))
+            desired.set(label, false);
+        desired.set(ATTENTION_LABEL, false);
+        if (item.state === 'review' || (item.state === 'waiting-owner' && reviewed)) {
+            desired.set(REVIEW_LABEL[phase], true);
+        }
+        else if (item.state === 'done') {
+            desired.set(DONE_LABEL[phase], true);
+        }
+        for (const [label, want] of desired) {
+            if (observed.has(label) === want)
+                continue;
+            await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, label, want, undefined, { force: true });
+        }
+        const staleIntent = item.state === 'review' ||
+            item.state === 'done' ||
+            (item.state === 'waiting-owner' && reviewed)
+            ? INTENT_LABELS[phase]
+            : undefined;
+        if (staleIntent !== undefined && observed.has(staleIntent)) {
+            await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, staleIntent, false, undefined, { force: true });
+        }
     }
     async #syncStartLabels(binding, key) {
         const item = this.#item(key);
@@ -619,6 +740,8 @@ export class OpenspecIssuesEngine {
                     current.state = 'working';
                     current.generation += 1;
                     current.attentionReason = undefined;
+                    current.reviewed = false;
+                    current.publicationEvidence = undefined;
                     current.pending = {
                         key: `intent:${phase}:${String(current.generation)}`,
                         phase,
@@ -635,28 +758,40 @@ export class OpenspecIssuesEngine {
                 this.#commit(key, (current) => {
                     current.intent = decision.phase;
                 });
-                return;
             }
-            if (item.state === 'idle') {
+            if (this.#item(key)?.state === 'idle') {
                 // The initial summary succeeded but a prior attempt stopped before accepting work.
                 return;
             }
+            await this.#reconcileIssueLabels(binding, key, observation);
             const current = this.#item(key);
             const fresh = (comment) => current.processedRevisions[comment.id] !== comment.revision;
             if (current.pendingQuestion !== undefined) {
+                const question = current.pendingQuestion;
+                const questionIndex = observation.comments.findIndex((comment) => comment.id === question.commentId ||
+                    comment.body.trimEnd().endsWith(markerFor(question.id)));
                 const answers = [];
-                for (const comment of observation.comments) {
-                    if (!fresh(comment) || !(await isMaintainer(comment.author)))
+                for (const [index, comment] of observation.comments.entries()) {
+                    if (!fresh(comment))
+                        continue;
+                    if (!isAnswerAfterQuestion(comment, index, questionIndex, question.publishedAt))
+                        continue;
+                    if (question.consumedAnswers.includes(comment.revision) ||
+                        current.consumedAnswers.includes(comment.revision)) {
+                        continue;
+                    }
+                    if (!(await isMaintainer(comment.author)))
                         continue;
                     answers.push(comment);
                 }
                 if (answers.length > 0) {
                     const answerKey = answers.map((comment) => `${comment.id}:${comment.revision}`).join(',');
-                    const reviewed = observation.issue.labels.includes(current.phase === undefined ? '__none__' : REVIEW_LABEL[current.phase]);
+                    const reviewed = this.#reviewed(current);
                     this.#commit(key, (entry) => {
                         for (const comment of answers) {
                             entry.processedRevisions[comment.id] = comment.revision;
                             entry.consumedAnswers.push(comment.revision);
+                            entry.pendingQuestion?.consumedAnswers.push(comment.revision);
                         }
                         entry.pendingQuestion = undefined;
                         entry.state = reviewed ? 'review' : 'working';
@@ -735,6 +870,9 @@ export class OpenspecIssuesEngine {
             if (tracked === undefined)
                 return;
             const pr = observation.pullRequest;
+            const iteration = tracked.phase === 'propose' ? Math.max(1, item.planIteration) : 1;
+            const isCurrentPr = tracked.iteration === iteration &&
+                phasePr(item, tracked.phase, iteration)?.number === tracked.number;
             this.#commit(key, (current) => {
                 const record = current.prs.find((entry) => entry.number === pr.number);
                 if (record === undefined)
@@ -743,9 +881,14 @@ export class OpenspecIssuesEngine {
                 if (pr.mergeCommit !== undefined)
                     record.mergeCommit = pr.mergeCommit;
             });
-            if (pr.state === 'merged' && tracked.phase === item.phase && item.state === 'review') {
+            if (pr.state === 'merged' &&
+                tracked.phase === item.phase &&
+                item.state === 'review' &&
+                isCurrentPr) {
                 if (pr.mergeCommit !== undefined &&
-                    (pr.baseBranch === '' || pr.baseBranch === binding.targetBranch)) {
+                    binding.targetBranch !== '' &&
+                    pr.baseBranch === binding.targetBranch &&
+                    tracked.targetBranch === binding.targetBranch) {
                     const phase = item.phase;
                     await this.#completePhase(binding, key, pr, phase);
                     const before = this.#item(key);
@@ -753,6 +896,8 @@ export class OpenspecIssuesEngine {
                     let startNext;
                     this.#commit(key, (current) => {
                         current.state = 'done';
+                        current.reviewed = false;
+                        current.publicationEvidence = undefined;
                         current.generation += 1;
                         current.pending = undefined;
                         current.job = undefined;
@@ -764,6 +909,7 @@ export class OpenspecIssuesEngine {
                             current.phase = pendingNext;
                             current.intent = pendingNext;
                             current.state = 'working';
+                            current.reviewed = false;
                             current.pending = {
                                 key: `intent:${pendingNext}:${String(current.generation)}`,
                                 phase: pendingNext,
@@ -781,7 +927,10 @@ export class OpenspecIssuesEngine {
                     return;
                 }
             }
-            if (pr.state === 'closed' && tracked.phase === item.phase && item.state !== 'done') {
+            if (pr.state === 'closed' &&
+                tracked.phase === item.phase &&
+                item.state !== 'done' &&
+                isCurrentPr) {
                 this.#commit(key, (current) => {
                     current.state = 'attention';
                     current.attentionReason = 'phase pull request was closed without merge';
@@ -902,6 +1051,26 @@ export class OpenspecIssuesEngine {
         }
     }
     // ---------- outbox reconciliation ----------
+    #parkOutbox(key, id, reason) {
+        this.#commit(key, (current) => {
+            const entry = current.outbox.find((candidate) => candidate.id === id);
+            if (entry === undefined || entry.state === 'done')
+                return;
+            entry.state = 'parked';
+            entry.reason = reason;
+            entry.attempts = (entry.attempts ?? 0) + 1;
+            this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles');
+        });
+    }
+    #adoptComment(key, id, found) {
+        this.#commit(key, (current) => {
+            const entry = current.outbox.find((candidate) => candidate.id === id);
+            if (entry === undefined || entry.state === 'done')
+                return;
+            finishOutbox(current, id, { state: 'done', remoteId: found.id, reason: undefined });
+            this.#clearPublicationAttention(current);
+        });
+    }
     async #reconcileOutbox(binding, key, observation, options = {}) {
         let item = this.#item(key);
         if (item === undefined)
@@ -953,6 +1122,9 @@ export class OpenspecIssuesEngine {
                 else if (record.kind === 'question') {
                     resolved = await this.#reconcileQuestion(binding, key, record, observation, actor, adapter);
                 }
+                else if (record.kind === 'artifact') {
+                    resolved = await this.#reconcileArtifact(binding, key, record, adapter);
+                }
                 else {
                     resolved = false;
                 }
@@ -975,6 +1147,49 @@ export class OpenspecIssuesEngine {
             });
         }
         return unresolved;
+    }
+    async #reconcileArtifact(binding, key, record, adapter) {
+        const target = outboxTarget(record);
+        if (target === undefined)
+            return false;
+        const findArtifact = adapter.findArtifact;
+        if (!adapter.capabilities.artifacts)
+            return false;
+        if (findArtifact === undefined) {
+            this.#parkOutbox(key, record.id, 'artifact lookup is unavailable; session republish required');
+            return false;
+        }
+        if (record.name === undefined ||
+            record.mediaType === undefined ||
+            record.marker.trim() === '') {
+            this.#parkOutbox(key, record.id, 'marked artifact identity is incomplete; session republish required');
+            return false;
+        }
+        let found;
+        try {
+            found = await findArtifact.call(adapter, binding, target, record.marker, record.name, record.mediaType);
+        }
+        catch {
+            return false;
+        }
+        this.#checkOwner();
+        if (found === undefined || found.id === '') {
+            this.#parkOutbox(key, record.id, 'marked artifact was not found; session republish required');
+            return false;
+        }
+        this.#commit(key, (current) => {
+            const entry = current.outbox.find((candidate) => candidate.id === record.id);
+            if (entry === undefined || entry.state === 'done')
+                return;
+            finishOutbox(current, record.id, {
+                state: 'done',
+                remoteId: found.id,
+                ...(found.url === undefined ? {} : { url: found.url }),
+                reason: undefined,
+            });
+            this.#clearPublicationAttention(current);
+        });
+        return true;
     }
     async #reconcileLabel(binding, key, record) {
         const parsed = labelFromOutboxId(record.id);
@@ -1001,15 +1216,13 @@ export class OpenspecIssuesEngine {
         const pr = await adapter.findPullRequest(binding, headBranch, binding.targetBranch, record.marker);
         this.#checkOwner();
         if (pr === undefined) {
-            this.#commit(key, (current) => {
-                const found = current.outbox.find((entry) => entry.id === record.id);
-                if (found === undefined || found.state === 'done')
-                    return;
-                found.state = 'parked';
-                found.reason = 'marked pull request was not found; session republish required';
-                found.attempts = (found.attempts ?? 0) + 1;
-                this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles');
-            });
+            this.#parkOutbox(key, record.id, 'marked pull request was not found; session republish required');
+            return false;
+        }
+        if (pr.headBranch !== headBranch ||
+            pr.baseBranch !== binding.targetBranch ||
+            !pullMatchesDigest(record, headBranch, binding.targetBranch, pr)) {
+            this.#parkOutbox(key, record.id, 'marked pull request content did not match; session republish required');
             return false;
         }
         this.#commit(key, (current) => {
@@ -1057,13 +1270,33 @@ export class OpenspecIssuesEngine {
         const target = outboxTarget(record) ?? { target: 'issue', number: item.issueNumber };
         if (record.id.startsWith('summary:')) {
             let title = '';
+            let comments;
             if (observation !== undefined && observation.issue.number === item.issueNumber) {
                 title = observation.issue.title;
+                comments = observation.comments;
             }
             else {
-                title = (await adapter.observeIssue(binding, item.issueNumber)).issue.title;
+                const observed = await adapter.observeIssue(binding, item.issueNumber);
+                title = observed.issue.title;
+                comments = observed.comments;
             }
             const body = summaryBody(item, title);
+            const issueTarget = { target: 'issue', number: item.issueNumber };
+            this.#checkOwner();
+            const found = comments.find((comment) => comment.author === actor && comment.body.trimEnd().endsWith(record.marker));
+            if (found !== undefined) {
+                if (!commentMatchesDigest(record, issueTarget, found)) {
+                    this.#parkOutbox(key, record.id, 'marked comment content did not match; session republish required');
+                    return false;
+                }
+                this.#adoptComment(key, record.id, found);
+                return true;
+            }
+            if (record.payloadDigest === undefined ||
+                commentDigest(issueTarget, body) !== record.payloadDigest) {
+                this.#parkOutbox(key, record.id, 'marked comment was not found; session republish required');
+                return false;
+            }
             const summaryRecord = {
                 ...record,
                 target: `issue:${String(item.issueNumber)}`,
@@ -1093,24 +1326,14 @@ export class OpenspecIssuesEngine {
         const found = comments.find((comment) => comment.author === actor && comment.body.trimEnd().endsWith(record.marker));
         this.#checkOwner();
         if (found === undefined) {
-            this.#commit(key, (current) => {
-                const entry = current.outbox.find((candidate) => candidate.id === record.id);
-                if (entry === undefined || entry.state === 'done')
-                    return;
-                entry.state = 'parked';
-                entry.reason = 'marked comment was not found; session republish required';
-                entry.attempts = (entry.attempts ?? 0) + 1;
-                this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles');
-            });
+            this.#parkOutbox(key, record.id, 'marked comment was not found; session republish required');
             return false;
         }
-        this.#commit(key, (current) => {
-            const entry = current.outbox.find((candidate) => candidate.id === record.id);
-            if (entry === undefined || entry.state === 'done')
-                return;
-            finishOutbox(current, record.id, { state: 'done', remoteId: found.id, reason: undefined });
-            this.#clearPublicationAttention(current);
-        });
+        if (!commentMatchesDigest(record, target, found)) {
+            this.#parkOutbox(key, record.id, 'marked comment content did not match; session republish required');
+            return false;
+        }
+        this.#adoptComment(key, record.id, found);
         return true;
     }
     async #reconcileQuestion(binding, key, record, observation, actor, adapter) {
@@ -1122,15 +1345,11 @@ export class OpenspecIssuesEngine {
         const found = comments.find((comment) => comment.author === actor && comment.body.trimEnd().endsWith(record.marker));
         this.#checkOwner();
         if (found === undefined) {
-            this.#commit(key, (current) => {
-                const entry = current.outbox.find((candidate) => candidate.id === record.id);
-                if (entry === undefined || entry.state === 'done')
-                    return;
-                entry.state = 'parked';
-                entry.reason = 'marked question comment was not found; session republish required';
-                entry.attempts = (entry.attempts ?? 0) + 1;
-                this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles');
-            });
+            this.#parkOutbox(key, record.id, 'marked question comment was not found; session republish required');
+            return false;
+        }
+        if (!commentMatchesDigest(record, target, found)) {
+            this.#parkOutbox(key, record.id, 'marked question comment content did not match; session republish required');
             return false;
         }
         this.#commit(key, (current) => {
@@ -1155,12 +1374,17 @@ export class OpenspecIssuesEngine {
         return true;
     }
     // ---------- publication gateway ----------
-    #activeItemForSession(sessionId) {
-        const found = Object.entries(this.#store.read().items).find(([, item]) => item.sessionId === sessionId && item.job !== undefined);
-        if (found === undefined)
+    #activeItemForSession(sessionId, jobId) {
+        const found = Object.entries(this.#store.read().items).filter(([, item]) => item.sessionId === sessionId);
+        const selected = (jobId === undefined ? undefined : found.find(([, item]) => item.job?.id === jobId)) ??
+            found[0];
+        if (selected === undefined)
             throw new OrchestratorError('not-active-session', 'caller is not the active lead session');
-        const [key, item] = found;
-        if (item.job === undefined || item.job.generation !== item.generation) {
+        const [key, item] = selected;
+        if (item.job === undefined) {
+            throw new OrchestratorError('not-active-session', 'caller is not the active lead session');
+        }
+        if (item.job.generation !== item.generation) {
             throw new OrchestratorError('stale-generation', 'the job was superseded');
         }
         return [key, item];
@@ -1180,6 +1404,7 @@ export class OpenspecIssuesEngine {
                 current.job === undefined ||
                 current.job.id !== jobId ||
                 current.job.generation !== current.generation ||
+                current.job.phase !== phase ||
                 current.generation !== generation ||
                 current.phase !== phase) {
                 throw new OrchestratorError('stale-generation', 'the job was superseded');
@@ -1187,7 +1412,11 @@ export class OpenspecIssuesEngine {
         };
     }
     #targetFor(item, input, field) {
-        const target = input.targetType === 'pr' ? 'pr' : 'issue';
+        const targetType = input.targetType ?? 'issue';
+        if (targetType !== 'issue' && targetType !== 'pr') {
+            throw new OrchestratorError('invalid-request', `${field} target type is invalid`);
+        }
+        const target = targetType;
         if (target === 'issue') {
             if (input.number !== undefined && Number(input.number) !== item.issueNumber) {
                 throw new OrchestratorError('invalid-request', `${field} issue target is invalid`);
@@ -1208,10 +1437,17 @@ export class OpenspecIssuesEngine {
         }
         const input = args;
         const op = input.op;
-        const [locatedKey] = this.#activeItemForSession(sessionId);
+        const jobId = input.jobId;
+        if (typeof jobId !== 'string' || jobId.trim() === '') {
+            throw new OrchestratorError('invalid-request', 'job identity is required');
+        }
+        const [locatedKey] = this.#activeItemForSession(sessionId, jobId);
         return await this.#store.withItemLock(locatedKey, async () => {
             this.#checkOwner();
-            const [key, item] = this.#activeItemForSession(sessionId);
+            const [key, item] = this.#activeItemForSession(sessionId, jobId);
+            if (item.job?.id !== jobId) {
+                throw new OrchestratorError('stale-generation', 'the job was superseded');
+            }
             const binding = this.#bindingOf(item);
             const adapter = this.#adapter(binding);
             const job = item.job;
@@ -1225,6 +1461,17 @@ export class OpenspecIssuesEngine {
                     throw new OrchestratorError('invalid-request', 'summary body is required');
                 await this.#ensureSummary(binding, key, undefined, body, guard);
                 guard();
+                const digest = commentDigest({ target: 'issue', number: item.issueNumber }, body);
+                this.#commit(key, (current) => {
+                    if (current.job?.id !== job.id || current.phase === undefined)
+                        return;
+                    current.publicationEvidence = {
+                        jobId: job.id,
+                        generation: current.generation,
+                        phase: current.phase,
+                        summaryDigest: digest,
+                    };
+                });
                 return { ok: true, op };
             }
             if (op === 'answer') {
@@ -1317,6 +1564,8 @@ export class OpenspecIssuesEngine {
                     state: 'pending',
                     marker,
                     target: `${target.target}:${String(target.number)}`,
+                    name,
+                    mediaType,
                     generation: item.generation,
                     ...(item.phase === undefined ? {} : { phase: item.phase }),
                     payloadDigest: digest,
@@ -1352,7 +1601,7 @@ export class OpenspecIssuesEngine {
                 const marker = markerFor(`pr:${item.workItemId}:${phase}:${String(iteration)}`);
                 const recordId = `pr:${phase}:${String(iteration)}`;
                 const headBranch = `openspec/${String(item.issueNumber)}/${phase}-${String(iteration)}`;
-                const digest = digestText(`${headBranch}\0${binding.targetBranch}\0${title}\0${body}`);
+                const digest = pullDigest(headBranch, binding.targetBranch, title, body);
                 const pr = await this.#attemptOutbox(key, {
                     id: recordId,
                     kind: 'pr',
@@ -1407,13 +1656,45 @@ export class OpenspecIssuesEngine {
                 const phase = item.phase;
                 if (phase === undefined || item.state === 'attention')
                     throw new OrchestratorError('invalid-phase', 'no active phase');
+                if (item.pendingQuestion !== undefined) {
+                    throw new OrchestratorError('question-pending', 'an owner question is still unanswered');
+                }
                 let prNumber;
-                if (phase !== 'explore') {
-                    const pr = phasePr(item, phase, phase === 'propose' ? item.planIteration : 1);
-                    if (pr === undefined || pr.state !== 'open' || pr.targetBranch !== binding.targetBranch) {
+                if (phase === 'explore') {
+                    const evidence = item.publicationEvidence;
+                    const summary = item.outbox.find((entry) => entry.id === `summary:${item.workItemId}`);
+                    if (evidence === undefined ||
+                        evidence.jobId !== job.id ||
+                        evidence.generation !== item.generation ||
+                        evidence.phase !== phase ||
+                        evidence.summaryDigest === undefined ||
+                        summary?.state !== 'done' ||
+                        summary.payloadDigest !== evidence.summaryDigest) {
+                        throw new OrchestratorError('summary-required', 'Explore publication requires a verified summary for the current job');
+                    }
+                }
+                else {
+                    const iteration = phase === 'propose' ? Math.max(1, item.planIteration) : 1;
+                    const tracked = phasePr(item, phase, iteration);
+                    if (tracked === undefined ||
+                        tracked.state !== 'open' ||
+                        tracked.targetBranch !== binding.targetBranch ||
+                        tracked.number <= 0) {
                         throw new OrchestratorError('pr-required', 'the phase pull request is not open for the configured target');
                     }
-                    prNumber = pr.number;
+                    guard();
+                    const observed = await adapter.observePullRequest(binding, tracked.number);
+                    guard();
+                    const fresh = observed.pullRequest;
+                    const headBranch = `openspec/${String(item.issueNumber)}/${phase}-${String(iteration)}`;
+                    if (fresh.number !== tracked.number ||
+                        fresh.state !== 'open' ||
+                        fresh.baseBranch !== binding.targetBranch ||
+                        fresh.baseBranch === '' ||
+                        fresh.headBranch !== headBranch) {
+                        throw new OrchestratorError('pr-required', 'the phase pull request is not open for the configured target');
+                    }
+                    prNumber = tracked.number;
                 }
                 await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, INTENT_LABELS[phase], false, guard);
                 await this.#label(binding, key, { target: 'issue', number: item.issueNumber }, statusLabel(phase), true, guard);
@@ -1424,10 +1705,24 @@ export class OpenspecIssuesEngine {
                 guard();
                 this.#commit(key, (current) => {
                     current.state = 'review';
+                    current.reviewed = true;
                     current.intent = undefined;
                     current.attentionReason = undefined;
-                    if (current.pending !== undefined && current.pending.reason !== 'comments') {
+                    if (current.pending !== undefined &&
+                        current.pending.reason !== 'comments' &&
+                        current.pending.reason !== 'question-answer') {
                         current.pending = undefined;
+                    }
+                    if (phase !== 'explore' && prNumber !== undefined) {
+                        const record = current.prs.find((entry) => entry.number === prNumber);
+                        if (record !== undefined)
+                            record.state = 'open';
+                        current.publicationEvidence = {
+                            jobId: job.id,
+                            generation: current.generation,
+                            phase,
+                            prNumber,
+                        };
                     }
                 });
                 return { ok: true, op, state: 'review' };
@@ -1617,8 +1912,9 @@ export class OpenspecIssuesEngine {
                 if (current.pending === undefined ||
                     current.pending.phase !== current.phase ||
                     current.pending.generation !== current.generation) {
+                    const retryKey = job === undefined ? `retry:${this.#now()}` : `retry:${job.id}:${this.#now()}`;
                     current.pending = {
-                        key: `retry:${this.#now()}`,
+                        key: retryKey,
                         phase: current.phase,
                         generation: current.generation,
                         reason: 'reconcile',
@@ -1635,44 +1931,6 @@ export class OpenspecIssuesEngine {
         });
     }
     status() {
-        const state = this.#store.read();
-        const counts = { queued: 0, running: 0, waiting: 0, parked: 0, done: 0 };
-        for (const item of Object.values(state.items)) {
-            if (item.state === 'attention')
-                counts.parked += 1;
-            else if (item.state === 'waiting-owner')
-                counts.waiting += 1;
-            else if (item.state === 'done')
-                counts.done += 1;
-            else if (item.job?.state === 'queued' ||
-                item.job?.state === 'dispatching' ||
-                item.job?.state === 'unknown')
-                counts.running += 1;
-            else if (item.pending !== undefined || item.state === 'working')
-                counts.queued += 1;
-        }
-        return {
-            bindings: Object.entries(state.bindings).map(([id, entry]) => ({
-                id,
-                cursor: entry.cursor ?? null,
-                lastScanAt: entry.lastScanAt ?? null,
-                backoffUntil: entry.backoffUntil ?? null,
-                lastError: entry.lastError ?? null,
-            })),
-            counts,
-            items: Object.entries(state.items).map(([key, item]) => ({
-                key,
-                phase: item.phase ?? null,
-                state: item.state,
-                sessionId: item.sessionId,
-                prs: item.prs.map((pr) => ({
-                    phase: pr.phase,
-                    iteration: pr.iteration,
-                    url: pr.url,
-                    state: pr.state,
-                })),
-                attentionReason: item.attentionReason ?? null,
-            })),
-        };
+        return projectStatus(this.#store.read());
     }
 }

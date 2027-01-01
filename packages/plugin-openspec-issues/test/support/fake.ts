@@ -139,14 +139,27 @@ export class FakeTracker implements ProviderAdapter {
     )
   }
   async upsertComment(_binding: BindingConfig, input: CommentInput): Promise<RemoteRef> {
+    const body = `${input.body}\n\n${input.marker}`
     const existing = this.markerComments.get(input.marker)
     if (existing !== undefined) {
-      existing.body = input.body
+      existing.body = body
+      const list =
+        existing.target === 'issue'
+          ? this.comments.get(existing.number)
+          : this.prComments.get(existing.number)
+      const index = list?.findIndex((comment) => comment.id === existing.id) ?? -1
+      if (list !== undefined && index !== -1) {
+        const current = list[index] as NormalizedComment
+        list[index] = {
+          ...current,
+          body,
+          revision: `rev-${existing.id}-${String(this.nextId++)}`,
+        }
+      }
       return { id: existing.id }
     }
     const id = String(this.createdComments + 1000)
     this.createdComments += 1
-    const body = `${input.body}\n\n${input.marker}`
     this.markerComments.set(input.marker, { id, number: input.number, target: input.target, body })
     const comment: NormalizedComment = {
       id,
@@ -166,7 +179,11 @@ export class FakeTracker implements ProviderAdapter {
     input: PullRequestInput,
   ): Promise<NormalizedPullRequest> {
     const existing = input.number === undefined ? undefined : this.pulls.get(input.number)
-    if (existing !== undefined) return existing
+    if (existing !== undefined) {
+      existing.title = input.title
+      existing.body = `${input.body}\n\n${input.marker}`
+      return existing
+    }
     const found = await this.findPullRequest(
       _binding,
       input.headBranch,

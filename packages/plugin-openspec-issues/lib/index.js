@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { COMMAND_DEFINITION_ID, COMMAND_USAGE, commandHandler } from './commands.js';
 import { resolveConfig } from './config.js';
 import { OpenspecIssuesEngine } from './engine.js';
 import { HostSessionDriver } from './host-sessions.js';
@@ -42,42 +43,40 @@ export function apply(ctx, rawConfig = {}) {
         return;
     }
     const store = new StateStore(join(root, 'state.json'));
+    const host = ctx;
     const get = (service) => {
         try {
-            return ctx.get?.(service);
+            return host.get?.(service);
         }
         catch {
             return undefined;
         }
     };
-    const credentials = get('credentials');
     const tokenFor = async (ref) => {
+        const credentials = get('credentials');
         const record = await credentials?.readRecord(ref);
         if (record?.kind !== 'api-key' || typeof record.key !== 'string' || record.key === '') {
             throw new Error('bot credential is unavailable');
         }
         return record.key;
     };
-    const adapters = new Map();
-    const github = config.bindings.find((binding) => binding.provider === 'github');
-    if (github !== undefined) {
-        adapters.set('github', new GitHubAdapter({
-            transport: fetchTransport(),
-            getToken: () => tokenFor(github.credentialRef),
-        }));
+    const bindingAdapters = new Map();
+    for (const binding of config.bindings) {
+        bindingAdapters.set(binding.id, binding.provider === 'github'
+            ? new GitHubAdapter({
+                transport: fetchTransport(),
+                getToken: () => tokenFor(binding.credentialRef),
+            })
+            : new OneDevAdapter(new OneDevHttpBackend({
+                transport: fetchTransport(),
+                getToken: () => tokenFor(binding.credentialRef),
+                server: binding.server,
+            })));
     }
-    const onedev = config.bindings.find((binding) => binding.provider === 'onedev');
-    if (onedev !== undefined) {
-        adapters.set('onedev', new OneDevAdapter(new OneDevHttpBackend({
-            transport: fetchTransport(),
-            getToken: () => tokenFor(onedev.credentialRef),
-            server: onedev.server,
-        })));
-    }
-    const sessions = new HostSessionDriver(get);
+    const sessions = new HostSessionDriver(get, () => lease.assertCurrent());
     const engine = new OpenspecIssuesEngine({
         store,
-        adapters,
+        bindingAdapters,
         bindings: config.bindings,
         sessions,
         coordinatorId: config.coordinatorId ?? 'openspec-issues',
@@ -85,15 +84,39 @@ export function apply(ctx, rawConfig = {}) {
     });
     const reconciler = new Reconciler({
         config,
-        adapters,
+        bindingAdapters,
         engine,
         store,
         assertOwnerCurrent: () => lease.assertCurrent(),
     });
     const dispose = [];
-    const tools = get('tools');
-    if (tools !== undefined) {
-        dispose.push(tools.register({
+    const logError = (message) => log(message);
+    const whenService = (service, setup) => {
+        if (typeof host.inject === 'function') {
+            try {
+                host.inject([service], setup);
+            }
+            catch (error) {
+                logError(`failed to wait for ${service}: ${error instanceof Error ? error.message : 'error'}`);
+            }
+            return;
+        }
+        if (get(service) !== undefined)
+            setup(host);
+    };
+    const useEffect = (owner, run) => {
+        if (typeof owner.effect === 'function')
+            owner.effect(run, 'openspec-issues registration');
+        else {
+            const release = run();
+            dispose.push(release);
+        }
+    };
+    whenService('tools', (owner) => {
+        const tools = owner.get('tools');
+        if (tools === undefined || typeof tools.register !== 'function')
+            return;
+        useEffect(owner, () => tools.register({
             name: 'openspec_issues_publish',
             description: 'Publish the current tracker work item result as summary, answer, question, pull request, phase-ready report, or parked attention. Tracker-visible writes only; never merges, releases or approves.',
             parameters: {
@@ -103,6 +126,7 @@ export function apply(ctx, rawConfig = {}) {
                         type: 'string',
                         enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park', 'artifact'],
                     },
+                    jobId: { type: 'string' },
                     body: { type: 'string' },
                     title: { type: 'string' },
                     question: { type: 'string' },
@@ -114,7 +138,7 @@ export function apply(ctx, rawConfig = {}) {
                     mediaType: { type: 'string' },
                     contentBase64: { type: 'string' },
                 },
-                required: ['op'],
+                required: ['op', 'jobId'],
                 additionalProperties: false,
             },
             output: OUTPUT,
@@ -125,60 +149,29 @@ export function apply(ctx, rawConfig = {}) {
                 return await engine.publish(sessionId, args);
             },
         }));
-    }
-    const commands = get('commands');
-    if (commands !== undefined) {
-        dispose.push(commands.register({
-            definitionId: '@dsh-studio/plugin-openspec-issues/command',
+    });
+    whenService('commands', (owner) => {
+        const commands = owner.get('commands');
+        if (commands === undefined || typeof commands.register !== 'function')
+            return;
+        const handler = commandHandler({ engine, reconciler });
+        useEffect(owner, () => commands.register({
+            definitionId: COMMAND_DEFINITION_ID,
             name: 'openspec-issues',
             description: 'Inspect or operate issue-driven OpenSpec orchestration',
-            input: { hint: 'status | reconcile [binding] | retry <item> | rebind <item> <session>' },
-            handler: async (invocation) => {
-                const [action, first, second] = (invocation.rawInput ?? '').trim().split(/\s+/u);
-                try {
-                    if (action === 'status' || action === undefined) {
-                        return { kind: 'success', text: JSON.stringify(engine.status(), null, 2) };
-                    }
-                    if (action === 'reconcile') {
-                        reconciler.trigger(first);
-                        return { kind: 'success', text: 'reconciliation requested' };
-                    }
-                    if (action === 'retry' && first !== undefined) {
-                        await engine.retry(first);
-                        reconciler.trigger();
-                        return { kind: 'success', text: 'retry requested' };
-                    }
-                    if (action === 'rebind' && first !== undefined && second !== undefined) {
-                        await engine.rebind(first, second);
-                        return { kind: 'success', text: 'work item rebound to the existing session' };
-                    }
-                    return {
-                        kind: 'success',
-                        text: 'usage: /openspec-issues status | reconcile [binding] | retry <item> | rebind <item> <session>',
-                    };
-                }
-                catch (error) {
-                    return {
-                        kind: 'success',
-                        text: error instanceof Error ? error.message : 'operation failed',
-                    };
-                }
-            },
+            input: { hint: COMMAND_USAGE.replace('usage: /openspec-issues ', '') },
+            handler,
         }));
-    }
-    const on = ctx.on;
+    });
+    const on = host.on;
     const off = on?.call(ctx, 'session/event', (session) => {
-        if (typeof session.id === 'string')
-            void engine.syncSession(session.id);
+        const id = session?.id;
+        if (typeof id === 'string')
+            void engine.syncSession(id);
     });
     if (off !== undefined)
         dispose.push(off);
-    ctx.provide?.('openspecIssues', {
-        status: () => engine.status(),
-        reconcile: (bindingId) => reconciler.trigger(bindingId),
-        retry: (key) => engine.retry(key),
-        rebind: (key, sessionId) => engine.rebind(key, sessionId),
-    });
+    host.provide?.('openspecIssues', Object.freeze({ status: () => engine.status() }));
     ctx.effect(() => {
         reconciler.start();
         return () => {

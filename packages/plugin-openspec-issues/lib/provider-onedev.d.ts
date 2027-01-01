@@ -98,6 +98,7 @@ export declare class OneDevAdapter implements ProviderAdapter {
     upsertComment(binding: BindingConfig, input: CommentInput): Promise<RemoteRef>;
     ensurePullRequest(binding: BindingConfig, input: PullRequestInput): Promise<NormalizedPullRequest>;
     setLabel(binding: BindingConfig, target: LabelTarget, label: string, present: boolean): Promise<void>;
+    findArtifact(binding: BindingConfig, target: LabelTarget, marker: string, name: string, mediaType: string): Promise<RemoteRef | undefined>;
     publishArtifact(binding: BindingConfig, target: LabelTarget, name: string, mediaType: string, bytes: Uint8Array, marker: string): Promise<RemoteRef>;
 }
 export interface OneDevBackendOptions {

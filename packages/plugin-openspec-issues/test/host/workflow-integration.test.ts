@@ -7,6 +7,7 @@ import { OpenspecIssuesEngine } from '../../lib/engine.js'
 import { markerFor } from '../../lib/provider-contract.js'
 import { StateStore } from '../../lib/store.js'
 import { FakeSessions, FakeTracker } from '../support/fake.js'
+import { publish } from './helpers.js'
 
 const binding: BindingConfig = {
   id: 'main',
@@ -69,8 +70,8 @@ describe('issue-driven OpenSpec workflow', () => {
       expect(item?.sessionConfirmed).toBe(true)
       expect(sessions.existing.size).toBe(1)
       const sessionId = item?.sessionId as string
-      await engine.publish(sessionId, { op: 'summary', body: 'Explore analysis' })
-      await engine.publish(sessionId, { op: 'reportPublished' })
+      await publish(engine, store, sessionId, { op: 'summary', body: 'Explore analysis' })
+      await publish(engine, store, sessionId, { op: 'reportPublished' })
       await finishTurn(sessions, engine, sessionId)
       item = Object.values(store.read().items)[0]
       expect(item?.state).toBe('review')
@@ -78,13 +79,13 @@ describe('issue-driven OpenSpec workflow', () => {
 
       tracker.addLabel(1, 'openspec-propose')
       await observe(engine, tracker, active)
-      let result = await engine.publish(sessionId, {
+      let result = await publish(engine, store, sessionId, {
         op: 'ensurePr',
         title: 'Plan',
         body: 'plan-only plan',
       })
       const planNumber = Number(result.number)
-      await engine.publish(sessionId, { op: 'reportPublished' })
+      await publish(engine, store, sessionId, { op: 'reportPublished' })
       await finishTurn(sessions, engine, sessionId)
       tracker.addLabel(1, 'openspec-apply')
       await observe(engine, tracker, active)
@@ -96,13 +97,13 @@ describe('issue-driven OpenSpec workflow', () => {
       expect(item?.state).toBe('working')
       expect(item?.job).toBeDefined()
       expect(sessions.prompts.at(-1)?.sessionId).toBe(sessionId)
-      result = await engine.publish(sessionId, {
+      result = await publish(engine, store, sessionId, {
         op: 'ensurePr',
         title: 'Implementation',
         body: 'implementation PR',
       })
       const implementationNumber = Number(result.number)
-      await engine.publish(sessionId, { op: 'reportPublished' })
+      await publish(engine, store, sessionId, { op: 'reportPublished' })
       await finishTurn(sessions, engine, sessionId)
       tracker.mergePull(implementationNumber)
       await engine.processPull(
@@ -116,13 +117,13 @@ describe('issue-driven OpenSpec workflow', () => {
 
       tracker.addLabel(1, 'openspec-archive')
       await observe(engine, tracker, active)
-      result = await engine.publish(sessionId, {
+      result = await publish(engine, store, sessionId, {
         op: 'ensurePr',
         title: 'Archive',
         body: 'archive PR',
       })
       const archiveNumber = Number(result.number)
-      await engine.publish(sessionId, { op: 'reportPublished' })
+      await publish(engine, store, sessionId, { op: 'reportPublished' })
       await finishTurn(sessions, engine, sessionId)
       tracker.mergePull(archiveNumber)
       await engine.processPull(active, await tracker.observePullRequest(active, archiveNumber))
@@ -143,7 +144,11 @@ describe('issue-driven OpenSpec workflow', () => {
     const item = Object.values(store.read().items)[0]
     const sessionId = item?.sessionId as string
     const requestId = sessions.prompts.at(-1)?.requestId as string
-    await engine.publish(sessionId, { op: 'ask', question: 'Which scope?', operationId: 'q1' })
+    await publish(engine, store, sessionId, {
+      op: 'ask',
+      question: 'Which scope?',
+      operationId: 'q1',
+    })
     sessions.complete(sessionId, requestId)
     await engine.syncActiveSessions()
     expect(store.read().items[Object.keys(store.read().items)[0] as string]?.state).toBe(
@@ -164,8 +169,8 @@ describe('issue-driven OpenSpec workflow', () => {
     expect(sessions.prompts.length).toBe(2)
     expect(sessions.prompts.at(-1)?.sessionId).toBe(sessionId)
     expect(tracker.issues.get(1)?.labels).toEqual(['openspec-explore'])
-    await restored.publish(sessionId, { op: 'summary', body: 'Updated analysis' })
-    await restored.publish(sessionId, { op: 'reportPublished' })
+    await publish(restored, store, sessionId, { op: 'summary', body: 'Updated analysis' })
+    await publish(restored, store, sessionId, { op: 'reportPublished' })
     expect(tracker.markerComments.has(markerFor(`item:${updated?.workItemId}`))).toBe(true)
     expect(tracker.createdComments).toBeGreaterThanOrEqual(2)
   })

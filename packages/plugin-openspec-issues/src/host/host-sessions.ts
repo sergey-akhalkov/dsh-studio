@@ -19,25 +19,50 @@ interface SessionQueryLike {
 
 /** Native DSH session bridge; it does not introduce a second model runtime. */
 export class HostSessionDriver implements SessionDriver {
-  readonly #controller: ControllerLike | undefined
-  readonly #live: SessionsLike | undefined
-  readonly #query: SessionQueryLike | undefined
+  readonly #get: (name: string) => unknown
+  readonly #assertCurrent: (() => void) | undefined
 
-  constructor(get: (name: string) => unknown) {
-    this.#controller = get('sessionController') as ControllerLike | undefined
-    this.#live = get('sessions') as SessionsLike | undefined
-    this.#query = get('sessionQuery') as SessionQueryLike | undefined
+  constructor(get: (name: string) => unknown, assertCurrent?: () => void) {
+    this.#get = get
+    this.#assertCurrent = assertCurrent
+  }
+
+  #check(): void {
+    this.#assertCurrent?.()
+  }
+
+  #controller(): ControllerLike | undefined {
+    return this.#get('sessionController') as ControllerLike | undefined
+  }
+
+  #live(): SessionsLike | undefined {
+    return this.#get('sessions') as SessionsLike | undefined
+  }
+
+  #query(): SessionQueryLike | undefined {
+    return this.#get('sessionQuery') as SessionQueryLike | undefined
   }
 
   async exists(sessionId: string): Promise<boolean> {
-    if (this.#live?.get?.(sessionId) !== undefined) return true
-    if (this.#query?.readSession === undefined) return false
-    try {
-      await this.#query.readSession(sessionId)
+    this.#check()
+    if (this.#live()?.get?.(sessionId) !== undefined) {
+      this.#check()
       return true
-    } catch {
+    }
+    const query = this.#query()
+    if (query?.readSession === undefined) {
+      this.#check()
       return false
     }
+    let found: boolean
+    try {
+      await query.readSession(sessionId)
+      found = true
+    } catch {
+      found = false
+    }
+    this.#check()
+    return found
   }
 
   async ensure(input: {
@@ -45,13 +70,21 @@ export class HostSessionDriver implements SessionDriver {
     readonly sessionId: string
     readonly agentPreset: string
   }): Promise<{ readonly sessionId: string }> {
-    if (await this.exists(input.sessionId)) return { sessionId: input.sessionId }
-    if (this.#controller?.create === undefined) throw new Error('session controller is unavailable')
-    const created = await this.#controller.create({
+    this.#check()
+    if (await this.exists(input.sessionId)) {
+      this.#check()
+      return { sessionId: input.sessionId }
+    }
+    this.#check()
+    const controller = this.#controller()
+    if (controller?.create === undefined) throw new Error('session controller is unavailable')
+    this.#check()
+    const created = await controller.create({
       workspaceId: input.workspaceId,
       sessionId: input.sessionId,
       agentPreset: input.agentPreset,
     })
+    this.#check()
     const actual =
       typeof created === 'string'
         ? created
@@ -62,29 +95,47 @@ export class HostSessionDriver implements SessionDriver {
           : undefined
     if (actual !== input.sessionId)
       throw new Error('session controller did not adopt the reserved session id')
+    this.#check()
     return { sessionId: actual }
   }
 
   async events(sessionId: string): Promise<readonly SessionEvent[]> {
-    const live = this.#live?.get?.(sessionId)
-    if (live?.snapshotEvents !== undefined) return live.snapshotEvents()
-    if (this.#query?.readSession !== undefined) {
-      try {
-        return (await this.#query.readSession(sessionId)).events ?? []
-      } catch {
-        return []
-      }
+    this.#check()
+    const live = this.#live()?.get?.(sessionId)
+    if (live?.snapshotEvents !== undefined) {
+      const events = live.snapshotEvents()
+      this.#check()
+      return events
     }
+    const query = this.#query()
+    if (query?.readSession !== undefined) {
+      let events: readonly SessionEvent[]
+      try {
+        events = (await query.readSession(sessionId)).events ?? []
+      } catch {
+        events = []
+      }
+      this.#check()
+      return events
+    }
+    this.#check()
     return []
   }
 
   async prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult> {
-    if (this.#controller?.prompt === undefined)
+    this.#check()
+    const controller = this.#controller()
+    if (controller?.prompt === undefined) {
+      this.#check()
       return { outcome: 'refused', code: 'session-service-unavailable' }
+    }
     const before = await this.events(sessionId)
+    this.#check()
     const cursor = before.reduce((max, event) => Math.max(max, event.seq), 0)
+    this.#check()
+    let result: { accepted?: boolean }
     try {
-      const result = await this.#controller.prompt(
+      result = await controller.prompt(
         {
           requestId,
           sessionId,
@@ -93,11 +144,16 @@ export class HostSessionDriver implements SessionDriver {
         },
         AbortSignal.timeout(170_000),
       )
-      return result.accepted === true
-        ? { outcome: 'accepted', cursor }
-        : { outcome: 'refused', cursor, code: 'prompt-refused' }
     } catch {
+      this.#check()
       return { outcome: 'unknown', cursor, code: 'delivery-unknown' }
     }
+    this.#check()
+    const response: SessionPromptResult =
+      result.accepted === true
+        ? { outcome: 'accepted', cursor }
+        : { outcome: 'refused', cursor, code: 'prompt-refused' }
+    this.#check()
+    return response
   }
 }

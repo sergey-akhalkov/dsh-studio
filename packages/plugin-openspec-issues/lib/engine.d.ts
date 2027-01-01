@@ -8,7 +8,8 @@ export declare class OrchestratorError extends Error {
 }
 export interface EngineOptions {
     readonly store: StateStore;
-    readonly adapters: ReadonlyMap<ProviderKind, ProviderAdapter>;
+    readonly adapters?: ReadonlyMap<ProviderKind, ProviderAdapter>;
+    readonly bindingAdapters?: ReadonlyMap<string, ProviderAdapter>;
     readonly bindings: readonly BindingConfig[];
     readonly sessions: SessionDriver;
     readonly coordinatorId?: string;

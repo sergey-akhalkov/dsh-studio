@@ -26,6 +26,8 @@ export interface OutboxRecord {
   generation?: number
   phase?: Phase
   target?: string
+  name?: string
+  mediaType?: string
   remoteId?: string
   url?: string
   payloadDigest?: string
@@ -73,6 +75,14 @@ export interface PendingObservation {
   reason: 'intent' | 'comments' | 'question-answer' | 'phase-start' | 'reconcile'
 }
 
+export interface PublicationEvidence {
+  jobId: string
+  generation: number
+  phase: Phase
+  summaryDigest?: string
+  prNumber?: number
+}
+
 export interface WorkItemRecord {
   workItemId: string
   bindingId: string
@@ -94,6 +104,8 @@ export interface WorkItemRecord {
   prs: PhasePr[]
   outbox: OutboxRecord[]
   pendingQuestion?: PendingQuestion
+  reviewed?: boolean
+  publicationEvidence?: PublicationEvidence
   job?: JobRecord
   pending?: PendingObservation
   lastCompletedJob?: string
@@ -217,6 +229,8 @@ function validateOutbox(value: unknown, label: string): void {
       'generation',
       'phase',
       'target',
+      'name',
+      'mediaType',
       'remoteId',
       'url',
       'payloadDigest',
@@ -232,7 +246,7 @@ function validateOutbox(value: unknown, label: string): void {
   optionalInteger(record, 'generation', label)
   optionalInteger(record, 'attempts', label)
   if (record.phase !== undefined) phaseOf(record.phase, `${label}.phase`)
-  for (const key of ['target', 'remoteId', 'url', 'payloadDigest', 'reason'])
+  for (const key of ['target', 'name', 'mediaType', 'remoteId', 'url', 'payloadDigest', 'reason'])
     optionalString(record, key, label)
 }
 
@@ -271,6 +285,19 @@ function validateQuestion(value: unknown, label: string): void {
     record.consumedAnswers.some((entry) => typeof entry !== 'string')
   ) {
     invalid(`${label}.consumedAnswers`)
+  }
+}
+
+function validatePublicationEvidence(value: unknown, label: string): void {
+  const record = object(value, label)
+  onlyKeys(record, ['jobId', 'generation', 'phase', 'summaryDigest', 'prNumber'], label)
+  requiredString(record, 'jobId', label)
+  nonNegativeInteger(record, 'generation', label)
+  phaseOf(record.phase, `${label}.phase`)
+  optionalString(record, 'summaryDigest', label)
+  if (record.prNumber !== undefined) {
+    nonNegativeInteger(record, 'prNumber', label)
+    if ((record.prNumber as number) < 1) invalid(`${label}.prNumber must be positive`)
   }
 }
 
@@ -349,6 +376,8 @@ function validateItem(value: unknown, label: string): void {
       'prs',
       'outbox',
       'pendingQuestion',
+      'reviewed',
+      'publicationEvidence',
       'job',
       'pending',
       'lastCompletedJob',
@@ -411,6 +440,12 @@ function validateItem(value: unknown, label: string): void {
   }
   if (record.pendingQuestion !== undefined)
     validateQuestion(record.pendingQuestion, `${label}.pendingQuestion`)
+  if (record.reviewed !== undefined && typeof record.reviewed !== 'boolean') {
+    invalid(`${label}.reviewed`)
+  }
+  if (record.publicationEvidence !== undefined) {
+    validatePublicationEvidence(record.publicationEvidence, `${label}.publicationEvidence`)
+  }
   if (record.job !== undefined) validateJob(record.job, `${label}.job`)
   if (record.pending !== undefined) validatePending(record.pending, `${label}.pending`)
 }

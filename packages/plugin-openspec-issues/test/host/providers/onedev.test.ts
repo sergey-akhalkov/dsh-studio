@@ -49,7 +49,10 @@ function jsonResponse(
 }
 
 type ConcreteExtra = Partial<
-  Pick<OneDevBackendOptions, 'now' | 'maxPages' | 'artifacts' | 'htmlArtifacts' | 'getToken'>
+  Pick<
+    OneDevBackendOptions,
+    'now' | 'maxPages' | 'artifacts' | 'htmlArtifacts' | 'getToken' | 'server'
+  >
 >
 
 function concrete(
@@ -771,14 +774,16 @@ describe('OneDev adapter labels, capabilities and artifacts', () => {
     ).rejects.toMatchObject({ code: 'unsupported', definite: true })
   })
 
-  it('declares HTTP artifacts and HTML off unless explicitly enabled and keeps Markdown comments', async () => {
+  it('declares HTTP artifacts off by default, never advertises HTML from flags, and keeps Markdown comments', async () => {
     const comments: Array<{ id: number; user: string; date: string; content: string }> = []
+    let nextId = 501
     const transport: HttpTransport = async (request) => {
       const url = new URL(request.url)
       if (url.pathname === '/~api/users/me') return jsonResponse({ name: 'bot' })
       if (url.pathname === '/~api/tod/get-issue-comments') return jsonResponse(comments)
       if (url.pathname === '/~api/tod/add-issue-comment') {
-        const id = 501
+        const id = nextId
+        nextId += 1
         const content = String(request.body)
         comments.push({ id, user: 'bot', date: '2027-01-01T00:00:00Z', content })
         return jsonResponse({ id })
@@ -813,7 +818,26 @@ describe('OneDev adapter labels, capabilities and artifacts', () => {
     expect(htmlOnly.capabilities.htmlArtifacts).toBe(false)
     const enabled = concrete(transport, { artifacts: true, htmlArtifacts: true }).adapter
     expect(enabled.capabilities.artifacts).toBe(true)
-    expect(enabled.capabilities.htmlArtifacts).toBe(true)
+    expect(enabled.capabilities.htmlArtifacts).toBe(false)
+    await expect(
+      enabled.publishArtifact(
+        binding,
+        { target: 'issue', number: 5 },
+        'report.html',
+        'text/html',
+        Uint8Array.from([1]),
+        markerFor('html:flags-only'),
+      ),
+    ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+    const enabledMarker = markerFor('markdown:enabled')
+    const enabledRef = await enabled.upsertComment(binding, {
+      target: 'issue',
+      number: 5,
+      body: 'markdown report',
+      marker: enabledMarker,
+    })
+    expect(enabledRef.id).toBe('502')
+    expect(comments[1]?.content).toBe(`markdown report\n\n${enabledMarker}`)
   })
 
   it('adopts a marked artifact before upload and verifies read-back exactly', async () => {
@@ -1961,7 +1985,7 @@ describe('OneDev HTTP backend writes', () => {
         uploads += 1
         expect(request.headers?.['Content-Type']).toBe('application/octet-stream')
         const fileName = decodeURIComponent(url.pathname.split('/').pop() ?? '')
-        files.set(fileName, { bytes: request.body as Uint8Array, type: 'text/html' })
+        files.set(fileName, { bytes: request.body as Uint8Array, type: 'text/markdown' })
         if (failAfterStore) {
           failAfterStore = false
           throw new Error('connection reset')
@@ -1980,16 +2004,16 @@ describe('OneDev HTTP backend writes', () => {
       }
       return jsonResponse({}, 404)
     }
-    const { adapter, backend } = concrete(transport, { artifacts: true, htmlArtifacts: true })
+    const { adapter, backend } = concrete(transport, { artifacts: true })
     expect(adapter.capabilities.artifacts).toBe(true)
-    expect(adapter.capabilities.htmlArtifacts).toBe(true)
+    expect(adapter.capabilities.htmlArtifacts).toBe(false)
     const bytes = Uint8Array.from([60, 104, 116, 109, 108, 62])
     const marker = markerFor('artifact:1')
     const ref = await adapter.publishArtifact(
       binding,
       { target: 'issue', number: 5 },
-      'report.html',
-      'text/html',
+      'report.md',
+      'text/markdown',
       bytes,
       marker,
     )
@@ -2002,8 +2026,8 @@ describe('OneDev HTTP backend writes', () => {
     const adopted = await adapter.publishArtifact(
       binding,
       { target: 'issue', number: 5 },
-      'report.html',
-      'text/html',
+      'report.md',
+      'text/markdown',
       bytes,
       marker,
     )
@@ -2018,8 +2042,8 @@ describe('OneDev HTTP backend writes', () => {
       adapter.publishArtifact(
         binding,
         { target: 'issue', number: 5 },
-        'report.html',
-        'text/html',
+        'report.md',
+        'text/markdown',
         retryBytes,
         retryMarker,
       ),
@@ -2028,8 +2052,8 @@ describe('OneDev HTTP backend writes', () => {
     const recovered = await adapter.publishArtifact(
       binding,
       { target: 'issue', number: 5 },
-      'report.html',
-      'text/html',
+      'report.md',
+      'text/markdown',
       retryBytes,
       retryMarker,
     )
@@ -2049,8 +2073,8 @@ describe('OneDev HTTP backend writes', () => {
       adapter.publishArtifact(
         binding,
         { target: 'issue', number: 5 },
-        'report.html',
-        'text/html',
+        'report.md',
+        'text/markdown',
         Uint8Array.from([5, 6]),
         marker3,
       ),
@@ -2060,8 +2084,8 @@ describe('OneDev HTTP backend writes', () => {
       adapter.publishArtifact(
         binding,
         { target: 'issue', number: 5 },
-        'report.html',
-        'text/html',
+        'report.md',
+        'text/markdown',
         Uint8Array.from([5, 6]),
         markerFor('artifact:no-content-type'),
       ),
@@ -2073,14 +2097,14 @@ describe('OneDev HTTP backend writes', () => {
       adapter.publishArtifact(
         binding,
         { target: 'issue', number: 5 },
-        'report.html',
-        'text/html',
+        'report.md',
+        'text/markdown',
         Uint8Array.from([5, 6]),
         marker4,
       ),
     ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
 
-    const noHtml = concrete(transport, { artifacts: true, htmlArtifacts: false })
+    const noHtml = concrete(transport, { artifacts: true, htmlArtifacts: true })
     expect(noHtml.adapter.capabilities.artifacts).toBe(true)
     expect(noHtml.adapter.capabilities.htmlArtifacts).toBe(false)
     const uploadsBefore = uploads
@@ -2111,18 +2135,18 @@ describe('OneDev HTTP backend writes', () => {
         }
         if (url.pathname.startsWith('/~downloads/')) return jsonResponse({}, 404)
         if (url.pathname.startsWith('/~api/issues/77/attachments/')) {
-          return jsonResponse('/~downloads/projects/42/attachments/issue-uuid/other.html')
+          return jsonResponse('/~downloads/projects/42/attachments/issue-uuid/other.md')
         }
         return jsonResponse({}, 404)
       },
-      { artifacts: true, htmlArtifacts: true },
+      { artifacts: true },
     )
     await expect(
       renamed.adapter.publishArtifact(
         binding,
         { target: 'issue', number: 5 },
-        'report.html',
-        'text/html',
+        'report.md',
+        'text/markdown',
         Uint8Array.from([1]),
         markerFor('artifact:rename'),
       ),
@@ -2132,26 +2156,36 @@ describe('OneDev HTTP backend writes', () => {
     })
   })
 
-  it('rejects uploaded artifact URLs for another project or target in the same project', async () => {
+  it('rejects uploaded artifact URLs for another project, target, or path prefix', async () => {
     const scenarios: Array<{
       target: 'issue' | 'pr'
       url: (fileName: string) => string
+      message: string
     }> = [
       {
         target: 'issue',
         url: (fileName) => `/~downloads/projects/42/attachments/other-issue-uuid/${fileName}`,
+        message: 'onedev: uploaded artifact target did not match',
       },
       {
         target: 'pr',
         url: (fileName) => `/~downloads/projects/42/attachments/other-pr-uuid/${fileName}`,
+        message: 'onedev: uploaded artifact target did not match',
       },
       {
         target: 'issue',
         url: (fileName) => `/~downloads/projects/43/attachments/issue-uuid/${fileName}`,
+        message: 'onedev: uploaded artifact project did not match',
       },
       {
         target: 'issue',
         url: (fileName) => `/~downloads/projects/42/attachments/issue-uuid/extra/${fileName}`,
+        message: 'onedev: uploaded artifact URL is invalid',
+      },
+      {
+        target: 'issue',
+        url: (fileName) => `/elsewhere/~downloads/projects/42/attachments/issue-uuid/${fileName}`,
+        message: 'onedev: uploaded artifact URL is invalid',
       },
     ]
     for (const scenario of scenarios) {
@@ -2177,7 +2211,7 @@ describe('OneDev HTTP backend writes', () => {
         }
         return jsonResponse({}, 404)
       }
-      const { adapter } = concrete(transport, { artifacts: true, htmlArtifacts: true })
+      const { adapter } = concrete(transport, { artifacts: true })
       const target =
         scenario.target === 'issue'
           ? ({ target: 'issue', number: 5 } as const)
@@ -2186,12 +2220,81 @@ describe('OneDev HTTP backend writes', () => {
         adapter.publishArtifact(
           binding,
           target,
-          'report.html',
-          'text/html',
+          'report.md',
+          'text/markdown',
           Uint8Array.from([1]),
           markerFor('artifact:path'),
         ),
-      ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
+      ).rejects.toMatchObject({
+        code: 'invalid-response',
+        message: scenario.message,
+        definite: true,
+      })
     }
+  })
+
+  it('validates artifact read-back paths against the server path and supports a server subpath', async () => {
+    const server = 'https://dev.example.test/onedev'
+    const subpathBinding: BindingConfig = { ...binding, server }
+    const files = new Map<string, { bytes: Uint8Array; type: string }>()
+    const requests: HttpRequest[] = []
+    const transport: HttpTransport = async (request) => {
+      requests.push(request)
+      const url = new URL(request.url)
+      if (url.pathname === '/onedev/~api/tod/get-project') {
+        return jsonResponse({ id: 42, path: 'PROJ/repo' })
+      }
+      if (url.pathname === '/onedev/~api/issues') {
+        return jsonResponse([{ id: 77, number: 5, uuid: 'issue-uuid', projectId: 42 }])
+      }
+      if (url.pathname.startsWith('/onedev/~api/issues/77/attachments/')) {
+        const fileName = decodeURIComponent(url.pathname.split('/').pop() ?? '')
+        files.set(fileName, { bytes: request.body as Uint8Array, type: 'text/markdown' })
+        return jsonResponse(`/onedev/~downloads/projects/42/attachments/issue-uuid/${fileName}`)
+      }
+      if (url.pathname.startsWith('/onedev/~downloads/projects/42/attachments/issue-uuid/')) {
+        const fileName = decodeURIComponent(url.pathname.split('/').pop() ?? '')
+        const entry = files.get(fileName)
+        if (entry === undefined) return jsonResponse({}, 404)
+        return response(200, entry.bytes, { 'content-type': entry.type })
+      }
+      return jsonResponse({}, 404)
+    }
+    const { adapter, backend } = concrete(transport, { artifacts: true, server })
+    expect(adapter.capabilities.htmlArtifacts).toBe(false)
+    const bytes = Uint8Array.from([35, 32, 104, 105])
+    const marker = markerFor('artifact:subpath')
+    const ref = await adapter.publishArtifact(
+      subpathBinding,
+      { target: 'issue', number: 5 },
+      'report.md',
+      'text/markdown',
+      bytes,
+      marker,
+    )
+    const published = new URL(ref.url ?? '')
+    expect(published.pathname).toMatch(
+      /^\/onedev\/~downloads\/projects\/42\/attachments\/issue-uuid\/[^/]+$/u,
+    )
+    expect(requests.some((request) => new URL(request.url).pathname === published.pathname)).toBe(
+      true,
+    )
+    const requestCount = requests.length
+    for (const badPath of [
+      `/elsewhere${published.pathname}`,
+      published.pathname.replace('/onedev/', '/'),
+    ]) {
+      await expect(
+        backend.readArtifact(
+          subpathBinding,
+          { id: badPath, url: `https://dev.example.test${badPath}` },
+          marker,
+        ),
+      ).rejects.toMatchObject({
+        code: 'invalid-response',
+        message: 'onedev: artifact URL is invalid',
+      })
+    }
+    expect(requests.length).toBe(requestCount)
   })
 })

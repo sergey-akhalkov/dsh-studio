@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { itemKey } from '../../lib/engine.js'
+import { itemKey, OpenspecIssuesEngine } from '../../lib/engine.js'
 import { markerFor } from '../../lib/provider-contract.js'
-import { finishTurn, observe, onlyItem, setupLane } from './helpers.js'
+import { finishTurn, observe, onlyItem, publish, setupLane } from './helpers.js'
 
 describe('durable publication outbox', () => {
   it('persists summary intent before the provider write and reuses the record on update', async () => {
@@ -36,7 +36,7 @@ describe('durable publication outbox', () => {
     const initialId = summary?.id
     const sessionId = item.sessionId
 
-    await engine.publish(sessionId, { op: 'summary', body: 'Updated summary' })
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Updated summary' })
     expect(snapshots).toHaveLength(1)
     expect(snapshots[0]?.state).toBe('pending')
     expect(snapshots[0]?.count).toBe(1)
@@ -61,7 +61,11 @@ describe('durable publication outbox', () => {
     const upsertsBefore = tracker.upsertCalls
     tracker.upsertFailures.push('unknown-after')
     await expect(
-      engine.publish(sessionId, { op: 'answer', body: 'Scoped answer', operationId: 'a1' }),
+      publish(engine, store, sessionId, {
+        op: 'answer',
+        body: 'Scoped answer',
+        operationId: 'a1',
+      }),
     ).rejects.toMatchObject({ code: 'network' })
     item = onlyItem(store)
     const answerId = `answer:${item.workItemId}:a1`
@@ -95,7 +99,11 @@ describe('durable publication outbox', () => {
     const sessionId = item.sessionId
     tracker.upsertFailures.push('unknown-after')
     await expect(
-      engine.publish(sessionId, { op: 'ask', question: 'Which scope?', operationId: 'q1' }),
+      publish(engine, store, sessionId, {
+        op: 'ask',
+        question: 'Which scope?',
+        operationId: 'q1',
+      }),
     ).rejects.toMatchObject({ code: 'network' })
     item = onlyItem(store)
     const questionId = `question:${item.workItemId}:q1`
@@ -103,7 +111,7 @@ describe('durable publication outbox', () => {
     expect(item.pendingQuestion).toBeUndefined()
     expect(tracker.createdComments).toBe(2)
 
-    const result = await engine.publish(sessionId, {
+    const result = await publish(engine, store, sessionId, {
       op: 'ask',
       question: 'Which scope?',
       operationId: 'q1',
@@ -129,7 +137,11 @@ describe('durable publication outbox', () => {
     const upsertsBefore = tracker.upsertCalls
     tracker.upsertFailures.push('unknown-after')
     await expect(
-      engine.publish(sessionId, { op: 'ask', question: 'Owner decision?', operationId: 'q2' }),
+      publish(engine, store, sessionId, {
+        op: 'ask',
+        question: 'Owner decision?',
+        operationId: 'q2',
+      }),
     ).rejects.toMatchObject({ code: 'network' })
     item = onlyItem(store)
     const questionId = `question:${item.workItemId}:q2`
@@ -163,7 +175,9 @@ describe('durable publication outbox', () => {
       contentBase64: Buffer.from('<p>analysis</p>').toString('base64'),
     }
     tracker.artifactFailures.push('unknown-after')
-    await expect(engine.publish(sessionId, args)).rejects.toMatchObject({ code: 'network' })
+    await expect(publish(engine, store, sessionId, args)).rejects.toMatchObject({
+      code: 'network',
+    })
     item = onlyItem(store)
     const entry = item.outbox.find((record) => record.kind === 'artifact')
     expect(entry?.state).toBe('unknown')
@@ -173,7 +187,7 @@ describe('durable publication outbox', () => {
     expect(tracker.artifacts.size).toBe(1)
     expect(item.attentionReason).toContain('provider write outcome is unknown')
 
-    const result = await engine.publish(sessionId, args)
+    const result = await publish(engine, store, sessionId, args)
     expect(result.ok).toBe(true)
     expect(result.op).toBe('artifact')
     expect(typeof result.url).toBe('string')
@@ -196,7 +210,7 @@ describe('durable publication outbox', () => {
     const item = onlyItem(store)
     const sessionId = item.sessionId
     await expect(
-      engine.publish(sessionId, {
+      publish(engine, store, sessionId, {
         op: 'artifact',
         name: 'analysis.md',
         mediaType: 'text/markdown',
@@ -224,8 +238,8 @@ describe('durable publication outbox', () => {
     await observe(engine, tracker, binding)
     let item = onlyItem(store)
     const sessionId = item.sessionId
-    await engine.publish(sessionId, { op: 'summary', body: 'Explore result' })
-    await engine.publish(sessionId, { op: 'reportPublished' })
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore result' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
     await finishTurn(sessions, engine, sessionId)
     tracker.addLabel(1, 'openspec-propose')
     await observe(engine, tracker, binding)
@@ -235,7 +249,11 @@ describe('durable publication outbox', () => {
 
     tracker.ensurePullFailures.push('unknown-after')
     await expect(
-      engine.publish(sessionId, { op: 'ensurePr', title: 'Plan', body: 'plan-only plan' }),
+      publish(engine, store, sessionId, {
+        op: 'ensurePr',
+        title: 'Plan',
+        body: 'plan-only plan',
+      }),
     ).rejects.toMatchObject({ code: 'network' })
     item = onlyItem(store)
     const entry = item.outbox.find((record) => record.kind === 'pr')
@@ -266,7 +284,10 @@ describe('durable publication outbox', () => {
     const sessionId = item.sessionId
     tracker.addLabel(1, 'openspec-custom')
     tracker.setLabelFailures.push('unknown-after')
-    await expect(engine.publish(sessionId, { op: 'reportPublished' })).rejects.toMatchObject({
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore summary' })
+    await expect(
+      publish(engine, store, sessionId, { op: 'reportPublished' }),
+    ).rejects.toMatchObject({
       code: 'network',
     })
     item = onlyItem(store)
@@ -281,7 +302,7 @@ describe('durable publication outbox', () => {
     expect(item.attentionReason).toBeUndefined()
     expect(item.state).toBe('working')
 
-    await engine.publish(sessionId, { op: 'reportPublished' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
     item = onlyItem(store)
     expect(item.state).toBe('review')
     expect(item.outbox.some((record) => record.state !== 'done')).toBe(false)
@@ -299,19 +320,319 @@ describe('durable publication outbox', () => {
     const answerId = `answer:${item.workItemId}:a2`
     tracker.upsertFailures.push('definite')
     await expect(
-      engine.publish(sessionId, { op: 'answer', body: 'Retry answer', operationId: 'a2' }),
+      publish(engine, store, sessionId, {
+        op: 'answer',
+        body: 'Retry answer',
+        operationId: 'a2',
+      }),
     ).rejects.toMatchObject({ code: 'forbidden' })
     item = onlyItem(store)
     expect(item.outbox.find((record) => record.id === answerId)?.state).toBe('parked')
     expect(item.attentionReason).toContain('provider write was refused')
     expect(tracker.createdComments).toBe(1)
 
-    await engine.publish(sessionId, { op: 'answer', body: 'Retry answer', operationId: 'a2' })
+    await publish(engine, store, sessionId, {
+      op: 'answer',
+      body: 'Retry answer',
+      operationId: 'a2',
+    })
     item = onlyItem(store)
     expect(item.outbox.find((record) => record.id === answerId)?.state).toBe('done')
     expect(item.outbox.filter((record) => record.id === answerId)).toHaveLength(1)
     expect(tracker.createdComments).toBe(2)
     expect(item.attentionReason).toBeUndefined()
     expect(sessions.createdSessions).toEqual([sessionId])
+  })
+
+  it('verifies answer comment content before confirming an unknown update', async () => {
+    const { store, tracker, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    const sessionId = item.sessionId
+    const answerId = `answer:${item.workItemId}:u1`
+    const marker = markerFor(answerId)
+    await publish(engine, store, sessionId, {
+      op: 'answer',
+      body: 'First answer',
+      operationId: 'u1',
+    })
+    expect(tracker.markerComments.get(marker)?.body).toContain('First answer')
+
+    tracker.upsertFailures.push('unknown-before')
+    await expect(
+      publish(engine, store, sessionId, {
+        op: 'answer',
+        body: 'Second answer',
+        operationId: 'u1',
+      }),
+    ).rejects.toMatchObject({ code: 'network' })
+    item = onlyItem(store)
+    expect(item.outbox.find((record) => record.id === answerId)?.state).toBe('unknown')
+    const upsertsBefore = tracker.upsertCalls
+    await observe(engine, tracker, binding)
+    item = onlyItem(store)
+    let entry = item.outbox.find((record) => record.id === answerId)
+    expect(entry?.state).toBe('parked')
+    expect(entry?.reason).toContain('content did not match')
+    expect(tracker.markerComments.get(marker)?.body).toContain('First answer')
+    expect(tracker.upsertCalls).toBe(upsertsBefore)
+
+    await publish(engine, store, sessionId, {
+      op: 'answer',
+      body: 'Second answer',
+      operationId: 'u1',
+    })
+    entry = onlyItem(store).outbox.find((record) => record.id === answerId)
+    expect(entry?.state).toBe('done')
+    expect(tracker.markerComments.get(marker)?.body).toContain('Second answer')
+  })
+
+  it('adopts an applied answer comment update after an unknown outcome', async () => {
+    const { store, tracker, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const item = onlyItem(store)
+    const sessionId = item.sessionId
+    const answerId = `answer:${item.workItemId}:u2`
+    const marker = markerFor(answerId)
+    await publish(engine, store, sessionId, {
+      op: 'answer',
+      body: 'First answer',
+      operationId: 'u2',
+    })
+    tracker.upsertFailures.push('unknown-after')
+    await expect(
+      publish(engine, store, sessionId, {
+        op: 'answer',
+        body: 'Second answer',
+        operationId: 'u2',
+      }),
+    ).rejects.toMatchObject({ code: 'network' })
+    expect(onlyItem(store).outbox.find((record) => record.id === answerId)?.state).toBe('unknown')
+    expect(tracker.markerComments.get(marker)?.body).toContain('Second answer')
+    const appliedUpserts = tracker.upsertCalls
+    await observe(engine, tracker, binding)
+    const entry = onlyItem(store).outbox.find((record) => record.id === answerId)
+    expect(entry?.state).toBe('done')
+    expect(tracker.upsertCalls).toBe(appliedUpserts)
+    expect(onlyItem(store).attentionReason).toBeUndefined()
+  })
+
+  it('verifies summary comment content before confirming an unknown update', async () => {
+    const { store, tracker, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    const sessionId = item.sessionId
+    const summaryId = `summary:${item.workItemId}`
+    const marker = markerFor(`item:${item.workItemId}`)
+    const initial = tracker.markerComments.get(marker)?.body
+    expect(initial).toContain('## OpenSpec:')
+
+    tracker.upsertFailures.push('unknown-before')
+    await expect(
+      publish(engine, store, sessionId, { op: 'summary', body: 'Revised summary' }),
+    ).rejects.toMatchObject({ code: 'network' })
+    item = onlyItem(store)
+    expect(item.outbox.find((record) => record.id === summaryId)?.state).toBe('unknown')
+    const upsertsBefore = tracker.upsertCalls
+    await observe(engine, tracker, binding)
+    item = onlyItem(store)
+    let summary = item.outbox.find((record) => record.id === summaryId)
+    expect(summary?.state).toBe('parked')
+    expect(summary?.reason).toContain('content did not match')
+    expect(tracker.markerComments.get(marker)?.body).toBe(initial)
+    expect(tracker.upsertCalls).toBe(upsertsBefore)
+
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Revised summary' })
+    summary = onlyItem(store).outbox.find((record) => record.id === summaryId)
+    expect(summary?.state).toBe('done')
+    expect(tracker.markerComments.get(marker)?.body).toContain('Revised summary')
+  })
+
+  it('adopts an applied summary update after an unknown outcome', async () => {
+    const { store, tracker, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const item = onlyItem(store)
+    const sessionId = item.sessionId
+    const summaryId = `summary:${item.workItemId}`
+    const marker = markerFor(`item:${item.workItemId}`)
+    tracker.upsertFailures.push('unknown-after')
+    await expect(
+      publish(engine, store, sessionId, { op: 'summary', body: 'Final summary' }),
+    ).rejects.toMatchObject({ code: 'network' })
+    expect(onlyItem(store).outbox.find((record) => record.id === summaryId)?.state).toBe('unknown')
+    expect(tracker.markerComments.get(marker)?.body).toContain('Final summary')
+    const appliedUpserts = tracker.upsertCalls
+    await observe(engine, tracker, binding)
+    const summary = onlyItem(store).outbox.find((record) => record.id === summaryId)
+    expect(summary?.state).toBe('done')
+    expect(tracker.upsertCalls).toBe(appliedUpserts)
+    expect(onlyItem(store).attentionReason).toBeUndefined()
+  })
+
+  it('does not adopt an old marked pull request update from the previous content', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const sessionId = onlyItem(store).sessionId
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore result' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
+    await finishTurn(sessions, engine, sessionId)
+    tracker.addLabel(1, 'openspec-propose')
+    await observe(engine, tracker, binding)
+    const item = onlyItem(store)
+    const marker = markerFor(`pr:${item.workItemId}:propose:1`)
+    const created = await publish(engine, store, sessionId, {
+      op: 'ensurePr',
+      title: 'Plan',
+      body: 'plan body',
+    })
+    const prNumber = Number(created.number)
+    const prRecordId = 'pr:propose:1'
+    expect(onlyItem(store).outbox.find((record) => record.id === prRecordId)?.state).toBe('done')
+    expect(tracker.pulls.get(prNumber)?.body).toContain(marker)
+
+    tracker.ensurePullFailures.push('unknown-before')
+    await expect(
+      publish(engine, store, sessionId, {
+        op: 'ensurePr',
+        title: 'Plan v2',
+        body: 'plan body v2',
+      }),
+    ).rejects.toMatchObject({ code: 'network' })
+    expect(onlyItem(store).outbox.find((record) => record.id === prRecordId)?.state).toBe('unknown')
+    const ensureBefore = tracker.ensurePullCalls
+    await observe(engine, tracker, binding)
+    const entry = onlyItem(store).outbox.find((record) => record.id === prRecordId)
+    expect(entry?.state).toBe('parked')
+    expect(entry?.reason).toContain('content did not match')
+    expect(tracker.ensurePullCalls).toBe(ensureBefore)
+    expect(tracker.pulls.get(prNumber)?.title).toBe('Plan')
+    expect(tracker.pulls.get(prNumber)?.body).toContain('plan body')
+  })
+
+  it('adopts a verified applied pull request update after an unknown outcome', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    const sessionId = onlyItem(store).sessionId
+    await publish(engine, store, sessionId, { op: 'summary', body: 'Explore result' })
+    await publish(engine, store, sessionId, { op: 'reportPublished' })
+    await finishTurn(sessions, engine, sessionId)
+    tracker.addLabel(1, 'openspec-propose')
+    await observe(engine, tracker, binding)
+    const created = await publish(engine, store, sessionId, {
+      op: 'ensurePr',
+      title: 'Plan',
+      body: 'plan body',
+    })
+    const prNumber = Number(created.number)
+    const prRecordId = 'pr:propose:1'
+    tracker.ensurePullFailures.push('unknown-after')
+    await expect(
+      publish(engine, store, sessionId, {
+        op: 'ensurePr',
+        title: 'Plan v3',
+        body: 'plan body v3',
+      }),
+    ).rejects.toMatchObject({ code: 'network' })
+    expect(onlyItem(store).outbox.find((record) => record.id === prRecordId)?.state).toBe('unknown')
+    expect(tracker.pulls.get(prNumber)?.title).toBe('Plan v3')
+    expect(tracker.pulls.get(prNumber)?.body).toContain('plan body v3')
+    const appliedEnsure = tracker.ensurePullCalls
+    await observe(engine, tracker, binding)
+    const entry = onlyItem(store).outbox.find((record) => record.id === prRecordId)
+    expect(entry?.state).toBe('done')
+    expect(tracker.ensurePullCalls).toBe(appliedEnsure)
+    expect(onlyItem(store).attentionReason).toBeUndefined()
+  })
+
+  it('recovers an unknown artifact after restart by provider lookup without uploading again', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane({ artifacts: true })
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    const sessionId = item.sessionId
+    const args = {
+      op: 'artifact',
+      name: 'analysis.html',
+      mediaType: 'text/html',
+      contentBase64: Buffer.from('<p>analysis</p>').toString('base64'),
+    }
+    tracker.artifactFailures.push('unknown-after')
+    await expect(publish(engine, store, sessionId, args)).rejects.toMatchObject({
+      code: 'network',
+    })
+    item = onlyItem(store)
+    const entry = item.outbox.find((record) => record.kind === 'artifact')
+    expect(entry?.state).toBe('unknown')
+    expect(entry?.target).toBe('issue:1')
+    expect(entry?.name).toBe('analysis.html')
+    expect(entry?.mediaType).toBe('text/html')
+    expect(entry?.marker).toBeDefined()
+    expect(tracker.artifacts.size).toBe(1)
+    const uploads = tracker.artifactCalls
+    await finishTurn(sessions, engine, sessionId)
+    expect(onlyItem(store).job).toBeUndefined()
+
+    const restored = new OpenspecIssuesEngine({
+      store,
+      adapters: new Map([['github', tracker]]),
+      bindings: [binding],
+      sessions,
+      coordinatorId: 'openspec-issues',
+    })
+    await restored.retry(itemKey(binding, 1))
+    item = onlyItem(store)
+    const adopted = item.outbox.find((record) => record.kind === 'artifact')
+    expect(adopted?.state).toBe('done')
+    expect(adopted?.remoteId).toBe('artifact-1')
+    expect(tracker.findArtifactCalls).toBeGreaterThan(0)
+    expect(tracker.artifactCalls).toBe(uploads)
+    expect(tracker.artifacts.size).toBe(1)
+    expect(item.attentionReason).toBeUndefined()
+  })
+
+  it('keeps an unknown artifact parked when provider lookup cannot find it after restart', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane({ artifacts: true })
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    const sessionId = item.sessionId
+    tracker.artifactFailures.push('unknown-after')
+    await expect(
+      publish(engine, store, sessionId, {
+        op: 'artifact',
+        name: 'analysis.html',
+        mediaType: 'text/html',
+        contentBase64: Buffer.from('<p>analysis</p>').toString('base64'),
+      }),
+    ).rejects.toMatchObject({ code: 'network' })
+    item = onlyItem(store)
+    const entry = item.outbox.find((record) => record.kind === 'artifact')
+    expect(entry?.marker).toBeDefined()
+    tracker.artifacts.delete(entry?.marker as string)
+    const uploads = tracker.artifactCalls
+    await finishTurn(sessions, engine, sessionId)
+
+    const restored = new OpenspecIssuesEngine({
+      store,
+      adapters: new Map([['github', tracker]]),
+      bindings: [binding],
+      sessions,
+      coordinatorId: 'openspec-issues',
+    })
+    await restored.retry(itemKey(binding, 1))
+    item = onlyItem(store)
+    const parked = item.outbox.find((record) => record.kind === 'artifact')
+    expect(parked?.state).toBe('parked')
+    expect(parked?.reason).toContain('artifact was not found')
+    expect(tracker.findArtifactCalls).toBeGreaterThan(0)
+    expect(tracker.artifactCalls).toBe(uploads)
+    expect(item.state).toBe('attention')
+    expect(item.attentionReason).toContain('publication outcome is unresolved')
   })
 })

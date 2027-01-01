@@ -10,7 +10,8 @@ export interface TimerApi {
 
 export interface ReconcilerOptions {
   readonly config: ResolvedConfig
-  readonly adapters: ReadonlyMap<ProviderKind, ProviderAdapter>
+  readonly adapters?: ReadonlyMap<ProviderKind, ProviderAdapter>
+  readonly bindingAdapters?: ReadonlyMap<string, ProviderAdapter>
   readonly engine: OpenspecIssuesEngine
   readonly store: StateStore
   readonly timers?: TimerApi
@@ -24,6 +25,7 @@ const ACTIVE_JOB_STATES = new Set(['queued', 'unknown', 'dispatching'])
 export class Reconciler {
   readonly #config: ResolvedConfig
   readonly #adapters: ReadonlyMap<ProviderKind, ProviderAdapter>
+  readonly #bindingAdapters: ReadonlyMap<string, ProviderAdapter>
   readonly #engine: OpenspecIssuesEngine
   readonly #store: StateStore
   readonly #timers: TimerApi
@@ -39,7 +41,8 @@ export class Reconciler {
 
   constructor(options: ReconcilerOptions) {
     this.#config = options.config
-    this.#adapters = options.adapters
+    this.#adapters = options.adapters ?? new Map()
+    this.#bindingAdapters = options.bindingAdapters ?? new Map()
     this.#engine = options.engine
     this.#store = options.store
     this.#timers = options.timers ?? {
@@ -147,7 +150,7 @@ export class Reconciler {
 
   async #scan(binding: BindingConfig, active: () => boolean): Promise<void> {
     if (!this.#checkActive(active)) return
-    const adapter = this.#adapters.get(binding.provider)
+    const adapter = this.#bindingAdapters.get(binding.id) ?? this.#adapters.get(binding.provider)
     if (adapter === undefined) throw new Error('openspec-issues: provider adapter is unavailable')
     const state = this.#store.read()
     const bindingState = state.bindings[binding.id] ?? {}

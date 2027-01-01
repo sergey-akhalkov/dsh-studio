@@ -170,6 +170,13 @@ export interface ProviderAdapter {
     bytes: Uint8Array,
     marker: string,
   ): Promise<RemoteRef>
+  findArtifact?(
+    binding: BindingConfig,
+    target: LabelTarget,
+    marker: string,
+    name: string,
+    mediaType: string,
+  ): Promise<RemoteRef | undefined>
 }
 
 const MARKER_PREFIX = '<!-- dsh-openspec-issues:'

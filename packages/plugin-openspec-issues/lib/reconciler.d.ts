@@ -8,7 +8,8 @@ export interface TimerApi {
 }
 export interface ReconcilerOptions {
     readonly config: ResolvedConfig;
-    readonly adapters: ReadonlyMap<ProviderKind, ProviderAdapter>;
+    readonly adapters?: ReadonlyMap<ProviderKind, ProviderAdapter>;
+    readonly bindingAdapters?: ReadonlyMap<string, ProviderAdapter>;
     readonly engine: OpenspecIssuesEngine;
     readonly store: StateStore;
     readonly timers?: TimerApi;

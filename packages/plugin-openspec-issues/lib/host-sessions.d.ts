@@ -2,7 +2,7 @@ import type { SessionDriver, SessionEvent, SessionPromptResult } from './session
 /** Native DSH session bridge; it does not introduce a second model runtime. */
 export declare class HostSessionDriver implements SessionDriver {
     #private;
-    constructor(get: (name: string) => unknown);
+    constructor(get: (name: string) => unknown, assertCurrent?: () => void);
     exists(sessionId: string): Promise<boolean>;
     ensure(input: {
         readonly workspaceId: string;

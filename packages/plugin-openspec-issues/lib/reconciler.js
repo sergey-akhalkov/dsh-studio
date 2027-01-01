@@ -2,6 +2,7 @@ const ACTIVE_JOB_STATES = new Set(['queued', 'unknown', 'dispatching']);
 export class Reconciler {
     #config;
     #adapters;
+    #bindingAdapters;
     #engine;
     #store;
     #timers;
@@ -16,7 +17,8 @@ export class Reconciler {
     #runToken = 0;
     constructor(options) {
         this.#config = options.config;
-        this.#adapters = options.adapters;
+        this.#adapters = options.adapters ?? new Map();
+        this.#bindingAdapters = options.bindingAdapters ?? new Map();
         this.#engine = options.engine;
         this.#store = options.store;
         this.#timers = options.timers ?? {
@@ -131,7 +133,7 @@ export class Reconciler {
     async #scan(binding, active) {
         if (!this.#checkActive(active))
             return;
-        const adapter = this.#adapters.get(binding.provider);
+        const adapter = this.#bindingAdapters.get(binding.id) ?? this.#adapters.get(binding.provider);
         if (adapter === undefined)
             throw new Error('openspec-issues: provider adapter is unavailable');
         const state = this.#store.read();
