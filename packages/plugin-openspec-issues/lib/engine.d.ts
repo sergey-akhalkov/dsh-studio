@@ -1,7 +1,7 @@
 import type { BindingConfig, ProviderKind } from './config.js';
 import { type IssueObservation, type ProviderAdapter, type PullObservation } from './provider-contract.js';
 import { type SessionDriver, type SessionEvent } from './sessions.js';
-import { StateStore } from './store.js';
+import type { StateStore } from './store.js';
 export declare class OrchestratorError extends Error {
     readonly code: string;
     constructor(code: string, message: string);

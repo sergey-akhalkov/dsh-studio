@@ -3,8 +3,7 @@ import { beginOutbox, finishOutbox } from './outbox.js';
 import { phasePrompt, summaryBody } from './phases.js';
 import { markerFor, ProviderError, } from './provider-contract.js';
 import { promptCompletion } from './sessions.js';
-import { StateStore } from './store.js';
-import { OWNED_LABELS, decideIntent, intentPhases, phasePr, prerequisitesMet, } from './workflow.js';
+import { decideIntent, intentPhases, OWNED_LABELS, phasePr, prerequisitesMet } from './workflow.js';
 import { ATTENTION_LABEL, DONE_LABEL, INTENT_LABELS, REVIEW_LABEL, } from './workflow-types.js';
 export class OrchestratorError extends Error {
     code;
@@ -76,7 +75,8 @@ export class OpenspecIssuesEngine {
         const intent = new Set(Object.values(INTENT_LABELS));
         const labels = observation.issue.labels;
         if (observation.labelEvents === undefined) {
-            return binding.maintainers.includes(observation.issue.author) && observation.issue.author !== actor
+            return binding.maintainers.includes(observation.issue.author) &&
+                observation.issue.author !== actor
                 ? labels.filter((label) => intent.has(label))
                 : [];
         }
@@ -88,9 +88,7 @@ export class OpenspecIssuesEngine {
         }
         return labels.filter((label) => {
             const event = latest.get(label);
-            return (event !== undefined &&
-                event.action === 'added' &&
-                binding.maintainers.includes(event.actor));
+            return (event !== undefined && event.action === 'added' && binding.maintainers.includes(event.actor));
         });
     }
     #item(key) {
@@ -202,7 +200,13 @@ export class OpenspecIssuesEngine {
         const existing = item.outbox.find((entry) => entry.id === id);
         if (existing?.state === 'done')
             return;
-        const record = { id, kind: 'label', state: 'pending', marker: markerFor(id), target: `${target.target}:${String(target.number)}` };
+        const record = {
+            id,
+            kind: 'label',
+            state: 'pending',
+            marker: markerFor(id),
+            target: `${target.target}:${String(target.number)}`,
+        };
         await this.#op(key, record, async () => {
             await adapter.setLabel(binding, target, label, present);
         });
@@ -585,9 +589,7 @@ export class OpenspecIssuesEngine {
             const job = item.job;
             if (job === undefined)
                 return;
-            const eventPage = events === undefined
-                ? await this.#sessions.events(sessionId, job.cursor ?? 0)
-                : events;
+            const eventPage = events === undefined ? await this.#sessions.events(sessionId, job.cursor ?? 0) : events;
             const completion = promptCompletion(eventPage, job.requestId, job.cursor ?? 0);
             if (!completion.completed) {
                 if (completion.found && job.state === 'dispatching') {
@@ -602,7 +604,8 @@ export class OpenspecIssuesEngine {
             this.#commit(key, (current) => {
                 current.lastCompletedJob = job.id;
                 current.job = undefined;
-                if (current.state === 'attention' && current.attentionReason?.startsWith('prompt delivery') === true) {
+                if (current.state === 'attention' &&
+                    current.attentionReason?.startsWith('prompt delivery') === true) {
                     current.state = 'working';
                     current.attentionReason = undefined;
                 }
@@ -621,7 +624,9 @@ export class OpenspecIssuesEngine {
         const state = this.#store.read();
         for (const item of Object.values(state.items)) {
             if (item.job !== undefined &&
-                (item.job.state === 'queued' || item.job.state === 'unknown' || item.job.state === 'dispatching')) {
+                (item.job.state === 'queued' ||
+                    item.job.state === 'unknown' ||
+                    item.job.state === 'dispatching')) {
                 await this.syncSession(item.sessionId);
             }
         }
@@ -665,7 +670,12 @@ export class OpenspecIssuesEngine {
             if (body.trim() === '')
                 throw new OrchestratorError('invalid-request', 'summary body is required');
             const marker = markerFor(`item:${item.workItemId}`);
-            await adapter.upsertComment(binding, { target: 'issue', number: item.issueNumber, body, marker });
+            await adapter.upsertComment(binding, {
+                target: 'issue',
+                number: item.issueNumber,
+                body,
+                marker,
+            });
             return { ok: true, op };
         }
         if (op === 'answer') {
@@ -691,7 +701,12 @@ export class OpenspecIssuesEngine {
                 throw new OrchestratorError('question-pending', 'an owner question is already open');
             const questionId = `question:${item.workItemId}:${operationId}`;
             const marker = markerFor(questionId);
-            const ref = await adapter.upsertComment(binding, { target: 'issue', number: item.issueNumber, body: question, marker });
+            const ref = await adapter.upsertComment(binding, {
+                target: 'issue',
+                number: item.issueNumber,
+                body: question,
+                marker,
+            });
             this.#commit(key, (current) => {
                 current.pendingQuestion = {
                     id: questionId,
@@ -781,7 +796,9 @@ export class OpenspecIssuesEngine {
             return { ok: true, op, state: 'review' };
         }
         if (op === 'park') {
-            const reason = typeof input.reason === 'string' && input.reason.trim() !== '' ? input.reason.trim() : 'owner attention required';
+            const reason = typeof input.reason === 'string' && input.reason.trim() !== ''
+                ? input.reason.trim()
+                : 'owner attention required';
             this.#commit(key, (current) => {
                 current.state = 'attention';
                 current.attentionReason = reason.slice(0, 300);
@@ -809,7 +826,12 @@ export class OpenspecIssuesEngine {
         if (item.sessionConfirmed !== true)
             throw new OrchestratorError('session-not-confirmed', 'retry cannot create a session');
         this.#commit(itemKeyValue, (current) => {
-            current.state = current.phase === undefined ? 'idle' : current.state === 'attention' ? 'working' : current.state;
+            current.state =
+                current.phase === undefined
+                    ? 'idle'
+                    : current.state === 'attention'
+                        ? 'working'
+                        : current.state;
             current.attentionReason = undefined;
             if (current.phase !== undefined) {
                 current.pending = {
@@ -831,7 +853,9 @@ export class OpenspecIssuesEngine {
                 counts.waiting += 1;
             else if (item.state === 'done')
                 counts.done += 1;
-            else if (item.job?.state === 'queued' || item.job?.state === 'dispatching' || item.job?.state === 'unknown')
+            else if (item.job?.state === 'queued' ||
+                item.job?.state === 'dispatching' ||
+                item.job?.state === 'unknown')
                 counts.running += 1;
             else if (item.pending !== undefined || item.state === 'working')
                 counts.queued += 1;
@@ -850,7 +874,12 @@ export class OpenspecIssuesEngine {
                 phase: item.phase ?? null,
                 state: item.state,
                 sessionId: item.sessionId,
-                prs: item.prs.map((pr) => ({ phase: pr.phase, iteration: pr.iteration, url: pr.url, state: pr.state })),
+                prs: item.prs.map((pr) => ({
+                    phase: pr.phase,
+                    iteration: pr.iteration,
+                    url: pr.url,
+                    state: pr.state,
+                })),
                 attentionReason: item.attentionReason ?? null,
             })),
         };

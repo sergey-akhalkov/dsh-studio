@@ -76,7 +76,8 @@ export class Reconciler {
                 if (again)
                     this.#schedule(binding, 0);
                 else
-                    this.#schedule(binding, this.#config.scanIntervalSeconds * 1000 + this.#jitter(this.#config.scanIntervalSeconds * 1000));
+                    this.#schedule(binding, this.#config.scanIntervalSeconds * 1000 +
+                        this.#jitter(this.#config.scanIntervalSeconds * 1000));
             }
         }
     }
@@ -128,13 +129,19 @@ export class Reconciler {
             });
         }
         catch (error) {
-            const retryAfter = error instanceof Error && 'retryAfterMs' in error ? Number(error.retryAfterMs) : NaN;
+            const retryAfter = error instanceof Error && 'retryAfterMs' in error
+                ? Number(error.retryAfterMs)
+                : NaN;
             const attempts = (bindingState.backoffMs ?? 1000) * 2;
-            const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : Math.min(attempts, 15 * 60 * 1000);
+            const delay = Number.isFinite(retryAfter) && retryAfter > 0
+                ? retryAfter
+                : Math.min(attempts, 15 * 60 * 1000);
             this.#store.update((draft) => {
                 draft.bindings[binding.id] = {
                     ...draft.bindings[binding.id],
-                    ...(draft.bindings[binding.id]?.cursor === undefined ? {} : { cursor: draft.bindings[binding.id]?.cursor }),
+                    ...(draft.bindings[binding.id]?.cursor === undefined
+                        ? {}
+                        : { cursor: draft.bindings[binding.id]?.cursor }),
                     backoffMs: delay,
                     backoffUntil: new Date(this.#now() + delay).toISOString(),
                     lastError: error instanceof Error ? error.message.slice(0, 200) : 'provider scan failed',
