@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-hindsight",
-  "version": "11.1.0-rc.11",
+  "version": "11.1.0-rc.12",
   "description": "Hindsight long-term memory: the official native DSH plugin behind a private managed runtime and loopback gateway",
   "license": "MIT",
   "icon": "./icon.svg",

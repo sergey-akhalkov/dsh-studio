@@ -1,0 +1,483 @@
+scripts\test\release-workflow.test.ts:76:17 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    74 │     expect(runOf('gate', 'git fetch --tags')).not.toBe('')
+    75 │     expect(jobs.gate?.outputs).toMatchObject({
+  > 76 │       version: '${{ steps.check.outputs.version }}',
+       │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    77 │       channel: '${{ steps.check.outputs.channel }}',
+    78 │       publish: '${{ steps.check.outputs.publish }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:77:17 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    75 │     expect(jobs.gate?.outputs).toMatchObject({
+    76 │       version: '${{ steps.check.outputs.version }}',
+  > 77 │       channel: '${{ steps.check.outputs.channel }}',
+       │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    78 │       publish: '${{ steps.check.outputs.publish }}',
+    79 │       automated: '${{ steps.check.outputs.automated }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:78:17 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    76 │       version: '${{ steps.check.outputs.version }}',
+    77 │       channel: '${{ steps.check.outputs.channel }}',
+  > 78 │       publish: '${{ steps.check.outputs.publish }}',
+       │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    79 │       automated: '${{ steps.check.outputs.automated }}',
+    80 │       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:79:19 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    77 │       channel: '${{ steps.check.outputs.channel }}',
+    78 │       publish: '${{ steps.check.outputs.publish }}',
+  > 79 │       automated: '${{ steps.check.outputs.automated }}',
+       │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    80 │       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+    81 │       release_head: '${{ steps.check.outputs.release_head }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:80:22 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    78 │       publish: '${{ steps.check.outputs.publish }}',
+    79 │       automated: '${{ steps.check.outputs.automated }}',
+  > 80 │       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+       │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    81 │       release_head: '${{ steps.check.outputs.release_head }}',
+    82 │       release_sha: '${{ steps.check.outputs.release_sha }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:81:22 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    79 │       automated: '${{ steps.check.outputs.automated }}',
+    80 │       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+  > 81 │       release_head: '${{ steps.check.outputs.release_head }}',
+       │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    82 │       release_sha: '${{ steps.check.outputs.release_sha }}',
+    83 │       resume_stage: '${{ steps.check.outputs.resume_stage }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:82:21 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    80 │       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+    81 │       release_head: '${{ steps.check.outputs.release_head }}',
+  > 82 │       release_sha: '${{ steps.check.outputs.release_sha }}',
+       │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    83 │       resume_stage: '${{ steps.check.outputs.resume_stage }}',
+    84 │       closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:83:22 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    81 │       release_head: '${{ steps.check.outputs.release_head }}',
+    82 │       release_sha: '${{ steps.check.outputs.release_sha }}',
+  > 83 │       resume_stage: '${{ steps.check.outputs.resume_stage }}',
+       │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    84 │       closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
+    85 │     })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:84:28 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    82 │       release_sha: '${{ steps.check.outputs.release_sha }}',
+    83 │       resume_stage: '${{ steps.check.outputs.resume_stage }}',
+  > 84 │       closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
+       │                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    85 │     })
+    86 │   })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:110:50 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    108 │     const run = runOf('release', 'gh release create')
+    109 │     expect(run).toContain('AUTOMATED')
+  > 110 │     expect(run).toContain('NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"')
+        │                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    111 │     expect(run).toContain('if [ ! -s "$NOTES" ]')
+    112 │     expect(run).toContain('--prerelease')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:117:79 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    115 │     expect(run).not.toContain('CHANNEL" = "stable" ]')
+    116 │     expect(run).toContain(
+  > 117 │       'gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA" ${PRERELEASE:-}',
+        │                                                                               ^^^^^^^^^^^^^^^
+    118 │     )
+    119 │     expect(run).toContain(
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:120:74 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    118 │     )
+    119 │     expect(run).toContain(
+  > 120 │       'gh release create "$TAG" --generate-notes --target "$RELEASE_SHA" ${PRERELEASE:-}',
+        │                                                                          ^^^^^^^^^^^^^^^
+    121 │     )
+    122 │     expect(
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:125:38 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    123 │       jobs.release?.steps?.some(
+    124 │         (step) =>
+  > 125 │           step.env?.RELEASE_SHA === '${{ needs.gate.outputs.release_sha }}' &&
+        │                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    126 │           step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}' &&
+    127 │           step.env?.CHANNEL === '${{ needs.gate.outputs.channel }}' &&
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:126:36 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    124 │         (step) =>
+    125 │           step.env?.RELEASE_SHA === '${{ needs.gate.outputs.release_sha }}' &&
+  > 126 │           step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}' &&
+        │                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    127 │           step.env?.CHANNEL === '${{ needs.gate.outputs.channel }}' &&
+    128 │           step.env?.GITHUB_SHA === undefined,
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:127:34 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    125 │           step.env?.RELEASE_SHA === '${{ needs.gate.outputs.release_sha }}' &&
+    126 │           step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}' &&
+  > 127 │           step.env?.CHANNEL === '${{ needs.gate.outputs.channel }}' &&
+        │                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    128 │           step.env?.GITHUB_SHA === undefined,
+    129 │       ),
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:154:41 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    152 │     for (const job of ['publish', 'release', 'close-issues']) {
+    153 │       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
+  > 154 │       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
+        │                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    155 │     }
+    156 │   })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:160:8 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    158 │   it('checks out the same dispatch SHA for prepare, validate, and gate and binds later jobs to the verified SHA', () => {
+    159 │     const resolved =
+  > 160 │       "${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}"
+        │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    161 │     for (const job of ['prepare', 'validate', 'gate']) {
+    162 │       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:167:41 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    165 │     for (const job of ['publish', 'release', 'close-issues']) {
+    166 │       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
+  > 167 │       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
+        │                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    168 │     }
+    169 │     const prepareCheckout = jobs.prepare?.steps?.find((step) => step.uses === 'actions/checkout@v7')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:238:101 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    236 │     expect(run.indexOf('elif [ "$TAG" = "v2.0.0" ]')).toBeGreaterThan(guard)
+    237 │     expect(run).toContain(
+  > 238 │       'gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA" ${PRERELEASE:-}',
+        │                                                                                                     ^^^^^^^^^^^^^^^
+    239 │     )
+    240 │     expect(run).toContain(
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:241:74 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    239 │     )
+    240 │     expect(run).toContain(
+  > 241 │       'gh release create "$TAG" --generate-notes --target "$RELEASE_SHA" ${PRERELEASE:-}',
+        │                                                                          ^^^^^^^^^^^^^^^
+    242 │     )
+    243 │     expect(run).not.toContain('--target "$GITHUB_SHA"')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:266:41 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    264 │       (step) => step.name === 'Close the issues the release fixes',
+    265 │     )
+  > 266 │     expect(close?.env?.AUTOMATED).toBe('${{ needs.gate.outputs.automated }}')
+        │                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    267 │     expect(close?.env?.BASELINE_TAG).toBe('${{ needs.gate.outputs.baseline_tag }}')
+    268 │     expect(close?.env?.RELEASE_HEAD).toBe('${{ needs.gate.outputs.release_head }}')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:267:44 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    265 │     )
+    266 │     expect(close?.env?.AUTOMATED).toBe('${{ needs.gate.outputs.automated }}')
+  > 267 │     expect(close?.env?.BASELINE_TAG).toBe('${{ needs.gate.outputs.baseline_tag }}')
+        │                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    268 │     expect(close?.env?.RELEASE_HEAD).toBe('${{ needs.gate.outputs.release_head }}')
+    269 │     const run = runOf('close-issues', 'close-issues.ts')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:268:44 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    266 │     expect(close?.env?.AUTOMATED).toBe('${{ needs.gate.outputs.automated }}')
+    267 │     expect(close?.env?.BASELINE_TAG).toBe('${{ needs.gate.outputs.baseline_tag }}')
+  > 268 │     expect(close?.env?.RELEASE_HEAD).toBe('${{ needs.gate.outputs.release_head }}')
+        │                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    269 │     const run = runOf('close-issues', 'close-issues.ts')
+    270 │     expect(run).toContain(
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:283:57 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    281 │     expect(automatedBranch).toContain('--from "$BASELINE_TAG" --to "$RELEASE_HEAD"')
+    282 │     const manualBranch = run.slice(run.indexOf('else'))
+  > 283 │     expect(manualBranch).toContain('--apply --version "v${{ needs.gate.outputs.version }}"')
+        │                                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    284 │     expect(manualBranch).not.toContain('--from')
+    285 │     expect(manualBranch).not.toContain('--to')
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:305:20 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    303 │     ] as const) {
+    304 │       expect(step?.env).toMatchObject({
+  > 305 │         GH_TOKEN: '${{ github.token }}',
+        │                    ^^^^^^^^^^^^^^^^^^
+    306 │         GH_REPO: '${{ github.repository }}',
+    307 │       })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:306:19 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    304 │       expect(step?.env).toMatchObject({
+    305 │         GH_TOKEN: '${{ github.token }}',
+  > 306 │         GH_REPO: '${{ github.repository }}',
+        │                   ^^^^^^^^^^^^^^^^^^^^^^^
+    307 │       })
+    308 │       expect(step?.run).toContain(
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:327:53 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    325 │   it('classifies the validation mode before resolving the DSH matrix and skips the whole validate job', () => {
+    326 │     const prepare = jobs.prepare
+  > 327 │     expect(prepare?.outputs?.validation_mode).toBe('${{ steps.policy.outputs.validation_mode }}')
+        │                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    328 │     expect(prepare?.outputs?.versions).toBe('${{ steps.read.outputs.versions }}')
+    329 │     const policyIndex = prepare?.steps?.findIndex((step) => step.id === 'policy') ?? -1
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:328:46 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    326 │     const prepare = jobs.prepare
+    327 │     expect(prepare?.outputs?.validation_mode).toBe('${{ steps.policy.outputs.validation_mode }}')
+  > 328 │     expect(prepare?.outputs?.versions).toBe('${{ steps.read.outputs.versions }}')
+        │                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    329 │     const policyIndex = prepare?.steps?.findIndex((step) => step.id === 'policy') ?? -1
+    330 │     const readIndex = prepare?.steps?.findIndex((step) => step.id === 'read') ?? -1
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:340:20 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    338 │     expect(policy?.run).toContain('>> "$GITHUB_OUTPUT"')
+    339 │     expect(policy?.env).toMatchObject({
+  > 340 │       EVENT_NAME: '${{ github.event_name }}',
+        │                    ^^^^^^^^^^^^^^^^^^^^^^^
+    341 │       REF_NAME: '${{ github.ref }}',
+    342 │       RESUME_SHA: '${{ inputs.resume_sha }}',
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:341:18 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    339 │     expect(policy?.env).toMatchObject({
+    340 │       EVENT_NAME: '${{ github.event_name }}',
+  > 341 │       REF_NAME: '${{ github.ref }}',
+        │                  ^^^^^^^^^^^^^^^^
+    342 │       RESUME_SHA: '${{ inputs.resume_sha }}',
+    343 │     })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:342:20 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    340 │       EVENT_NAME: '${{ github.event_name }}',
+    341 │       REF_NAME: '${{ github.ref }}',
+  > 342 │       RESUME_SHA: '${{ inputs.resume_sha }}',
+        │                    ^^^^^^^^^^^^^^^^^^^^^^^
+    343 │     })
+    344 │     const matrix = prepare?.steps?.[readIndex]
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:405:40 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    403 │     expect(runOf('gate', 'release-recover.ts')).not.toBe('')
+    404 │     const check = jobs.gate?.steps?.find((step) => step.id === 'check')
+  > 405 │     expect(check?.env?.GH_TOKEN).toBe('${{ github.token }}')
+        │                                        ^^^^^^^^^^^^^^^^^^
+    406 │     expect(check?.env?.GH_REPO).toBe('${{ github.repository }}')
+    407 │   })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts:406:39 lint/suspicious/noTemplateCurlyInString ━━━━━━━━━━━━━━━
+
+  ! Unexpected template string placeholder.
+  
+    404 │     const check = jobs.gate?.steps?.find((step) => step.id === 'check')
+    405 │     expect(check?.env?.GH_TOKEN).toBe('${{ github.token }}')
+  > 406 │     expect(check?.env?.GH_REPO).toBe('${{ github.repository }}')
+        │                                       ^^^^^^^^^^^^^^^^^^^^^^^
+    407 │   })
+    408 │ })
+  
+  i Turn the string into a template string.
+  
+
+scripts\test\release-workflow.test.ts format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Formatter would have printed the following content:
+  
+     34  34 │   const runOf = (job: string, pattern: string): string =>
+     35  35 │     jobs[job]?.steps?.find((step) => step.run?.includes(pattern))?.run ?? ''
+     36     │ - const·normalized·=·(value:·string·|·undefined):·string·=>
+     37     │ - ··(value·??·'').replace(/\s+/gu,·'·').trim()
+         36 │ + const·normalized·=·(value:·string·|·undefined):·string·=>·(value·??·'').replace(/\s+/gu,·'·').trim()
+     38  37 │   const publishIf =
+     39  38 │     "always() && !cancelled() && needs.gate.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) ) && needs.gate.outputs.publish == 'true'"
+  
+
+Checked 1 file in 10ms. No fixes applied.
+Found 1 error.
+Found 33 warnings.
+check ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
+  
+
