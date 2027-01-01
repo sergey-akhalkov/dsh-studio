@@ -248,7 +248,7 @@ describe('openspec issues local coordinator ownership', () => {
     recoveredLock.release()
   })
 
-  it('preserves the old epoch and removes the new lock when writing the epoch fails', async () => {
+  it('preserves the old epoch and keeps the higher lock as a high-water mark when epoch writing fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
     writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":5}\n', 'utf8')
     await expect(
@@ -261,11 +261,49 @@ describe('openspec issues local coordinator ownership', () => {
       }),
     ).rejects.toThrow(/rename failed/)
     expect(readFileSync(join(dir, 'owner.epoch.json'), 'utf8')).toBe('{"epoch":5}\n')
-    expect(existsSync(join(dir, 'owner.lock'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(dir, 'owner.lock'), 'utf8'))).toMatchObject({ epoch: 6 })
     expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([])
     const lease = await acquireOwner(dir, { ownerId: 'owner' })
-    expect(lease.epoch).toBe(6)
+    expect(lease.epoch).toBe(7)
     lease.release()
+  })
+
+  it('preserves a lock epoch higher than the epoch file across an epoch-write failure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    writeFileSync(
+      join(dir, 'owner.lock'),
+      JSON.stringify({ ownerId: 'old', pid: 1, epoch: 9, acquiredAt: '2027-01-01T00:00:00.000Z' }),
+      'utf8',
+    )
+    writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":5}\n', 'utf8')
+    await expect(
+      acquireOwner(dir, {
+        ownerId: 'owner',
+        renameSync: (from, to) => {
+          if (to.endsWith('owner.epoch.json')) throw new Error('rename failed')
+          renameSync(from, to)
+        },
+      }),
+    ).rejects.toThrow(/rename failed/)
+    const lease = await acquireOwner(dir, { ownerId: 'owner' })
+    expect(lease.epoch).toBe(11)
+    lease.release()
+  })
+
+  it('rejects unsafe integer epochs and refuses to increment an exhausted epoch', async () => {
+    const unsafe = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    writeFileSync(join(unsafe, 'owner.epoch.json'), '{"epoch":9007199254740992}\n', 'utf8')
+    await expect(acquireOwner(unsafe, { ownerId: 'owner' })).rejects.toThrow(/epoch/i)
+    expect(existsSync(join(unsafe, 'owner.lock'))).toBe(false)
+
+    const exhausted = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    writeFileSync(
+      join(exhausted, 'owner.epoch.json'),
+      '{"epoch":9007199254740991}\n',
+      'utf8',
+    )
+    await expect(acquireOwner(exhausted, { ownerId: 'owner' })).rejects.toThrow(/epoch/i)
+    expect(existsSync(join(exhausted, 'owner.lock'))).toBe(false)
   })
 
   it('releases the lease when the owning child process is killed', async () => {

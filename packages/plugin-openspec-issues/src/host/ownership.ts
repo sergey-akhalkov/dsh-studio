@@ -57,9 +57,9 @@ function readLock(lockPath: string): LockRecord | undefined {
       typeof value.ownerId !== 'string' ||
       value.ownerId === '' ||
       typeof value.pid !== 'number' ||
-      !Number.isInteger(value.pid) ||
+      !Number.isSafeInteger(value.pid) ||
       typeof value.epoch !== 'number' ||
-      !Number.isInteger(value.epoch) ||
+      !Number.isSafeInteger(value.epoch) ||
       value.epoch < 0
     ) {
       throw new Error('invalid')
@@ -94,7 +94,7 @@ function readEpoch(epochPath: string): number {
   }
   const epoch =
     typeof value === 'object' && value !== null ? (value as { epoch?: unknown }).epoch : undefined
-  if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0) {
+  if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) {
     throw new OwnershipError('invalid-epoch', 'openspec-issues: owner epoch is invalid')
   }
   return epoch
@@ -185,22 +185,16 @@ export async function acquireOwner(
   try {
     const existing = readLock(lockPath)
     const persisted = readEpoch(epochPath)
-    epoch = Math.max(persisted, existing?.epoch ?? 0) + 1
+    const highest = Math.max(persisted, existing?.epoch ?? 0)
+    if (!Number.isSafeInteger(highest) || highest >= Number.MAX_SAFE_INTEGER) {
+      throw new OwnershipError('invalid-epoch', 'openspec-issues: owner epoch is exhausted')
+    }
+    epoch = highest + 1
     const lock: LockRecord = { ownerId, pid, epoch, acquiredAt: now() }
     writeJsonAtomic(canonical, lockPath, lock, rename)
-    try {
-      writeJsonAtomic(canonical, epochPath, { epoch }, rename)
-    } catch (error) {
-      try {
-        const current = readLock(lockPath)
-        if (current?.ownerId === ownerId && current.pid === pid && current.epoch === epoch) {
-          unlinkSync(lockPath)
-        }
-      } catch {
-        // Preserve the epoch write failure; the kernel lease still fences this attempt.
-      }
-      throw error
-    }
+    // Keep the new advisory lock on epoch-write failure so its higher epoch
+    // remains the durable high-water mark for the next acquisition.
+    writeJsonAtomic(canonical, epochPath, { epoch }, rename)
   } catch (error) {
     if (listener.listening) listener.close()
     throw error
