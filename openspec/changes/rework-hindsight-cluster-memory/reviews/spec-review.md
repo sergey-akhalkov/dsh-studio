@@ -2,11 +2,11 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: FINDINGS (independent Codex audit); round 14 PASS is historical
+- **Verdict**: FINDINGS (Codex round 2); round 14 PASS is historical
 - **Reviewer**: Codex (`subagent_codex`, latest audit); earlier rounds `spec-reviewer-r14`, `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: `spec-reviewer-codex-hindsight` (latest audit)
-- **Latest verdict**: FINDINGS — both documentation/scope findings repaired in the working tree; fresh Codex re-review pending
-- **Reviewed commit**: `700bc9ee5` (independent Codex audit)
+- **Session**: `spec-reviewer-codex-r2` (latest audit)
+- **Latest verdict**: FINDINGS (round 2) — round 2 residual documentation statuses repaired in the working tree; fresh Codex round 3 re-review pending
+- **Reviewed commit**: `937eb0eee` (Codex round 2 audit)
 - **Current status**: Independent Codex audit at `700bc9ee5` returned FINDINGS: (1) design.md required live acceptance on single-, two- and three-PC setups while tasks/acceptance scope is standalone plus two-PC live with 3+ automated; (2) stale status text in spec-review.md and conformance.md still called tasks 5.5–5.8/PR/GIF pending. Both are repaired: design.md now scopes live acceptance to standalone + two-PC and automated 3+ voter tests; delivery statuses now reflect complete tasks 5.5–5.8 with PR #144 open/mergeable and GIF attached. Fresh Codex re-review pending.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
@@ -159,3 +159,14 @@ Findings at audit time:
 2. **P2 — stale delivery statuses**: `reviews/spec-review.md` and `reviews/conformance.md` still described tasks 5.5–5.8 as open and PR/GIF attachment as pending, contradicting ticked tasks and conformance rows. Repaired: tasks 5.5–5.8 are complete; PR [#144](https://github.com/sergey-akhalkov/dsh-studio/pull/144) is open and mergeable with the GIF uploaded via `user-attachments`; integration review round 3 PASS at `2ed3f6312` is recorded.
 
 Confirmed by the audit: owner-approved presentation deviations and round 13 requirements are compatible with the delta specs; acceptance report is 30 passed / 0 failed / 0 blocked at `5089e6e47` (no new run at HEAD was claimed). This was a plan/evidence-record audit, not an implementation review; files were not modified and no tests/build were run by the reviewer.
+
+## Codex (subagent_codex), round 2 — 2027-01-02
+
+- Reviewer/session: Codex (subagent_codex), round 2.
+- Audited commit: `937eb0eeedc10e206808015df8cef502f5fa1331`.
+- Verdict: **FINDINGS**.
+- Scope: plan and evidence-record consistency; no implementation review.
+
+Previous finding 1 is closed: design.md now scopes live owner acceptance to standalone + real two-PC failover, with three-plus voter policies covered by automated tests, consistent with tasks.md and the passing acceptance report.
+
+Finding 2 was not fully closed: conformance.md still stated tasks 5.5–5.8 remain open, one row stated both passed and blocked for live webhook/sanitizer/restore checks, and one historical clause denied visual/interaction PASS. These three residual statuses were repaired after the audit. Acceptance remains PASS 30/30 at `5089e6e47`; no new run at HEAD was claimed. Files were not modified and no tests/build were run by Codex; fresh round 3 re-review pending.
