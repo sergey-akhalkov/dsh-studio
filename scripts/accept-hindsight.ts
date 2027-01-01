@@ -1387,6 +1387,8 @@ function openOwnerCeremonyPage(url: string, prompt: string): void {
           `--user-data-dir=${ownerBrowserProfile}`,
           '--no-first-run',
           '--no-default-browser-check',
+          '--disable-sync',
+          '--disable-features=msImplicitSignin,msEdgeSignInEnforcement',
           '--new-window',
           url,
         ],
