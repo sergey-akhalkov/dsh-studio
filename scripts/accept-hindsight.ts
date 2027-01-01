@@ -3098,7 +3098,11 @@ async function runClusterPipeline(
     const opsBytes = entries.get('data/async_operations.json')
     const opsText = opsBytes === undefined ? '' : new TextDecoder().decode(opsBytes)
     const ops = parseRecordArray(opsBytes)
-    const liveOps = ops.filter((row) => row.status === 'pending' || row.status === 'processing')
+    const liveOps = ops.filter(
+      (row) =>
+        (row.status === 'pending' || row.status === 'processing') &&
+        !(row.operation_type === 'export_bank' && row.operation_id === exported.operationId),
+    )
     if (liveOps.length > 0) {
       throw new Error(
         `restore ${label} restored ${String(liveOps.length)} live Hindsight operation rows`,
