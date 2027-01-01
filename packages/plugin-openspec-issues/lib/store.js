@@ -102,6 +102,7 @@ function validateOutbox(value, label) {
         'remoteId',
         'url',
         'payloadDigest',
+        'publishedAt',
         'attempts',
         'reason',
     ], label);
@@ -113,12 +114,31 @@ function validateOutbox(value, label) {
     optionalInteger(record, 'attempts', label);
     if (record.phase !== undefined)
         phaseOf(record.phase, `${label}.phase`);
-    for (const key of ['target', 'name', 'mediaType', 'remoteId', 'url', 'payloadDigest', 'reason'])
+    for (const key of [
+        'target',
+        'name',
+        'mediaType',
+        'remoteId',
+        'url',
+        'payloadDigest',
+        'publishedAt',
+        'reason',
+    ])
         optionalString(record, key, label);
 }
 function validatePr(value, label) {
     const record = object(value, label);
-    onlyKeys(record, ['phase', 'iteration', 'number', 'url', 'headBranch', 'targetBranch', 'state', 'mergeCommit'], label);
+    onlyKeys(record, [
+        'phase',
+        'iteration',
+        'number',
+        'url',
+        'headBranch',
+        'targetBranch',
+        'state',
+        'mergeCommit',
+        'mergeConfirmed',
+    ], label);
     phaseOf(record.phase, `${label}.phase`);
     nonNegativeInteger(record, 'iteration', label);
     nonNegativeInteger(record, 'number', label);
@@ -127,6 +147,9 @@ function validatePr(value, label) {
     requiredString(record, 'targetBranch', label);
     oneOf(record.state, PR_STATES, `${label}.state`);
     optionalString(record, 'mergeCommit', label);
+    if (record.mergeConfirmed !== undefined && typeof record.mergeConfirmed !== 'boolean') {
+        invalid(`${label}.mergeConfirmed`);
+    }
 }
 function validateQuestion(value, label) {
     const record = object(value, label);
@@ -217,6 +240,7 @@ function validateItem(value, label) {
         'prs',
         'outbox',
         'pendingQuestion',
+        'answeredQuestionId',
         'reviewed',
         'publicationEvidence',
         'job',
@@ -244,7 +268,7 @@ function validateItem(value, label) {
     if (record.intent !== undefined)
         phaseOf(record.intent, `${label}.intent`);
     oneOf(record.state, ITEM_STATES, `${label}.state`);
-    for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
+    for (const key of ['changeName', 'lastCompletedJob', 'attentionReason', 'answeredQuestionId'])
         optionalString(record, key, label);
     if (record.managedLabels !== undefined) {
         if (!Array.isArray(record.managedLabels) ||

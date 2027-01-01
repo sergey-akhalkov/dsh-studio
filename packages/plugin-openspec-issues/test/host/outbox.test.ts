@@ -162,6 +162,63 @@ describe('durable publication outbox', () => {
     expect(sessions.prompts).toHaveLength(1)
   })
 
+  it('recovers a pending question from a completed question outbox after an interrupted publication', async () => {
+    const { store, tracker, sessions, engine, binding } = setupLane()
+    tracker.addIssue(1, ['openspec-explore'])
+    await observe(engine, tracker, binding)
+    let item = onlyItem(store)
+    const sessionId = item.sessionId
+    const questionId = `question:${item.workItemId}:q-crash`
+    await publish(engine, store, sessionId, {
+      op: 'ask',
+      question: 'Which scope?',
+      operationId: 'q-crash',
+    })
+    item = onlyItem(store)
+    expect(item.pendingQuestion?.id).toBe(questionId)
+    expect(item.state).toBe('waiting-owner')
+    await finishTurn(sessions, engine, sessionId)
+    expect(onlyItem(store).job).toBeUndefined()
+
+    store.update((draft) => {
+      const current = draft.items[itemKey(binding, 1)]
+      if (current === undefined) return
+      current.pendingQuestion = undefined
+      current.state = 'working'
+    })
+    const restored = new OpenspecIssuesEngine({
+      store,
+      adapters: new Map([['github', tracker]]),
+      bindings: [binding],
+      sessions,
+      coordinatorId: 'openspec-issues',
+    })
+    await observe(restored, tracker, binding)
+    item = onlyItem(store)
+    expect(item.pendingQuestion?.id).toBe(questionId)
+    expect(item.pendingQuestion?.commentId).toBeDefined()
+    expect(item.state).toBe('waiting-owner')
+    expect(tracker.createdComments).toBe(2)
+    expect(sessions.prompts).toHaveLength(1)
+
+    const answer = tracker.addComment(1, 'owner', 'Issue scope only')
+    await observe(restored, tracker, binding)
+    item = onlyItem(store)
+    expect(item.pendingQuestion).toBeUndefined()
+    expect(item.processedRevisions[answer.id]).toBe(answer.revision)
+    expect(item.pending).toBeUndefined()
+    expect(item.job?.phase).toBe('explore')
+    expect(tracker.createdComments).toBe(2)
+    expect(sessions.prompts).toHaveLength(2)
+
+    await observe(restored, tracker, binding)
+    item = onlyItem(store)
+    expect(item.pendingQuestion).toBeUndefined()
+    expect(item.pending).toBeUndefined()
+    expect(tracker.createdComments).toBe(2)
+    expect(sessions.prompts).toHaveLength(2)
+  })
+
   it('publishes artifacts through the outbox and adopts an unknown upload on retry', async () => {
     const { store, tracker, sessions, engine, binding } = setupLane({ artifacts: true })
     tracker.addIssue(1, ['openspec-explore'])

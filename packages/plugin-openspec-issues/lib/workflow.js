@@ -45,17 +45,24 @@ export function phasePr(item, phase, iteration) {
 }
 export function isCurrentPlanMerged(item, targetBranch) {
     const pr = phasePr(item, 'propose', item.planIteration);
-    return (pr !== undefined &&
-        pr.state === 'merged' &&
-        pr.targetBranch === targetBranch &&
-        pr.mergeCommit !== undefined);
+    return confirmedMerge(pr, targetBranch);
 }
 export function isImplementationMerged(item, targetBranch) {
     const pr = phasePr(item, 'apply', 1);
+    return confirmedMerge(pr, targetBranch);
+}
+function confirmedMerge(pr, targetBranch) {
     return (pr !== undefined &&
         pr.state === 'merged' &&
+        pr.mergeConfirmed === true &&
         pr.targetBranch === targetBranch &&
         pr.mergeCommit !== undefined);
+}
+export function isCurrentPhaseMergeConfirmed(item, targetBranch) {
+    if (item.phase === undefined)
+        return false;
+    const iteration = item.phase === 'propose' ? Math.max(1, item.planIteration) : 1;
+    return confirmedMerge(phasePr(item, item.phase, iteration), targetBranch);
 }
 export function prerequisitesMet(phase, item, targetBranch) {
     if (phase === 'apply')

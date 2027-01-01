@@ -31,6 +31,7 @@ export interface OutboxRecord {
   remoteId?: string
   url?: string
   payloadDigest?: string
+  publishedAt?: string
   attempts?: number
   reason?: string
 }
@@ -44,6 +45,7 @@ export interface PhasePr {
   targetBranch: string
   state: 'open' | 'closed' | 'merged'
   mergeCommit?: string
+  mergeConfirmed?: boolean
 }
 
 export interface PendingQuestion {
@@ -104,6 +106,7 @@ export interface WorkItemRecord {
   prs: PhasePr[]
   outbox: OutboxRecord[]
   pendingQuestion?: PendingQuestion
+  answeredQuestionId?: string
   reviewed?: boolean
   publicationEvidence?: PublicationEvidence
   job?: JobRecord
@@ -234,6 +237,7 @@ function validateOutbox(value: unknown, label: string): void {
       'remoteId',
       'url',
       'payloadDigest',
+      'publishedAt',
       'attempts',
       'reason',
     ],
@@ -246,7 +250,16 @@ function validateOutbox(value: unknown, label: string): void {
   optionalInteger(record, 'generation', label)
   optionalInteger(record, 'attempts', label)
   if (record.phase !== undefined) phaseOf(record.phase, `${label}.phase`)
-  for (const key of ['target', 'name', 'mediaType', 'remoteId', 'url', 'payloadDigest', 'reason'])
+  for (const key of [
+    'target',
+    'name',
+    'mediaType',
+    'remoteId',
+    'url',
+    'payloadDigest',
+    'publishedAt',
+    'reason',
+  ])
     optionalString(record, key, label)
 }
 
@@ -254,7 +267,17 @@ function validatePr(value: unknown, label: string): void {
   const record = object(value, label)
   onlyKeys(
     record,
-    ['phase', 'iteration', 'number', 'url', 'headBranch', 'targetBranch', 'state', 'mergeCommit'],
+    [
+      'phase',
+      'iteration',
+      'number',
+      'url',
+      'headBranch',
+      'targetBranch',
+      'state',
+      'mergeCommit',
+      'mergeConfirmed',
+    ],
     label,
   )
   phaseOf(record.phase, `${label}.phase`)
@@ -265,6 +288,9 @@ function validatePr(value: unknown, label: string): void {
   requiredString(record, 'targetBranch', label)
   oneOf(record.state, PR_STATES, `${label}.state`)
   optionalString(record, 'mergeCommit', label)
+  if (record.mergeConfirmed !== undefined && typeof record.mergeConfirmed !== 'boolean') {
+    invalid(`${label}.mergeConfirmed`)
+  }
 }
 
 function validateQuestion(value: unknown, label: string): void {
@@ -376,6 +402,7 @@ function validateItem(value: unknown, label: string): void {
       'prs',
       'outbox',
       'pendingQuestion',
+      'answeredQuestionId',
       'reviewed',
       'publicationEvidence',
       'job',
@@ -402,7 +429,7 @@ function validateItem(value: unknown, label: string): void {
   if (record.phase !== undefined) phaseOf(record.phase, `${label}.phase`)
   if (record.intent !== undefined) phaseOf(record.intent, `${label}.intent`)
   oneOf(record.state, ITEM_STATES, `${label}.state`)
-  for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
+  for (const key of ['changeName', 'lastCompletedJob', 'attentionReason', 'answeredQuestionId'])
     optionalString(record, key, label)
   if (record.managedLabels !== undefined) {
     if (

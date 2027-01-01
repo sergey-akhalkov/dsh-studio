@@ -183,7 +183,7 @@ export class Reconciler {
       for (const item of known) {
         if (item.state === 'done' || item.phase === undefined) continue
         const pr = [...item.prs].reverse().find((entry) => entry.phase === item.phase)
-        if (pr === undefined || pr.state !== 'open') continue
+        if (pr === undefined || pr.state === 'closed') continue
         if (!this.#checkActive(active)) return
         const pull = await adapter.observePullRequest(binding, pr.number)
         if (!this.#checkActive(active)) return

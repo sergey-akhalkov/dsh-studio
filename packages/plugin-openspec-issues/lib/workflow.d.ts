@@ -19,6 +19,7 @@ export declare function decideIntent(labels: readonly string[], item?: WorkItemR
 export declare function phasePr(item: WorkItemRecord, phase: Phase, iteration?: number): WorkItemRecord['prs'][number] | undefined;
 export declare function isCurrentPlanMerged(item: WorkItemRecord, targetBranch: string): boolean;
 export declare function isImplementationMerged(item: WorkItemRecord, targetBranch: string): boolean;
+export declare function isCurrentPhaseMergeConfirmed(item: WorkItemRecord, targetBranch: string): boolean;
 export declare function prerequisitesMet(phase: Phase, item: WorkItemRecord, targetBranch: string): boolean;
 export declare function labelsToAddForPublication(phase: Phase): string[];
 export declare function labelsToRemoveForCompletion(phase: Phase): string[];

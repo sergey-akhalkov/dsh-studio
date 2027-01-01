@@ -168,7 +168,7 @@ export class Reconciler {
                 if (item.state === 'done' || item.phase === undefined)
                     continue;
                 const pr = [...item.prs].reverse().find((entry) => entry.phase === item.phase);
-                if (pr === undefined || pr.state !== 'open')
+                if (pr === undefined || pr.state === 'closed')
                     continue;
                 if (!this.#checkActive(active))
                     return;

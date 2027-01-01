@@ -20,6 +20,7 @@ export interface OutboxRecord {
     remoteId?: string;
     url?: string;
     payloadDigest?: string;
+    publishedAt?: string;
     attempts?: number;
     reason?: string;
 }
@@ -32,6 +33,7 @@ export interface PhasePr {
     targetBranch: string;
     state: 'open' | 'closed' | 'merged';
     mergeCommit?: string;
+    mergeConfirmed?: boolean;
 }
 export interface PendingQuestion {
     id: string;
@@ -87,6 +89,7 @@ export interface WorkItemRecord {
     prs: PhasePr[];
     outbox: OutboxRecord[];
     pendingQuestion?: PendingQuestion;
+    answeredQuestionId?: string;
     reviewed?: boolean;
     publicationEvidence?: PublicationEvidence;
     job?: JobRecord;

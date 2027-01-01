@@ -63,22 +63,31 @@ export function phasePr(
 
 export function isCurrentPlanMerged(item: WorkItemRecord, targetBranch: string): boolean {
   const pr = phasePr(item, 'propose', item.planIteration)
+  return confirmedMerge(pr, targetBranch)
+}
+
+export function isImplementationMerged(item: WorkItemRecord, targetBranch: string): boolean {
+  const pr = phasePr(item, 'apply', 1)
+  return confirmedMerge(pr, targetBranch)
+}
+
+function confirmedMerge(
+  pr: WorkItemRecord['prs'][number] | undefined,
+  targetBranch: string,
+): boolean {
   return (
     pr !== undefined &&
     pr.state === 'merged' &&
+    pr.mergeConfirmed === true &&
     pr.targetBranch === targetBranch &&
     pr.mergeCommit !== undefined
   )
 }
 
-export function isImplementationMerged(item: WorkItemRecord, targetBranch: string): boolean {
-  const pr = phasePr(item, 'apply', 1)
-  return (
-    pr !== undefined &&
-    pr.state === 'merged' &&
-    pr.targetBranch === targetBranch &&
-    pr.mergeCommit !== undefined
-  )
+export function isCurrentPhaseMergeConfirmed(item: WorkItemRecord, targetBranch: string): boolean {
+  if (item.phase === undefined) return false
+  const iteration = item.phase === 'propose' ? Math.max(1, item.planIteration) : 1
+  return confirmedMerge(phasePr(item, item.phase, iteration), targetBranch)
 }
 
 export function prerequisitesMet(

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import type { ResolvedConfig } from '../../lib/config.js'
 import { itemKey } from '../../lib/engine.js'
+import { ProviderError } from '../../lib/provider-contract.js'
+import { Reconciler } from '../../lib/reconciler.js'
 import { decideIntent, prerequisitesMet } from '../../lib/workflow.js'
 import { finishTurn, observe, onlyItem, publish, setupLane } from './helpers.js'
 
@@ -32,6 +35,24 @@ async function proposeReview(lane: ReturnType<typeof setupLane>): Promise<{
   const prNumber = Number(created.number)
   await publish(engine, store, sessionId, { op: 'reportPublished' })
   return { sessionId, prNumber }
+}
+
+function scanReconciler(lane: ReturnType<typeof setupLane>): Reconciler {
+  const { binding, store, engine, tracker } = lane
+  const config: ResolvedConfig = {
+    scanIntervalSeconds: 60,
+    fullSweepSeconds: 3600,
+    maxActiveItems: 2,
+    bindings: [binding],
+  }
+  return new Reconciler({
+    config,
+    adapters: new Map([[binding.provider, tracker]]),
+    engine,
+    store,
+    now: () => Date.parse('2027-01-01T00:00:00Z'),
+    random: () => 0,
+  })
 }
 
 describe('workflow decisions, labels, questions and merge completion', () => {
@@ -95,6 +116,43 @@ describe('workflow decisions, labels, questions and merge completion', () => {
     expect(after.job).toBeUndefined()
     expect(lane.sessions.prompts).toHaveLength(1)
     expect(sessionId).toBe(after.sessionId)
+  })
+
+  it('restores a removed display review label on the current PR without starting work', async () => {
+    const lane = setupLane()
+    const { tracker, store, engine, binding } = lane
+    const { sessionId, prNumber } = await proposeReview(lane)
+    await finishTurn(lane.sessions, engine, sessionId)
+    const before = onlyItem(store)
+    const promptsBefore = lane.sessions.prompts.length
+    await tracker.setLabel(
+      binding,
+      { target: 'pr', number: prNumber },
+      'openspec-propose-review',
+      false,
+    )
+    expect(tracker.pulls.get(prNumber)?.labels).not.toContain('openspec-propose-review')
+    await engine.processPull(binding, await tracker.observePullRequest(binding, prNumber))
+    let item = onlyItem(store)
+    expect(tracker.pulls.get(prNumber)?.labels).toContain('openspec-propose-review')
+    expect(item.state).toBe('review')
+    expect(item.generation).toBe(before.generation)
+    expect(item.job).toBeUndefined()
+    expect(lane.sessions.prompts).toHaveLength(promptsBefore)
+
+    await tracker.setLabel(
+      binding,
+      { target: 'pr', number: prNumber },
+      'openspec-propose-review',
+      false,
+    )
+    await observe(engine, tracker, binding)
+    item = onlyItem(store)
+    expect(tracker.pulls.get(prNumber)?.labels).toContain('openspec-propose-review')
+    expect(item.state).toBe('review')
+    expect(item.generation).toBe(before.generation)
+    expect(item.job).toBeUndefined()
+    expect(lane.sessions.prompts).toHaveLength(promptsBefore)
   })
 
   it('removes a stale intent after verified review and a stale review after verified done', async () => {
@@ -218,6 +276,93 @@ describe('workflow decisions, labels, questions and merge completion', () => {
     await engine.processPull(binding, await tracker.observePullRequest(binding, prNumber))
     expect(onlyItem(store).state).toBe('done')
     expect(tracker.issues.get(1)?.labels).toContain('openspec-propose-done')
+  })
+
+  it('records the observed base branch and keeps Apply blocked after a wrong-branch merge retry chain', async () => {
+    const lane = setupLane()
+    const { tracker, store, sessions, engine, binding } = lane
+    const { sessionId, prNumber } = await proposeReview(lane)
+    await finishTurn(sessions, engine, sessionId)
+    const pull = tracker.pulls.get(prNumber) as { baseBranch: string }
+    pull.baseBranch = 'develop'
+    tracker.mergePull(prNumber)
+    await engine.processPull(binding, await tracker.observePullRequest(binding, prNumber))
+    let item = onlyItem(store)
+    const record = item.prs.find((entry) => entry.number === prNumber)
+    expect(item.state).toBe('review')
+    expect(record?.state).toBe('merged')
+    expect(record?.targetBranch).toBe('develop')
+    expect(record?.mergeConfirmed).toBe(false)
+    expect(prerequisitesMet('apply', item, 'main')).toBe(false)
+
+    await engine.retry(itemKey(binding, 1))
+    tracker.addLabel(1, 'openspec-apply')
+    await observe(engine, tracker, binding)
+    item = onlyItem(store)
+    expect(item.phase).toBe('propose')
+    expect(item.intent).toBe('apply')
+    expect(item.job?.phase).toBe('propose')
+    expect(sessions.prompts.at(-1)?.text).toContain('Phase: propose')
+  })
+
+  it('resumes merge completion when a completion label write failed and later scans finish', async () => {
+    const lane = setupLane()
+    const { tracker, store, engine, binding } = lane
+    const { sessionId, prNumber } = await proposeReview(lane)
+    await finishTurn(lane.sessions, engine, sessionId)
+    let failed = false
+    tracker.beforeSetLabel = (target, label, present) => {
+      if (!failed && target.target === 'pr' && label === 'openspec-propose-review' && !present) {
+        failed = true
+        throw new ProviderError('forbidden', 'label write failed', true)
+      }
+    }
+    tracker.mergePull(prNumber)
+    await expect(
+      engine.processPull(binding, await tracker.observePullRequest(binding, prNumber)),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    let item = onlyItem(store)
+    expect(item.state).toBe('review')
+    expect(item.prs.find((entry) => entry.number === prNumber)?.state).toBe('merged')
+    expect(tracker.issues.get(1)?.labels).not.toContain('openspec-propose-review')
+    expect(tracker.issues.get(1)?.labels).not.toContain('openspec-propose-done')
+
+    await scanReconciler(lane).scanBinding(binding)
+    item = onlyItem(store)
+    expect(item.state).toBe('done')
+    expect(tracker.issues.get(1)?.labels).toContain('openspec-propose-done')
+    expect(tracker.issues.get(1)?.labels).not.toContain('openspec-propose-review')
+    expect(tracker.pulls.get(prNumber)?.labels).not.toContain('openspec-propose-review')
+    expect(tracker.createdPulls).toBe(1)
+  })
+
+  it('resumes merge completion on explicit retry without starting another work turn', async () => {
+    const lane = setupLane()
+    const { tracker, store, engine, binding } = lane
+    const { sessionId, prNumber } = await proposeReview(lane)
+    await finishTurn(lane.sessions, engine, sessionId)
+    let failed = false
+    tracker.beforeSetLabel = (target, label, present) => {
+      if (!failed && target.target === 'issue' && label === 'openspec-propose-done' && present) {
+        failed = true
+        throw new ProviderError('forbidden', 'label write failed', true)
+      }
+    }
+    tracker.mergePull(prNumber)
+    await expect(
+      engine.processPull(binding, await tracker.observePullRequest(binding, prNumber)),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    let item = onlyItem(store)
+    expect(item.state).toBe('review')
+    const promptsBefore = lane.sessions.prompts.length
+
+    await engine.retry(itemKey(binding, 1))
+    item = onlyItem(store)
+    expect(item.state).toBe('done')
+    expect(tracker.issues.get(1)?.labels).toContain('openspec-propose-done')
+    expect(tracker.issues.get(1)?.labels).not.toContain('openspec-propose-review')
+    expect(tracker.pulls.get(prNumber)?.labels).not.toContain('openspec-propose-review')
+    expect(lane.sessions.prompts).toHaveLength(promptsBefore)
   })
 
   it('keeps an earlier merged plan iteration from completing a newer review iteration', async () => {

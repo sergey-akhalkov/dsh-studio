@@ -23,7 +23,14 @@ import {
 import { promptCompletion, type SessionDriver, type SessionEvent } from './sessions.js'
 import { projectStatus } from './status.js'
 import type { OutboxRecord, PhasePr, StateStore, WorkItemRecord } from './store.js'
-import { decideIntent, intentPhases, OWNED_LABELS, phasePr, prerequisitesMet } from './workflow.js'
+import {
+  decideIntent,
+  intentPhases,
+  isCurrentPhaseMergeConfirmed,
+  OWNED_LABELS,
+  phasePr,
+  prerequisitesMet,
+} from './workflow.js'
 import {
   ATTENTION_LABEL,
   DONE_LABEL,
@@ -188,6 +195,15 @@ function prValue(
   }
 }
 
+function confirmedMergeObservation(binding: BindingConfig, pr: NormalizedPullRequest): boolean {
+  return (
+    binding.targetBranch !== '' &&
+    pr.state === 'merged' &&
+    pr.mergeCommit !== undefined &&
+    pr.baseBranch === binding.targetBranch
+  )
+}
+
 export class OpenspecIssuesEngine {
   readonly #store: StateStore
   readonly #adapters: ReadonlyMap<ProviderKind, ProviderAdapter>
@@ -318,6 +334,7 @@ export class OpenspecIssuesEngine {
     options: {
       readonly guard?: () => void
       readonly whenDone?: (existing: OutboxRecord) => { readonly value: T } | undefined
+      readonly onDone?: (item: WorkItemRecord, result: T) => void
     } = {},
   ): Promise<T> {
     options.guard?.()
@@ -327,7 +344,18 @@ export class OpenspecIssuesEngine {
     const found = initial.outbox.find((entry) => entry.id === record.id)
     if (found?.state === 'done') {
       const done = options.whenDone?.(structuredClone(found))
-      if (done !== undefined) return done.value
+      if (done !== undefined) {
+        if (options.onDone !== undefined) {
+          options.guard?.()
+          this.#checkOwner()
+          this.#commit(key, (item) => {
+            const current = item.outbox.find((entry) => entry.id === record.id)
+            if (current?.state !== 'done') return
+            options.onDone?.(item, done.value)
+          })
+        }
+        return done.value
+      }
     }
     options.guard?.()
     this.#checkOwner()
@@ -388,6 +416,7 @@ export class OpenspecIssuesEngine {
         ...(remote.url === undefined ? {} : { url: remote.url }),
       })
       this.#clearPublicationAttention(item)
+      options.onDone?.(item, result)
     })
     return result
   }
@@ -404,6 +433,7 @@ export class OpenspecIssuesEngine {
       readonly generation: number
       readonly phase?: Phase
       readonly guard?: () => void
+      readonly onDone?: (item: WorkItemRecord, ref: RemoteRef) => void
     },
   ): Promise<RemoteRef> {
     const adapter = this.#adapter(binding)
@@ -436,6 +466,7 @@ export class OpenspecIssuesEngine {
       }),
       {
         ...(input.guard === undefined ? {} : { guard: input.guard }),
+        ...(input.onDone === undefined ? {} : { onDone: input.onDone }),
         whenDone: (existing) =>
           existing.payloadDigest === digest ? { value: commentRef(existing) } : undefined,
       },
@@ -645,13 +676,16 @@ export class OpenspecIssuesEngine {
     if (item.phase === undefined) return
     const phase = item.phase
     const reviewed = this.#reviewed(item)
+    const completed =
+      item.state === 'done' || isCurrentPhaseMergeConfirmed(item, binding.targetBranch)
+    const pendingReview = item.state === 'review' || (item.state === 'waiting-owner' && reviewed)
     const desired = new Map<string, boolean>()
     for (const label of Object.values(REVIEW_LABEL)) desired.set(label, false)
     for (const label of Object.values(DONE_LABEL)) desired.set(label, false)
     desired.set(ATTENTION_LABEL, false)
-    if (item.state === 'review' || (item.state === 'waiting-owner' && reviewed)) {
+    if (!completed && pendingReview) {
       desired.set(REVIEW_LABEL[phase], true)
-    } else if (item.state === 'done') {
+    } else if (completed) {
       desired.set(DONE_LABEL[phase], true)
     }
     for (const [label, want] of desired) {
@@ -666,12 +700,7 @@ export class OpenspecIssuesEngine {
         { force: true },
       )
     }
-    const staleIntent =
-      item.state === 'review' ||
-      item.state === 'done' ||
-      (item.state === 'waiting-owner' && reviewed)
-        ? INTENT_LABELS[phase]
-        : undefined
+    const staleIntent = pendingReview || completed ? INTENT_LABELS[phase] : undefined
     if (staleIntent !== undefined && observed.has(staleIntent)) {
       await this.#label(
         binding,
@@ -683,6 +712,55 @@ export class OpenspecIssuesEngine {
         { force: true },
       )
     }
+  }
+
+  async #reconcilePrLabels(
+    binding: BindingConfig,
+    key: string,
+    item: WorkItemRecord,
+    prNumber: number,
+    observedLabels: readonly string[],
+    isCurrentPr: boolean,
+  ): Promise<void> {
+    if (!isCurrentPr || item.phase === undefined || item.state === 'attention') return
+    const phase = item.phase
+    const reviewed = this.#reviewed(item)
+    const completed =
+      item.state === 'done' || isCurrentPhaseMergeConfirmed(item, binding.targetBranch)
+    const wantReview =
+      !completed && (item.state === 'review' || (item.state === 'waiting-owner' && reviewed))
+    const label = REVIEW_LABEL[phase]
+    if (observedLabels.includes(label) === wantReview) return
+    await this.#label(
+      binding,
+      key,
+      { target: 'pr', number: prNumber },
+      label,
+      wantReview,
+      undefined,
+      { force: true },
+    )
+  }
+
+  async #reconcileCurrentPrLabels(binding: BindingConfig, key: string): Promise<void> {
+    const item = this.#item(key)
+    if (item === undefined || item.phase === undefined) return
+    const reviewed = this.#reviewed(item)
+    if (item.state !== 'review' && !(item.state === 'waiting-owner' && reviewed)) return
+    const iteration = item.phase === 'propose' ? Math.max(1, item.planIteration) : 1
+    const pr = phasePr(item, item.phase, iteration)
+    if (pr === undefined || pr.number <= 0 || pr.state === 'closed') return
+    let labels: readonly string[]
+    try {
+      const observed = await this.#adapter(binding).observePullRequest(binding, pr.number)
+      labels = observed.pullRequest.labels
+    } catch {
+      return
+    }
+    this.#checkOwner()
+    const current = this.#item(key)
+    if (current === undefined) return
+    await this.#reconcilePrLabels(binding, key, current, pr.number, labels, true)
   }
 
   async #syncStartLabels(binding: BindingConfig, key: string): Promise<void> {
@@ -698,7 +776,7 @@ export class OpenspecIssuesEngine {
   async #completePhase(
     binding: BindingConfig,
     key: string,
-    pr: NormalizedPullRequest,
+    prNumber: number,
     phase: Phase,
   ): Promise<void> {
     const item = this.#item(key) as WorkItemRecord
@@ -710,11 +788,11 @@ export class OpenspecIssuesEngine {
         statusLabel(phase),
         false,
       )
-      if (pr.number > 0) {
+      if (prNumber > 0) {
         await this.#label(
           binding,
           key,
-          { target: 'pr', number: pr.number },
+          { target: 'pr', number: prNumber },
           statusLabel(phase),
           false,
         )
@@ -727,6 +805,49 @@ export class OpenspecIssuesEngine {
       DONE_LABEL[phase],
       true,
     )
+  }
+
+  async #completeMergedPhase(
+    binding: BindingConfig,
+    key: string,
+    phase: Phase,
+    prNumber: number,
+  ): Promise<void> {
+    await this.#completePhase(binding, key, prNumber, phase)
+    const before = this.#item(key) as WorkItemRecord
+    const pendingNext = before.intent
+    let startNext: Phase | undefined
+    this.#commit(key, (current) => {
+      current.state = 'done'
+      current.reviewed = false
+      current.publicationEvidence = undefined
+      current.generation += 1
+      current.pending = undefined
+      current.job = undefined
+      current.attentionReason = undefined
+      if (
+        pendingNext !== undefined &&
+        pendingNext !== phase &&
+        prerequisitesMet(pendingNext, current, binding.targetBranch)
+      ) {
+        startNext = pendingNext
+        current.phase = pendingNext
+        current.intent = pendingNext
+        current.state = 'working'
+        current.reviewed = false
+        current.pending = {
+          key: `intent:${pendingNext}:${String(current.generation)}`,
+          phase: pendingNext,
+          generation: current.generation,
+          reason: 'phase-start',
+        }
+        if (pendingNext === 'propose' && current.planIteration === 0) current.planIteration = 1
+      }
+    })
+    if (startNext !== undefined) {
+      await this.#syncStartLabels(binding, key)
+      await this.#dispatch(binding, key)
+    }
   }
 
   async #deliver(binding: BindingConfig, key: string, jobId: string): Promise<void> {
@@ -844,6 +965,49 @@ export class OpenspecIssuesEngine {
     return recovered
   }
 
+  #recoverPendingQuestion(key: string, comments?: readonly NormalizedComment[]): void {
+    const item = this.#item(key)
+    if (item === undefined || item.pendingQuestion !== undefined || item.phase === undefined) return
+    if (item.state === 'done' || item.state === 'attention' || item.state === 'idle') return
+    const record = [...item.outbox]
+      .reverse()
+      .find(
+        (entry) =>
+          entry.kind === 'question' &&
+          entry.state === 'done' &&
+          entry.id !== item.answeredQuestionId &&
+          (entry.phase ?? item.phase) === item.phase &&
+          (entry.generation ?? item.generation) === item.generation,
+      )
+    if (record === undefined) return
+    const found = comments?.find((comment) => comment.body.trimEnd().endsWith(record.marker))
+    const phase = record.phase ?? item.phase
+    const target = record.target ?? `issue:${String(item.issueNumber)}`
+    const commentId = record.remoteId ?? found?.id
+    const publishedAt =
+      record.publishedAt !== undefined
+        ? record.publishedAt
+        : found?.createdAt !== undefined && Number.isFinite(Date.parse(found.createdAt))
+          ? found.createdAt
+          : this.#now()
+    this.#commit(key, (current) => {
+      if (current.pendingQuestion !== undefined || current.phase === undefined) return
+      if (current.phase !== phase) return
+      if (current.state === 'done' || current.state === 'attention' || current.state === 'idle')
+        return
+      current.pendingQuestion = {
+        id: record.id,
+        phase,
+        generation: record.generation ?? current.generation,
+        target,
+        ...(commentId === undefined ? {} : { commentId }),
+        publishedAt,
+        consumedAnswers: [],
+      }
+      current.state = 'waiting-owner'
+    })
+  }
+
   async processIssue(binding: BindingConfig, observation: IssueObservation): Promise<void> {
     const key = itemKey(binding, observation.issue.number)
     await this.#store.withItemLock(key, async () => {
@@ -900,6 +1064,8 @@ export class OpenspecIssuesEngine {
         await this.#ensureSummary(binding, key, observation)
         item = this.#item(key) as WorkItemRecord
       }
+      this.#recoverPendingQuestion(key, observation.comments)
+      item = this.#item(key) as WorkItemRecord
       const decision = decideIntent(actionable, item)
       if (decision.kind === 'conflict') {
         this.#commit(key, (current) => {
@@ -958,6 +1124,7 @@ export class OpenspecIssuesEngine {
         return
       }
       await this.#reconcileIssueLabels(binding, key, observation)
+      await this.#reconcileCurrentPrLabels(binding, key)
       const current = this.#item(key) as WorkItemRecord
       const fresh = (comment: NormalizedComment): boolean =>
         current.processedRevisions[comment.id] !== comment.revision
@@ -991,6 +1158,7 @@ export class OpenspecIssuesEngine {
               entry.pendingQuestion?.consumedAnswers.push(comment.revision)
             }
             entry.pendingQuestion = undefined
+            entry.answeredQuestionId = question.id
             entry.state = reviewed ? 'review' : 'working'
             entry.pending = {
               key: `answer:${answerKey}`,
@@ -1077,59 +1245,15 @@ export class OpenspecIssuesEngine {
         const record = current.prs.find((entry) => entry.number === pr.number)
         if (record === undefined) return
         record.state = pr.state
+        if (pr.baseBranch !== '') record.targetBranch = pr.baseBranch
         if (pr.mergeCommit !== undefined) record.mergeCommit = pr.mergeCommit
+        record.mergeConfirmed = confirmedMergeObservation(binding, pr)
       })
-      if (
-        pr.state === 'merged' &&
-        tracked.phase === item.phase &&
-        item.state === 'review' &&
-        isCurrentPr
-      ) {
-        if (
-          pr.mergeCommit !== undefined &&
-          binding.targetBranch !== '' &&
-          pr.baseBranch === binding.targetBranch &&
-          tracked.targetBranch === binding.targetBranch
-        ) {
-          const phase = item.phase as Phase
-          await this.#completePhase(binding, key, pr, phase)
-          const before = this.#item(key) as WorkItemRecord
-          const pendingNext = before.intent
-          let startNext: Phase | undefined
-          this.#commit(key, (current) => {
-            current.state = 'done'
-            current.reviewed = false
-            current.publicationEvidence = undefined
-            current.generation += 1
-            current.pending = undefined
-            current.job = undefined
-            current.attentionReason = undefined
-            if (
-              pendingNext !== undefined &&
-              pendingNext !== phase &&
-              prerequisitesMet(pendingNext, current, binding.targetBranch)
-            ) {
-              startNext = pendingNext
-              current.phase = pendingNext
-              current.intent = pendingNext
-              current.state = 'working'
-              current.reviewed = false
-              current.pending = {
-                key: `intent:${pendingNext}:${String(current.generation)}`,
-                phase: pendingNext,
-                generation: current.generation,
-                reason: 'phase-start',
-              }
-              if (pendingNext === 'propose' && current.planIteration === 0)
-                current.planIteration = 1
-            }
-          })
-          if (startNext !== undefined) {
-            await this.#syncStartLabels(binding, key)
-            await this.#dispatch(binding, key)
-          }
-          return
-        }
+      const confirmed = confirmedMergeObservation(binding, pr)
+      if (confirmed && tracked.phase === item.phase && item.state === 'review' && isCurrentPr) {
+        const phase = item.phase as Phase
+        await this.#completeMergedPhase(binding, key, phase, pr.number)
+        return
       }
       if (
         pr.state === 'closed' &&
@@ -1145,6 +1269,14 @@ export class OpenspecIssuesEngine {
         await this.#attention(binding, key)
         return
       }
+      await this.#reconcilePrLabels(
+        binding,
+        key,
+        this.#item(key) as WorkItemRecord,
+        pr.number,
+        pr.labels,
+        isCurrentPr && tracked.phase === item.phase,
+      )
       if (
         (item.state === 'review' || item.state === 'working') &&
         item.pendingQuestion === undefined
@@ -1500,6 +1632,7 @@ export class OpenspecIssuesEngine {
         targetBranch: pr.baseBranch || binding.targetBranch,
         state: pr.state,
         ...(pr.mergeCommit === undefined ? {} : { mergeCommit: pr.mergeCommit }),
+        mergeConfirmed: confirmedMergeObservation(binding, pr),
       }
       if (existing === undefined) current.prs.push(phasePrRecord)
       else Object.assign(existing, phasePrRecord)
@@ -1662,7 +1795,9 @@ export class OpenspecIssuesEngine {
     this.#commit(key, (current) => {
       const entry = current.outbox.find((candidate) => candidate.id === record.id)
       if (entry === undefined || entry.state === 'done') return
+      const publishedAt = this.#now()
       finishOutbox(current, record.id, { state: 'done', remoteId: found.id, reason: undefined })
+      entry.publishedAt = publishedAt
       this.#clearPublicationAttention(current)
       if (current.pendingQuestion === undefined && current.phase !== undefined) {
         current.pendingQuestion = {
@@ -1671,7 +1806,7 @@ export class OpenspecIssuesEngine {
           generation: record.generation ?? current.generation,
           target: record.target ?? `issue:${String(current.issueNumber)}`,
           commentId: found.id,
-          publishedAt: this.#now(),
+          publishedAt,
           consumedAnswers: [],
         }
         current.state = 'waiting-owner'
@@ -1836,7 +1971,7 @@ export class OpenspecIssuesEngine {
           throw new OrchestratorError('question-pending', 'an owner question is already open')
         }
         const marker = markerFor(questionId)
-        const ref = await this.#writeComment(binding, key, {
+        await this.#writeComment(binding, key, {
           id: questionId,
           kind: 'question',
           target: { target: 'issue', number: item.issueNumber },
@@ -1845,21 +1980,24 @@ export class OpenspecIssuesEngine {
           generation: item.generation,
           phase: item.phase,
           guard,
+          onDone: (current, ref) => {
+            if (current.pendingQuestion !== undefined || current.phase === undefined) return
+            const publishedAt = this.#now()
+            const questionRecord = current.outbox.find((entry) => entry.id === questionId)
+            if (questionRecord !== undefined) questionRecord.publishedAt = publishedAt
+            current.pendingQuestion = {
+              id: questionId,
+              phase: current.phase,
+              generation: current.generation,
+              target: `issue:${String(current.issueNumber)}`,
+              ...(ref.id === '' ? {} : { commentId: ref.id }),
+              publishedAt,
+              consumedAnswers: [],
+            }
+            current.state = 'waiting-owner'
+          },
         })
         guard()
-        this.#commit(key, (current) => {
-          if (current.pendingQuestion !== undefined) return
-          current.pendingQuestion = {
-            id: questionId,
-            phase: current.phase as Phase,
-            generation: current.generation,
-            target: `issue:${String(current.issueNumber)}`,
-            commentId: ref.id,
-            publishedAt: this.#now(),
-            consumedAnswers: [],
-          }
-          current.state = 'waiting-owner'
-        })
         return { ok: true, op, questionId }
       }
       if (op === 'artifact') {
@@ -1982,6 +2120,7 @@ export class OpenspecIssuesEngine {
               targetBranch: result.baseBranch || binding.targetBranch,
               state: result.state,
               ...(result.mergeCommit === undefined ? {} : { mergeCommit: result.mergeCommit }),
+              mergeConfirmed: confirmedMergeObservation(binding, result),
             }
             if (existing === undefined) current.prs.push(phasePrRecord)
             else Object.assign(existing, phasePrRecord)
@@ -2220,8 +2359,21 @@ export class OpenspecIssuesEngine {
       this.#commit(itemKeyValue, (current) => {
         this.#clearPublicationAttention(current)
       })
+      this.#recoverPendingQuestion(itemKeyValue)
       item = this.#item(itemKeyValue) as WorkItemRecord
       if (item.pendingQuestion !== undefined) return
+      if (
+        item.state === 'review' &&
+        item.phase !== undefined &&
+        isCurrentPhaseMergeConfirmed(item, binding.targetBranch)
+      ) {
+        const iteration = item.phase === 'propose' ? Math.max(1, item.planIteration) : 1
+        const currentPr = phasePr(item, item.phase, iteration)
+        if (currentPr !== undefined) {
+          await this.#completeMergedPhase(binding, itemKeyValue, item.phase, currentPr.number)
+          return
+        }
+      }
       const job = item.job
       if (job !== undefined) {
         if (job.state === 'completed' || job.state === 'cancelled') {
