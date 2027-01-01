@@ -12,16 +12,19 @@ import {
   type PullObservation,
   type PullRequestInput,
   type RemoteRef,
+  revisionOf,
 } from '../../lib/provider-contract.js'
 import type { SessionDriver, SessionEvent, SessionPromptResult } from '../../lib/sessions.js'
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
 export class FakeTracker implements ProviderAdapter {
   readonly kind: ProviderKind
   readonly capabilities = { ...DEFAULT_CAPABILITIES }
-  issues = new Map<number, NormalizedIssue>()
+  issues = new Map<number, Mutable<NormalizedIssue>>()
   comments = new Map<number, NormalizedComment[]>()
   labelEvents = new Map<number, NormalizedLabelEvent[]>()
-  pulls = new Map<number, NormalizedPullRequest>()
+  pulls = new Map<number, Mutable<NormalizedPullRequest>>()
   prComments = new Map<number, NormalizedComment[]>()
   markerComments = new Map<
     string,
@@ -41,7 +44,7 @@ export class FakeTracker implements ProviderAdapter {
   async isMaintainer(_binding: BindingConfig, actor: string): Promise<boolean> {
     return actor === 'owner'
   }
-  addIssue(number: number, labels: string[], body = 'Issue body'): void {
+  addIssue(number: number, labels: string[], _body = 'Issue body'): void {
     this.issues.set(number, {
       number,
       url: `https://tracker.test/${String(number)}`,
@@ -87,13 +90,26 @@ export class FakeTracker implements ProviderAdapter {
     const id = String(this.nextId++)
     const comment: NormalizedComment = {
       id,
-      revision: `rev-${id}-${body}`,
+      revision: revisionOf(id, body, '2027-01-01T02:00:00Z'),
       author,
       body,
       createdAt: '2027-01-01T02:00:00Z',
       kind: 'issue-comment',
     }
     this.comments.set(number, [...(this.comments.get(number) ?? []), comment])
+    return comment
+  }
+  addPullComment(number: number, author: string, body: string): NormalizedComment {
+    const id = String(this.nextId++)
+    const comment: NormalizedComment = {
+      id,
+      revision: revisionOf(id, body, '2027-01-01T02:00:00Z'),
+      author,
+      body,
+      createdAt: '2027-01-01T02:00:00Z',
+      kind: 'review-comment',
+    }
+    this.prComments.set(number, [...(this.prComments.get(number) ?? []), comment])
     return comment
   }
   async listCandidateIssues(_binding: BindingConfig, since?: string): Promise<ProviderScan> {
@@ -130,7 +146,7 @@ export class FakeTracker implements ProviderAdapter {
     head: string,
     base: string,
     marker?: string,
-  ): Promise<NormalizedPullRequest | undefined> {
+  ): Promise<Mutable<NormalizedPullRequest> | undefined> {
     return [...this.pulls.values()].find(
       (pull) =>
         pull.headBranch === head &&
@@ -260,6 +276,12 @@ export class FakeTracker implements ProviderAdapter {
     if (pr === undefined) throw new Error('pr missing')
     pr.state = 'merged'
     pr.mergeCommit = `merge-${String(number)}`
+  }
+  closePull(number: number): void {
+    const pr = this.pulls.get(number)
+    if (pr === undefined) throw new Error('pr missing')
+    pr.state = 'closed'
+    delete pr.mergeCommit
   }
 }
 
