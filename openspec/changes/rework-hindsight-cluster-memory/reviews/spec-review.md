@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS (Codex round 4); rounds 1–3 are historical only
-- **Reviewer**: Codex (`subagent_codex`, round 4); earlier rounds `spec-reviewer-r14`, `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: `spec-reviewer-codex-r4` (latest audit)
-- **Latest verdict**: PASS (Codex round 4)
-- **Reviewed commit**: `f87c891a2d7eadddfcff9df46bf4cd63a29d9560`
-- **Current status**: Independent Codex round 4 at `f87c891a2` returned **PASS** on plan and evidence-record consistency. All prior documentation/scope findings are closed: design.md live acceptance scope matches tasks.md (standalone + two-PC live, 3+ automated), stale delivery statuses and live-blocked qualifiers are removed, conformance counts are 73 requirements/297 scenarios with 33 PNG captures, acceptance is 30 passed / 0 failed / 0 blocked at `5089e6e47`, integration review round 3 PASS at `2ed3f6312`, and PR #144 is open/mergeable with the attached GIF matching the local file by SHA-256. Plan/evidence audit only; no code, tests or build rerun by Codex.
+- **Verdict**: PASS (Codex round 5); earlier rounds are historical only
+- **Reviewer**: Codex (`subagent_codex`, round 5); earlier rounds `spec-reviewer-r14`, `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: `spec-reviewer-codex-r5` (latest audit)
+- **Latest verdict**: PASS (Codex round 5)
+- **Reviewed commit**: `52a2427ae4dc1a94c2b5cacfc57d9dc8fda12382`
+- **Current status**: Independent Codex round 5 at `52a2427ae` returned **PASS** on plan and evidence-record consistency. All prior findings are closed: live acceptance scope fits standalone + two real PCs with 3+ voter policies automated; tasks 5.2–5.8 are complete; acceptance is 30/30 at `5089e6e47`; owner-approved deviations are covered by round 14; requirements/scenarios are 73/297 (including 175 Hindsight); PR #144 is open, mergeable at this HEAD, and GIF is attached. Read-only audit; no code, tests or build rerun by Codex.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -179,3 +179,14 @@ Finding 2 was not fully closed: conformance.md still stated tasks 5.5–5.8 rema
 - Live acceptance scope, tasks 5.2–5.8, current review statuses and historical integration PASS are consistent. Acceptance remains 30/30 at `5089e6e47`; no new run at HEAD is claimed.
 - PR #144 is open and mergeable; the uploaded GIF matches the local file by SHA-256. No blocking contradictions found.
 - Read-only audit: code, tests and build were not re-run by the reviewer.
+
+## Codex (subagent_codex), round 5 — 2027-01-02
+
+- Reviewer/session: Codex (subagent_codex), round 5.
+- Audited commit: `52a2427ae4dc1a94c2b5cacfc57d9dc8fda12382`.
+- Verdict: **PASS** — plan and evidence-record consistency.
+- Prior rounds 1–3 fixes remain closed: live scope is consistent (`design.md:198`, `tasks.md:55–56`); tasks 5.2–5.8 are complete and current statuses align (`conformance.md:294–300`).
+- Acceptance is 30/30 at `5089e6e47`, with no new run claimed at HEAD. Counts confirmed: 73 requirements (57 active, 16 removed), 297 scenarios.
+- Owner-approved presentation deviations are covered by round 14; first-run `main` and Approved/applying requirements remain.
+- PR #144 is open, mergeable at this audited HEAD, and the GIF is attached. Historical blocked/pending records are not current blockers; no blocking contradictions found.
+- Read-only audit; no files modified, tests or build not run.
