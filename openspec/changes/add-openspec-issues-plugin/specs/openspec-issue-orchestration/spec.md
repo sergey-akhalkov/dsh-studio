@@ -166,6 +166,11 @@ A work item SHALL have at most one active job and one queued observation set. Ne
 - **WHEN** a human adds a valid next-phase command while a job is still running
 - **THEN** the old job's remaining publication calls are refused as stale and the latest state is queued after it ends
 
+#### Scenario: Pending owner question across restart
+
+- **WHEN** a running phase publishes a material question and ends its turn, then the Host restarts before a maintainer answers
+- **THEN** the pending question remains recorded for that phase and one maintainer answer queues one follow-up for the same lead session without marking the phase reviewed
+
 ### Requirement: Idempotent prompt delivery
 
 Before prompting, the plugin SHALL durably record the job and stable request identifier and SHALL use the Host session queue with that identifier. An accepted request MUST be recorded once; an unknown outcome MUST be reconciled against the session log or queue before any second prompt.
@@ -215,12 +220,17 @@ The plugin SHALL maintain one bot-owned status comment per work item and update 
 
 ### Requirement: Idempotent pull-request publication
 
-For each phase the plugin SHALL use one deterministic phase branch and one marked pull request targeting the binding's configured branch. Before creating, it SHALL find an existing matching pull request by head branch and marker; before updating or retrying, it MUST reuse that request and MUST NOT create a second request or merge it.
+For each phase publication unit the plugin SHALL use one deterministic branch and one marked pull request targeting the configured branch. A plan-PR iteration is identified by work item, phase generation and iteration number. Before creating, the plugin SHALL find an existing request for that iteration by head branch and marker, MUST NOT create a second request for the same iteration and MUST NOT merge any request.
 
 #### Scenario: Plan PR already exists after restart
 
 - **WHEN** a plan pull request was created before a crash and the local record lacks its number
 - **THEN** the adapter finds it by the deterministic head branch and marker and records that same pull request
+
+#### Scenario: Re-plan after a merged plan
+
+- **WHEN** an accepted plan changes after its plan PR merged and the revised plan receives a fresh spec-review PASS
+- **THEN** the plugin opens exactly one new plan-only PR for a new iteration, preserves the merged PR in history and keeps Apply blocked until that iteration merges
 
 #### Scenario: Closed unmerged request blocks replacement
 

@@ -62,6 +62,7 @@ A work-item record holds at least:
 - current Change name, phase PR identities/URLs/branches and verified merge facts;
 - observed human revision fingerprints and processed batch identifiers;
 - one active job, one coalesced pending observation set, and the last completed job;
+- at most one unresolved owner question with its phase, job generation, publication target and consumed answer revisions;
 - outbox operations with target, payload digest, marker, state, remote identity and retry/attention reason.
 
 A job and every external operation are persisted before dispatch. State transitions and outbox records for an item are serialized by one per-item lock; scans and publications for different items may proceed independently up to the binding limit. The outbox is a durable intent log, not a claim that two HTTP systems share a transaction. Corrupt-state recovery is an operator action; markers allow safe re-association of provider objects but do not authorize overwriting a corrupt record.
@@ -82,6 +83,8 @@ The scheduler computes desired work from a consistent provider snapshot plus per
 
 Every accepted intent increases the item's command generation. Before dispatching and before every publication call, the gateway verifies that the job still matches the current generation and phase. A newer valid command or a conflicting-intent park supersedes the running job for publication: further publish calls return a stale-job refusal, no completion labels are applied, and the latest observation is queued after the current turn settles. Already-created remote objects remain recorded and are adopted, not recreated. The plugin does not kill a running model turn merely because a label arrived; it prevents that turn from publishing stale work.
 
+A running phase may need an owner decision before any result is published. Publishing that question records one pending-owner entry and ends the turn in an internal `waiting-owner` state; the intent label stays and no review label is added. At most one material question is open per item, so the next maintainer comment in that discussion has an unambiguous target. A maintainer revision observed after the published question is stored against the entry and queues one follow-up for the same lead session. The revision is marked consumed atomically with the durable job, so scans and restarts do not queue it again. Only the session's later verified phase publication changes the label from intent to review.
+
 ### 6. Controlled publication gateway
 
 The lead session gets the existing repository and review capabilities it needs, but tracker-visible writes go through one plugin tool, `openspec_issues_publish`. The binding's configured agent preset must expose read-only tracker access and this tool, not generic tracker write tools. The tool verifies the calling session is the item's active lead session and that the job generation is current.
@@ -90,6 +93,7 @@ The tool has a small closed set of phase-relevant operations:
 
 - update the item's persistent status summary and optional artifact references;
 - post or update a marked answer in the relevant issue or PR discussion, optionally attached to a known discussion/thread;
+- publish one material owner question with a recorded target and question identifier, moving the item to `waiting-owner` without completing the phase;
 - ensure the phase pull request exists from its deterministic pushed branch, with marked title/body and configured base branch;
 - report that the phase is ready for verification, including its existing-workflow evidence location (review records, checks, merge/release facts).
 
@@ -99,7 +103,7 @@ One persistent bot-owned issue comment carries the work-item marker and current 
 
 ### 7. Operation identity and provider reconciliation
 
-Every outbox operation has an operation ID and a hidden HTML marker in created text, for example a comment footer or PR body. Pull requests also use a deterministic head branch per item and phase. Before a retry, the adapter reads direct provider objects and matches the exact marker or head/base branch plus marker; it adopts a match and records its remote ID. It never uses search indexing as proof.
+Every outbox operation has an operation ID and a hidden HTML marker in created text, for example a comment footer or PR body. Pull requests also use a deterministic head branch per item, phase and plan-publication iteration. Before a retry, the adapter reads direct provider objects and matches the exact marker or head/base branch plus marker; it adopts a match and records its remote ID. It never uses search indexing as proof.
 
 - **Comment/artifact:** a create with an unknown outcome searches the exact target's comments/attachments for the marker. If found, adopt; if the provider proves absence, a bounded retry may create; if neither is provable, park. A known comment ID is updated in place. Artifacts that cannot be read back by identity stay unverified and cannot be reported as published.
 - **Pull request:** the adapter checks the deterministic branch and base, searches pull requests by direct head lookup and marker, adopts an existing open/closed PR, and only creates when absence is proved. A closed unmerged PR parks the phase. An explicit retry may reopen it if the provider supports reopening; otherwise an operator must resolve it before a new operation is authorized. No ordinary scan creates a replacement.
@@ -122,7 +126,7 @@ Owner prerequisites are machine accounts, least-privilege write scopes and plugi
 
 Only the four maintainer intent labels can request a phase. `openspec-attention` is diagnostic. Review and done labels are machine display state and never commands. Exactly one intent is accepted at a time; two intents park the item without picking one. A single next-phase intent may wait while its prerequisite is unresolved (for example `openspec-apply` before plan merge); this is pending work, not permission to skip a gate.
 
-Accepting a phase increments its generation, removes only earlier plugin-owned phase status/done labels, and keeps the intent until the phase result is verified. Verified publication replaces the intent with review on the issue and active PR. Verified merge replaces review with done. Removing a bot-owned display label does not change phase; the plugin restores it. Unknown `openspec-*` labels and every other repo label are preserved.
+Accepting a phase increments its generation, removes only earlier plugin-owned phase status/done labels, and keeps the intent until the phase result is verified. An unpublished phase may wait in `waiting-owner` for a recorded question; this changes neither the intent label nor the phase's work status. Verified publication replaces the intent with review on the issue and active PR. Verified merge of the current PR replaces review with done. A Propose phase records a plan-PR iteration: changes to an accepted plan after merge require a fresh PASS and exactly one new plan-only PR, preserve earlier merged PRs in history, switch review status back from done and keep Apply blocked until that iteration merges. Removing a bot-owned display label does not change phase; the plugin restores it. Unknown `openspec-*` labels and every other repo label are preserved.
 
 The separate `openspec-issue-workflow` spec defines the transitions. The implementation maps each to a small pure decision function over label intent, active phase, job generation and verified provider facts. It does not inspect model prose to decide completion.
 
@@ -131,11 +135,11 @@ The separate `openspec-issue-workflow` spec defines the transitions. The impleme
 The job prompt selects one existing packaged skill and supplies the issue/PR links, current phase, prior phase facts and job identity. The session follows that skill and its existing guidance. The orchestrator never claims a spec review, conformance or integration review passed on the model's behalf; it only marks a phase published when the corresponding PR/result exists and lets the next gated workflow run in the same session.
 
 - Explore publishes analysis and no code.
-- Propose may publish a plan-only PR only after the session has the current independent spec-review PASS. Comments editing plan inputs make that PASS stale through the existing process; a fresh PASS is required before the PR is ready or merged.
-- Apply begins from the verified merged plan on a fresh branch from the current target. Its existing apply skill enforces current review admission and refuses code work when the gate is closed. Implementation PR publication requires the workflow's current checks and integration review.
+- Propose may publish a plan-only PR only after the session has the current independent spec-review PASS. Comments editing plan inputs make that PASS stale through the existing process; a fresh PASS is required before the PR is ready or merged. A change required after the plan PR merged starts a new plan iteration after fresh PASS, opens exactly one new plan-only PR, and keeps the earlier merged PR and Apply blocked until the new one merges.
+- Apply begins from the verified merged current plan iteration on a fresh branch from the current target. Its existing apply skill enforces current review admission and refuses code work when the gate is closed. Implementation PR publication requires the workflow's current checks and integration review.
 - Archive is dispatched only after verified implementation merge; the session's archive workflow verifies release evidence and stops if it cannot. Archive completion is separate from release closeout.
 - Feedback on an active PR updates the same branch/PR. Merge facts come from direct provider reads of state, merge commit and target branch. Closed unmerged is not done. Done never creates a release, archive PR or next phase.
-- All human decisions, including merge, release authorization and scope choices, happen through tracker discussion or the explicit merge action. Sessions publish questions through the gateway and end the turn; they do not block on interactive DSH questions.
+- All human decisions, including merge, release authorization and scope choices, happen through tracker discussion or the explicit merge action. Sessions publish a question through the gateway and end the turn; they do not block on interactive DSH questions. The recorded pending question survives restart, and the first maintainer answer revision after it resumes the same lead session once. The phase stays `waiting-owner` with its intent label until the session publishes a real result.
 
 The new plugin adds no OpenSpec skill content. It requires an agent preset whose prompt/tool policy follows the issue-mode publication protocol; branch protection and the owner's repo permissions remain the hard guard against unauthorized merges.
 

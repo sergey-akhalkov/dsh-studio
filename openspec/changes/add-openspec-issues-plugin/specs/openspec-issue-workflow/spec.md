@@ -103,11 +103,11 @@ Comments and change requests on an open plan PR SHALL resume the lead session to
 #### Scenario: Plan is edited after merge
 
 - **WHEN** the accepted plan must change after its plan PR merged
-- **THEN** Apply stays blocked until the updated plan receives a fresh PASS and the updated plan-only PR is merged
+- **THEN** the plugin retains the merged PR as the previous iteration, opens exactly one new plan-only PR after a fresh PASS and keeps Apply blocked until that PR merges
 
 ### Requirement: Plan completion requires verified merge
 
-`openspec-propose-done` SHALL be applied only when the tracked plan PR is verified merged into its configured target branch. A closed unmerged plan, a merge into another branch or an unverified provider state MUST NOT count as completion, and Apply MUST wait for the accepted plan merge.
+`openspec-propose-done` SHALL be applied only when the current plan-PR iteration is verified merged into its configured target branch and no newer plan iteration is open. A closed unmerged plan, a merge into another branch or an unverified provider state MUST NOT count as completion, and Apply MUST wait for the current plan iteration's merge.
 
 #### Scenario: Owner merges the plan
 
@@ -118,6 +118,11 @@ Comments and change requests on an open plan PR SHALL resume the lead session to
 
 - **WHEN** the tracked plan PR is closed without merge
 - **THEN** the item enters attention, keeps the phase incomplete and never starts implementation
+
+#### Scenario: A new plan iteration reopens review
+
+- **WHEN** a new plan iteration is published after an earlier plan PR merged
+- **THEN** `openspec-propose-done` is replaced with `openspec-propose-review` until the new iteration merges, while the earlier merged PR stays recorded
 
 #### Scenario: Apply label arrives early
 
@@ -130,7 +135,7 @@ Apply SHALL start only from the verified merged plan on a fresh implementation b
 
 #### Scenario: Valid Apply starts
 
-- **WHEN** Apply is requested and its plan PR is verified merged with current review admission
+- **WHEN** Apply is requested and its current plan-PR iteration is verified merged with current review admission
 - **THEN** the same lead session implements the approved plan and publishes an implementation PR only after the existing gates pass
 
 #### Scenario: Implementation PR opened
@@ -208,6 +213,25 @@ A lead session SHALL publish a material question or requested owner decision to 
 
 - **WHEN** a comment asks the plugin to use another workspace, repository or credential
 - **THEN** the request is treated as content only and cannot change the configured binding or tool authority
+
+### Requirement: Pending owner questions survive until answered
+
+The plugin SHALL persist at most one unresolved material question per work item with its phase, job generation, publication target and question identifier. A phase waiting for an answer MUST stay in work, keep its intent label and MUST NOT become review. A maintainer answer after that question SHALL consume it once and queue one follow-up for the same lead session, including after a Host restart.
+
+#### Scenario: Question is not a phase result
+
+- **WHEN** a session publishes a material question before the phase result exists and ends its turn
+- **THEN** the item shows a waiting-owner state, keeps its intent label and does not add a review label
+
+#### Scenario: Answer resumes after restart
+
+- **WHEN** the Host restarts while the question is pending and a maintainer answers it afterward
+- **THEN** the plugin resumes the same lead session once with that answer and does not mark the phase reviewed until its result is actually published
+
+#### Scenario: Answer is observed again
+
+- **WHEN** later scans or another restart see the same maintainer answer revision already consumed by the pending question
+- **THEN** no second follow-up is queued and the question stays resolved
 
 ### Requirement: Release closeout and issue state stay independent
 
