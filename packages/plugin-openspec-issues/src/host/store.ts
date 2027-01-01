@@ -141,7 +141,8 @@ function invalid(reason: string): never {
 }
 
 function object(value: unknown, label: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) invalid(`${label} is not an object`)
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    invalid(`${label} is not an object`)
   return value as Record<string, unknown>
 }
 
@@ -152,12 +153,14 @@ function onlyKeys(value: Record<string, unknown>, allowed: readonly string[], la
 
 function requiredString(value: Record<string, unknown>, key: string, label: string): string {
   const field = value[key]
-  if (typeof field !== 'string' || field === '') invalid(`${label}.${key} is not a non-empty string`)
+  if (typeof field !== 'string' || field === '')
+    invalid(`${label}.${key} is not a non-empty string`)
   return field
 }
 
 function optionalString(value: Record<string, unknown>, key: string, label: string): void {
-  if (value[key] !== undefined && typeof value[key] !== 'string') invalid(`${label}.${key} is not a string`)
+  if (value[key] !== undefined && typeof value[key] !== 'string')
+    invalid(`${label}.${key} is not a string`)
 }
 
 function nonNegativeInteger(value: Record<string, unknown>, key: string, label: string): number {
@@ -176,8 +179,21 @@ const PHASES = new Set(['explore', 'propose', 'apply', 'archive'])
 const ITEM_STATES = new Set(['idle', 'working', 'waiting-owner', 'review', 'done', 'attention'])
 const OUTBOX_KINDS = new Set(['comment', 'artifact', 'pr', 'label', 'question'])
 const OUTBOX_STATES = new Set(['pending', 'sent', 'done', 'unknown', 'parked'])
-const JOB_STATES = new Set(['pending', 'dispatching', 'queued', 'unknown', 'completed', 'cancelled'])
-const OBSERVATION_REASONS = new Set(['intent', 'comments', 'question-answer', 'phase-start', 'reconcile'])
+const JOB_STATES = new Set([
+  'pending',
+  'dispatching',
+  'queued',
+  'unknown',
+  'completed',
+  'cancelled',
+])
+const OBSERVATION_REASONS = new Set([
+  'intent',
+  'comments',
+  'question-answer',
+  'phase-start',
+  'reconcile',
+])
 
 function phaseOf(value: unknown, label: string): void {
   if (typeof value !== 'string' || !PHASES.has(value)) invalid(`${label} is not a phase`)
@@ -187,17 +203,32 @@ function validateOutbox(value: unknown, label: string): void {
   const record = object(value, label)
   onlyKeys(
     record,
-    ['id', 'kind', 'state', 'marker', 'generation', 'phase', 'target', 'remoteId', 'url', 'payloadDigest', 'attempts', 'reason'],
+    [
+      'id',
+      'kind',
+      'state',
+      'marker',
+      'generation',
+      'phase',
+      'target',
+      'remoteId',
+      'url',
+      'payloadDigest',
+      'attempts',
+      'reason',
+    ],
     label,
   )
   requiredString(record, 'id', label)
   requiredString(record, 'marker', label)
   if (typeof record.kind !== 'string' || !OUTBOX_KINDS.has(record.kind)) invalid(`${label}.kind`)
-  if (typeof record.state !== 'string' || !OUTBOX_STATES.has(record.state)) invalid(`${label}.state`)
+  if (typeof record.state !== 'string' || !OUTBOX_STATES.has(record.state))
+    invalid(`${label}.state`)
   optionalInteger(record, 'generation', label)
   optionalInteger(record, 'attempts', label)
   if (record.phase !== undefined) phaseOf(record.phase, `${label}.phase`)
-  for (const key of ['target', 'remoteId', 'url', 'payloadDigest', 'reason']) optionalString(record, key, label)
+  for (const key of ['target', 'remoteId', 'url', 'payloadDigest', 'reason'])
+    optionalString(record, key, label)
 }
 
 function validatePr(value: unknown, label: string): void {
@@ -219,14 +250,21 @@ function validatePr(value: unknown, label: string): void {
 
 function validateQuestion(value: unknown, label: string): void {
   const record = object(value, label)
-  onlyKeys(record, ['id', 'phase', 'generation', 'target', 'commentId', 'publishedAt', 'consumedAnswers'], label)
+  onlyKeys(
+    record,
+    ['id', 'phase', 'generation', 'target', 'commentId', 'publishedAt', 'consumedAnswers'],
+    label,
+  )
   requiredString(record, 'id', label)
   phaseOf(record.phase, `${label}.phase`)
   nonNegativeInteger(record, 'generation', label)
   requiredString(record, 'target', label)
   requiredString(record, 'publishedAt', label)
   optionalString(record, 'commentId', label)
-  if (!Array.isArray(record.consumedAnswers) || record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
+  if (
+    !Array.isArray(record.consumedAnswers) ||
+    record.consumedAnswers.some((entry) => typeof entry !== 'string')
+  ) {
     invalid(`${label}.consumedAnswers`)
   }
 }
@@ -235,7 +273,17 @@ function validateJob(value: unknown, label: string): void {
   const record = object(value, label)
   onlyKeys(
     record,
-    ['id', 'requestId', 'generation', 'phase', 'promptDigest', 'state', 'cursor', 'prompt', 'createdAt'],
+    [
+      'id',
+      'requestId',
+      'generation',
+      'phase',
+      'promptDigest',
+      'state',
+      'cursor',
+      'prompt',
+      'createdAt',
+    ],
     label,
   )
   requiredString(record, 'id', label)
@@ -316,14 +364,21 @@ function validateItem(value: unknown, label: string): void {
   if (record.phase !== undefined) phaseOf(record.phase, `${label}.phase`)
   if (record.intent !== undefined) phaseOf(record.intent, `${label}.intent`)
   if (!ITEM_STATES.has(String(record.state))) invalid(`${label}.state`)
-  for (const key of ['changeName', 'lastCompletedJob', 'attentionReason']) optionalString(record, key, label)
+  for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
+    optionalString(record, key, label)
   if (record.managedLabels !== undefined) {
-    if (!Array.isArray(record.managedLabels) || record.managedLabels.some((entry) => typeof entry !== 'string')) {
+    if (
+      !Array.isArray(record.managedLabels) ||
+      record.managedLabels.some((entry) => typeof entry !== 'string')
+    ) {
       invalid(`${label}.managedLabels`)
     }
   }
   if (record.sessionHistory !== undefined) {
-    if (!Array.isArray(record.sessionHistory) || record.sessionHistory.some((entry) => typeof entry !== 'string')) {
+    if (
+      !Array.isArray(record.sessionHistory) ||
+      record.sessionHistory.some((entry) => typeof entry !== 'string')
+    ) {
       invalid(`${label}.sessionHistory`)
     }
   }
@@ -331,14 +386,22 @@ function validateItem(value: unknown, label: string): void {
   if (Object.values(processed).some((entry) => typeof entry !== 'string')) {
     invalid(`${label}.processedRevisions`)
   }
-  if (!Array.isArray(record.consumedAnswers) || record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
+  if (
+    !Array.isArray(record.consumedAnswers) ||
+    record.consumedAnswers.some((entry) => typeof entry !== 'string')
+  ) {
     invalid(`${label}.consumedAnswers`)
   }
   if (!Array.isArray(record.prs)) invalid(`${label}.prs`)
-  record.prs.forEach((entry, index) => validatePr(entry, `${label}.prs[${String(index)}]`))
+  for (const [index, entry] of record.prs.entries()) {
+    validatePr(entry, `${label}.prs[${String(index)}]`)
+  }
   if (!Array.isArray(record.outbox)) invalid(`${label}.outbox`)
-  record.outbox.forEach((entry, index) => validateOutbox(entry, `${label}.outbox[${String(index)}]`))
-  if (record.pendingQuestion !== undefined) validateQuestion(record.pendingQuestion, `${label}.pendingQuestion`)
+  for (const [index, entry] of record.outbox.entries()) {
+    validateOutbox(entry, `${label}.outbox[${String(index)}]`)
+  }
+  if (record.pendingQuestion !== undefined)
+    validateQuestion(record.pendingQuestion, `${label}.pendingQuestion`)
   if (record.job !== undefined) validateJob(record.job, `${label}.job`)
   if (record.pending !== undefined) validatePending(record.pending, `${label}.pending`)
 }

@@ -63,15 +63,41 @@ const PHASES = new Set(['explore', 'propose', 'apply', 'archive']);
 const ITEM_STATES = new Set(['idle', 'working', 'waiting-owner', 'review', 'done', 'attention']);
 const OUTBOX_KINDS = new Set(['comment', 'artifact', 'pr', 'label', 'question']);
 const OUTBOX_STATES = new Set(['pending', 'sent', 'done', 'unknown', 'parked']);
-const JOB_STATES = new Set(['pending', 'dispatching', 'queued', 'unknown', 'completed', 'cancelled']);
-const OBSERVATION_REASONS = new Set(['intent', 'comments', 'question-answer', 'phase-start', 'reconcile']);
+const JOB_STATES = new Set([
+    'pending',
+    'dispatching',
+    'queued',
+    'unknown',
+    'completed',
+    'cancelled',
+]);
+const OBSERVATION_REASONS = new Set([
+    'intent',
+    'comments',
+    'question-answer',
+    'phase-start',
+    'reconcile',
+]);
 function phaseOf(value, label) {
     if (typeof value !== 'string' || !PHASES.has(value))
         invalid(`${label} is not a phase`);
 }
 function validateOutbox(value, label) {
     const record = object(value, label);
-    onlyKeys(record, ['id', 'kind', 'state', 'marker', 'generation', 'phase', 'target', 'remoteId', 'url', 'payloadDigest', 'attempts', 'reason'], label);
+    onlyKeys(record, [
+        'id',
+        'kind',
+        'state',
+        'marker',
+        'generation',
+        'phase',
+        'target',
+        'remoteId',
+        'url',
+        'payloadDigest',
+        'attempts',
+        'reason',
+    ], label);
     requiredString(record, 'id', label);
     requiredString(record, 'marker', label);
     if (typeof record.kind !== 'string' || !OUTBOX_KINDS.has(record.kind))
@@ -107,13 +133,24 @@ function validateQuestion(value, label) {
     requiredString(record, 'target', label);
     requiredString(record, 'publishedAt', label);
     optionalString(record, 'commentId', label);
-    if (!Array.isArray(record.consumedAnswers) || record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
+    if (!Array.isArray(record.consumedAnswers) ||
+        record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
         invalid(`${label}.consumedAnswers`);
     }
 }
 function validateJob(value, label) {
     const record = object(value, label);
-    onlyKeys(record, ['id', 'requestId', 'generation', 'phase', 'promptDigest', 'state', 'cursor', 'prompt', 'createdAt'], label);
+    onlyKeys(record, [
+        'id',
+        'requestId',
+        'generation',
+        'phase',
+        'promptDigest',
+        'state',
+        'cursor',
+        'prompt',
+        'createdAt',
+    ], label);
     requiredString(record, 'id', label);
     requiredString(record, 'requestId', label);
     nonNegativeInteger(record, 'generation', label);
@@ -190,12 +227,14 @@ function validateItem(value, label) {
     for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
         optionalString(record, key, label);
     if (record.managedLabels !== undefined) {
-        if (!Array.isArray(record.managedLabels) || record.managedLabels.some((entry) => typeof entry !== 'string')) {
+        if (!Array.isArray(record.managedLabels) ||
+            record.managedLabels.some((entry) => typeof entry !== 'string')) {
             invalid(`${label}.managedLabels`);
         }
     }
     if (record.sessionHistory !== undefined) {
-        if (!Array.isArray(record.sessionHistory) || record.sessionHistory.some((entry) => typeof entry !== 'string')) {
+        if (!Array.isArray(record.sessionHistory) ||
+            record.sessionHistory.some((entry) => typeof entry !== 'string')) {
             invalid(`${label}.sessionHistory`);
         }
     }
@@ -203,15 +242,20 @@ function validateItem(value, label) {
     if (Object.values(processed).some((entry) => typeof entry !== 'string')) {
         invalid(`${label}.processedRevisions`);
     }
-    if (!Array.isArray(record.consumedAnswers) || record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
+    if (!Array.isArray(record.consumedAnswers) ||
+        record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
         invalid(`${label}.consumedAnswers`);
     }
     if (!Array.isArray(record.prs))
         invalid(`${label}.prs`);
-    record.prs.forEach((entry, index) => validatePr(entry, `${label}.prs[${String(index)}]`));
+    for (const [index, entry] of record.prs.entries()) {
+        validatePr(entry, `${label}.prs[${String(index)}]`);
+    }
     if (!Array.isArray(record.outbox))
         invalid(`${label}.outbox`);
-    record.outbox.forEach((entry, index) => validateOutbox(entry, `${label}.outbox[${String(index)}]`));
+    for (const [index, entry] of record.outbox.entries()) {
+        validateOutbox(entry, `${label}.outbox[${String(index)}]`);
+    }
     if (record.pendingQuestion !== undefined)
         validateQuestion(record.pendingQuestion, `${label}.pendingQuestion`);
     if (record.job !== undefined)
