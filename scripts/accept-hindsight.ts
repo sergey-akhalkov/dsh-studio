@@ -5546,7 +5546,13 @@ async function runLive(pre: PreflightResult): Promise<{
         } finally {
           await host.stop()
         }
-        const session = await runHeadlessTask(pre, paths, harness.cli, profile, memoryRecallPrompt)
+        const session = await runHeadlessTask(
+          pre,
+          paths,
+          harness.cli,
+          profile,
+          'Reply with only the word ok.',
+        )
         if (!headlessSessionSucceeded(session)) {
           throw new Error(`disabled-row session failed (exit ${String(session.exitCode)})`)
         }
