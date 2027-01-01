@@ -92,7 +92,8 @@ const DEFAULT_PROVIDER = 'deepseek'
 const DEFAULT_MODEL = 'deepseek-chat'
 const DEFAULT_BRANCH = 'main'
 const SESSION_TIMEOUT_MS = 6 * 60_000
-const RUNTIME_TIMEOUT_MS = 20 * 60_000
+// Cold uv extraction on Windows has exceeded 20 minutes on the acceptance PC.
+const RUNTIME_TIMEOUT_MS = 45 * 60_000
 const INSTALL_TIMEOUT_MS = 20 * 60_000
 const BUILD_TIMEOUT_MS = 10 * 60_000
 
