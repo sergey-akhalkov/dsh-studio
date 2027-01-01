@@ -694,7 +694,9 @@ export class OpenspecIssuesEngine {
         catch {
             pendingNext = undefined;
         }
-        const activeJob = before.job !== undefined && before.job.state !== 'cancelled' && before.job.state !== 'completed';
+        const activeJob = before.job !== undefined &&
+            before.job.state !== 'cancelled' &&
+            before.job.state !== 'completed';
         let startNext;
         this.#commit(key, (current) => {
             current.state = 'done';
