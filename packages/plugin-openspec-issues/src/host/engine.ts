@@ -919,6 +919,8 @@ export class OpenspecIssuesEngine {
     } catch {
       pendingNext = undefined
     }
+    const activeJob =
+      before.job !== undefined && before.job.state !== 'cancelled' && before.job.state !== 'completed'
     let startNext: Phase | undefined
     this.#commit(key, (current) => {
       current.state = 'done'
@@ -927,7 +929,7 @@ export class OpenspecIssuesEngine {
       current.publicationEvidence = undefined
       current.generation += 1
       current.pending = undefined
-      current.job = undefined
+      if (!activeJob) current.job = undefined
       current.attentionReason = undefined
       if (
         pendingNext !== undefined &&

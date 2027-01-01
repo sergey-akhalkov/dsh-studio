@@ -1,6 +1,11 @@
 import type { BindingConfig, ProviderKind, ResolvedConfig } from './config.js'
 import type { OpenspecIssuesEngine } from './engine.js'
-import type { IssueObservation, ProviderAdapter, PullObservation } from './provider-contract.js'
+import {
+  ProviderError,
+  type IssueObservation,
+  type ProviderAdapter,
+  type PullObservation,
+} from './provider-contract.js'
 import type { StateStore } from './store.js'
 
 export interface TimerApi {
@@ -175,7 +180,13 @@ export class Reconciler {
       const observations = new Map<number, IssueObservation>()
       for (const number of numbers) {
         if (!this.#checkActive(active)) return
-        const observation = await adapter.observeIssue(binding, number)
+        let observation: IssueObservation
+        try {
+          observation = await adapter.observeIssue(binding, number)
+        } catch (error) {
+          if (error instanceof ProviderError && error.code === 'not-found') continue
+          throw error
+        }
         if (!this.#checkActive(active)) return
         observations.set(number, observation)
       }
@@ -185,7 +196,13 @@ export class Reconciler {
         const pr = [...item.prs].reverse().find((entry) => entry.phase === item.phase)
         if (pr === undefined || pr.state === 'closed') continue
         if (!this.#checkActive(active)) return
-        const pull = await adapter.observePullRequest(binding, pr.number)
+        let pull: PullObservation
+        try {
+          pull = await adapter.observePullRequest(binding, pr.number)
+        } catch (error) {
+          if (error instanceof ProviderError && error.code === 'not-found') continue
+          throw error
+        }
         if (!this.#checkActive(active)) return
         pulls.push(pull)
       }

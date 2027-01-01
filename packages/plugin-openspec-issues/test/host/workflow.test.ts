@@ -470,4 +470,22 @@ describe('workflow decisions, labels, questions and merge completion', () => {
     await publish(engine, store, rebound.sessionId, { op: 'summary', body: 'New owner result' })
     expect(onlyItem(store).job?.id).toBe(rebound.job?.id)
   })
+
+  it('holds the next phase until the active turn ends when a merge arrives mid-turn', async () => {
+    const lane = setupLane()
+    const { sessionId, prNumber } = await proposeReview(lane)
+    const { engine, tracker, store, binding, sessions } = lane
+    const before = sessions.prompts.length
+    tracker.addLabel(1, 'openspec-apply')
+    await observe(engine, tracker, binding)
+    tracker.mergePull(prNumber)
+    await engine.processPull(binding, await tracker.observePullRequest(binding, prNumber))
+    const during = onlyItem(store)
+    expect(during.phase).toBe('apply')
+    expect(during.job).toBeDefined()
+    expect(sessions.prompts.length).toBe(before)
+    await finishTurn(sessions, engine, sessionId)
+    expect(sessions.prompts.length).toBe(before + 1)
+    expect(onlyItem(store).phase).toBe('apply')
+  })
 })

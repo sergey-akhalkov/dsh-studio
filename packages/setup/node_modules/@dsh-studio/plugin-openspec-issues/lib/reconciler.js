@@ -1,3 +1,4 @@
+import { ProviderError, } from './provider-contract.js';
 const ACTIVE_JOB_STATES = new Set(['queued', 'unknown', 'dispatching']);
 export class Reconciler {
     #config;
@@ -158,7 +159,15 @@ export class Reconciler {
             for (const number of numbers) {
                 if (!this.#checkActive(active))
                     return;
-                const observation = await adapter.observeIssue(binding, number);
+                let observation;
+                try {
+                    observation = await adapter.observeIssue(binding, number);
+                }
+                catch (error) {
+                    if (error instanceof ProviderError && error.code === 'not-found')
+                        continue;
+                    throw error;
+                }
                 if (!this.#checkActive(active))
                     return;
                 observations.set(number, observation);
@@ -172,7 +181,15 @@ export class Reconciler {
                     continue;
                 if (!this.#checkActive(active))
                     return;
-                const pull = await adapter.observePullRequest(binding, pr.number);
+                let pull;
+                try {
+                    pull = await adapter.observePullRequest(binding, pr.number);
+                }
+                catch (error) {
+                    if (error instanceof ProviderError && error.code === 'not-found')
+                        continue;
+                    throw error;
+                }
                 if (!this.#checkActive(active))
                     return;
                 pulls.push(pull);

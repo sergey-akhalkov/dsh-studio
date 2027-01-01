@@ -1,6 +1,6 @@
 import type { BindingConfig, ProviderKind, ResolvedConfig } from './config.js';
 import type { OpenspecIssuesEngine } from './engine.js';
-import type { ProviderAdapter } from './provider-contract.js';
+import { type ProviderAdapter } from './provider-contract.js';
 import type { StateStore } from './store.js';
 export interface TimerApi {
     setTimeout(callback: () => void, ms: number): unknown;
