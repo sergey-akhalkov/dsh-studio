@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync as nodeRenameSync, unlinkSync, writeFileSync, } from 'node:fs';
+import { mkdirSync, renameSync as nodeRenameSync, readFileSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { dirname } from 'node:path';
 export function emptyState() {
     return { version: 1, bindings: {}, items: {} };
@@ -25,23 +25,222 @@ function findForbidden(value, path = []) {
     }
     return undefined;
 }
-function assertState(value) {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-        throw new Error('openspec-issues: state is not an object');
+function invalid(reason) {
+    throw new Error(`openspec-issues: invalid state (${reason})`);
+}
+function object(value, label) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        invalid(`${label} is not an object`);
+    return value;
+}
+function onlyKeys(value, allowed, label) {
+    const known = new Set(allowed);
+    if (Object.keys(value).some((key) => !known.has(key)))
+        invalid(`${label} has an unknown field`);
+}
+function requiredString(value, key, label) {
+    const field = value[key];
+    if (typeof field !== 'string' || field === '')
+        invalid(`${label}.${key} is not a non-empty string`);
+    return field;
+}
+function optionalString(value, key, label) {
+    if (value[key] !== undefined && typeof value[key] !== 'string')
+        invalid(`${label}.${key} is not a string`);
+}
+function nonNegativeInteger(value, key, label) {
+    const field = value[key];
+    if (typeof field !== 'number' || !Number.isInteger(field) || field < 0) {
+        invalid(`${label}.${key} is not a non-negative integer`);
     }
-    const record = value;
+    return field;
+}
+function optionalInteger(value, key, label) {
+    if (value[key] !== undefined)
+        nonNegativeInteger(value, key, label);
+}
+const PHASES = new Set(['explore', 'propose', 'apply', 'archive']);
+const ITEM_STATES = new Set(['idle', 'working', 'waiting-owner', 'review', 'done', 'attention']);
+const OUTBOX_KINDS = new Set(['comment', 'artifact', 'pr', 'label', 'question']);
+const OUTBOX_STATES = new Set(['pending', 'sent', 'done', 'unknown', 'parked']);
+const JOB_STATES = new Set(['pending', 'dispatching', 'queued', 'unknown', 'completed', 'cancelled']);
+const OBSERVATION_REASONS = new Set(['intent', 'comments', 'question-answer', 'phase-start', 'reconcile']);
+function phaseOf(value, label) {
+    if (typeof value !== 'string' || !PHASES.has(value))
+        invalid(`${label} is not a phase`);
+}
+function validateOutbox(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['id', 'kind', 'state', 'marker', 'generation', 'phase', 'target', 'remoteId', 'url', 'payloadDigest', 'attempts', 'reason'], label);
+    requiredString(record, 'id', label);
+    requiredString(record, 'marker', label);
+    if (typeof record.kind !== 'string' || !OUTBOX_KINDS.has(record.kind))
+        invalid(`${label}.kind`);
+    if (typeof record.state !== 'string' || !OUTBOX_STATES.has(record.state))
+        invalid(`${label}.state`);
+    optionalInteger(record, 'generation', label);
+    optionalInteger(record, 'attempts', label);
+    if (record.phase !== undefined)
+        phaseOf(record.phase, `${label}.phase`);
+    for (const key of ['target', 'remoteId', 'url', 'payloadDigest', 'reason'])
+        optionalString(record, key, label);
+}
+function validatePr(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['phase', 'iteration', 'number', 'url', 'headBranch', 'targetBranch', 'state', 'mergeCommit'], label);
+    phaseOf(record.phase, `${label}.phase`);
+    nonNegativeInteger(record, 'iteration', label);
+    nonNegativeInteger(record, 'number', label);
+    requiredString(record, 'url', label);
+    requiredString(record, 'headBranch', label);
+    requiredString(record, 'targetBranch', label);
+    if (!['open', 'closed', 'merged'].includes(String(record.state)))
+        invalid(`${label}.state`);
+    optionalString(record, 'mergeCommit', label);
+}
+function validateQuestion(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['id', 'phase', 'generation', 'target', 'commentId', 'publishedAt', 'consumedAnswers'], label);
+    requiredString(record, 'id', label);
+    phaseOf(record.phase, `${label}.phase`);
+    nonNegativeInteger(record, 'generation', label);
+    requiredString(record, 'target', label);
+    requiredString(record, 'publishedAt', label);
+    optionalString(record, 'commentId', label);
+    if (!Array.isArray(record.consumedAnswers) || record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
+        invalid(`${label}.consumedAnswers`);
+    }
+}
+function validateJob(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['id', 'requestId', 'generation', 'phase', 'promptDigest', 'state', 'cursor', 'prompt', 'createdAt'], label);
+    requiredString(record, 'id', label);
+    requiredString(record, 'requestId', label);
+    nonNegativeInteger(record, 'generation', label);
+    phaseOf(record.phase, `${label}.phase`);
+    requiredString(record, 'promptDigest', label);
+    requiredString(record, 'createdAt', label);
+    if (!JOB_STATES.has(String(record.state)))
+        invalid(`${label}.state`);
+    optionalInteger(record, 'cursor', label);
+    optionalString(record, 'prompt', label);
+}
+function validatePending(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['key', 'phase', 'generation', 'reason'], label);
+    requiredString(record, 'key', label);
+    phaseOf(record.phase, `${label}.phase`);
+    nonNegativeInteger(record, 'generation', label);
+    if (!OBSERVATION_REASONS.has(String(record.reason)))
+        invalid(`${label}.reason`);
+}
+function validateBindingState(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, ['cursor', 'lastScanAt', 'lastFullSweepAt', 'backoffUntil', 'backoffMs', 'lastError'], label);
+    for (const key of ['cursor', 'lastScanAt', 'lastFullSweepAt', 'backoffUntil', 'lastError']) {
+        optionalString(record, key, label);
+    }
+    optionalInteger(record, 'backoffMs', label);
+}
+function validateItem(value, label) {
+    const record = object(value, label);
+    onlyKeys(record, [
+        'workItemId',
+        'bindingId',
+        'issueNumber',
+        'issueUrl',
+        'sessionId',
+        'workspaceId',
+        'agentPreset',
+        'phase',
+        'state',
+        'generation',
+        'planIteration',
+        'changeName',
+        'intent',
+        'managedLabels',
+        'processedRevisions',
+        'consumedAnswers',
+        'prs',
+        'outbox',
+        'pendingQuestion',
+        'job',
+        'pending',
+        'lastCompletedJob',
+        'attentionReason',
+        'sessionHistory',
+    ], label);
+    requiredString(record, 'workItemId', label);
+    requiredString(record, 'bindingId', label);
+    requiredString(record, 'issueUrl', label);
+    requiredString(record, 'sessionId', label);
+    requiredString(record, 'workspaceId', label);
+    requiredString(record, 'agentPreset', label);
+    nonNegativeInteger(record, 'issueNumber', label);
+    if (record.issueNumber < 1)
+        invalid(`${label}.issueNumber must be positive`);
+    nonNegativeInteger(record, 'generation', label);
+    nonNegativeInteger(record, 'planIteration', label);
+    if (record.phase !== undefined)
+        phaseOf(record.phase, `${label}.phase`);
+    if (record.intent !== undefined)
+        phaseOf(record.intent, `${label}.intent`);
+    if (!ITEM_STATES.has(String(record.state)))
+        invalid(`${label}.state`);
+    for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
+        optionalString(record, key, label);
+    if (record.managedLabels !== undefined) {
+        if (!Array.isArray(record.managedLabels) || record.managedLabels.some((entry) => typeof entry !== 'string')) {
+            invalid(`${label}.managedLabels`);
+        }
+    }
+    if (record.sessionHistory !== undefined) {
+        if (!Array.isArray(record.sessionHistory) || record.sessionHistory.some((entry) => typeof entry !== 'string')) {
+            invalid(`${label}.sessionHistory`);
+        }
+    }
+    const processed = object(record.processedRevisions, `${label}.processedRevisions`);
+    if (Object.values(processed).some((entry) => typeof entry !== 'string')) {
+        invalid(`${label}.processedRevisions`);
+    }
+    if (!Array.isArray(record.consumedAnswers) || record.consumedAnswers.some((entry) => typeof entry !== 'string')) {
+        invalid(`${label}.consumedAnswers`);
+    }
+    if (!Array.isArray(record.prs))
+        invalid(`${label}.prs`);
+    record.prs.forEach((entry, index) => validatePr(entry, `${label}.prs[${String(index)}]`));
+    if (!Array.isArray(record.outbox))
+        invalid(`${label}.outbox`);
+    record.outbox.forEach((entry, index) => validateOutbox(entry, `${label}.outbox[${String(index)}]`));
+    if (record.pendingQuestion !== undefined)
+        validateQuestion(record.pendingQuestion, `${label}.pendingQuestion`);
+    if (record.job !== undefined)
+        validateJob(record.job, `${label}.job`);
+    if (record.pending !== undefined)
+        validatePending(record.pending, `${label}.pending`);
+}
+function assertState(value) {
+    const record = object(value, 'root');
+    onlyKeys(record, ['version', 'bindings', 'items'], 'root');
     if (record.version !== 1) {
         throw new Error('openspec-issues: unsupported state version');
     }
-    if (typeof record.bindings !== 'object' || record.bindings === null || Array.isArray(record.bindings)) {
-        throw new Error('openspec-issues: state bindings are invalid');
-    }
-    if (typeof record.items !== 'object' || record.items === null || Array.isArray(record.items)) {
-        throw new Error('openspec-issues: state items are invalid');
-    }
-    const forbidden = findForbidden(record.items);
-    if (forbidden !== undefined) {
+    const bindings = object(record.bindings, 'bindings');
+    const items = object(record.items, 'items');
+    if (findForbidden(record) !== undefined) {
         throw new Error('openspec-issues: state contains a forbidden raw-content or secret field');
+    }
+    for (const [key, entry] of Object.entries(bindings)) {
+        if (key === '')
+            invalid('binding key is empty');
+        validateBindingState(entry, `bindings.${key}`);
+    }
+    for (const [key, entry] of Object.entries(items)) {
+        if (key === '')
+            invalid('item key is empty');
+        validateItem(entry, `items.${key}`);
+        if (entry.workItemId === undefined)
+            invalid(`items.${key}`);
     }
 }
 const LOCKS_KEY = Symbol.for('dsh-studio.openspec-issues.store-locks.v1');

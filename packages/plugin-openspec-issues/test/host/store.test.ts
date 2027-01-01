@@ -118,4 +118,47 @@ describe('openspec issues durable store', () => {
       expect(String(error)).not.toContain('leaked-value')
     }
   })
+
+  it('validates item and outbox structure and forbidden fields across the whole state', () => {
+    const invalidItems: unknown[] = [
+      null,
+      { ...item('id-1'), workItemId: '' },
+      { ...item('id-1'), sessionId: undefined },
+      { ...item('id-1'), outbox: [{ id: 'op', kind: 'comment', state: 'pending' }] },
+      { ...item('id-1'), outbox: [{ id: 'op', kind: 'bad', state: 'pending', marker: 'm' }] },
+      { ...item('id-1'), state: 'unknown' },
+    ]
+    for (const invalid of invalidItems) {
+      const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-store-'))
+      const file = join(dir, 'state.json')
+      writeFileSync(file, JSON.stringify({ version: 1, bindings: {}, items: { main_1: invalid } }), 'utf8')
+      expect(() => new StateStore(file).read()).toThrow(/invalid state|state/i)
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-store-'))
+    const file = join(dir, 'state.json')
+    writeFileSync(
+      file,
+      JSON.stringify({ version: 1, bindings: { main: { accessToken: 'bindings-secret' } }, items: {} }),
+      'utf8',
+    )
+    expect(() => new StateStore(file).read()).toThrow(/forbidden|state/i)
+    try {
+      new StateStore(file).read()
+    } catch (error) {
+      expect(String(error)).not.toContain('bindings-secret')
+    }
+
+    const store = new StateStore(join(dir, 'update.json'))
+    store.update((state) => {
+      state.bindings.main = { cursor: 'keep' }
+    })
+    const before = readFileSync(join(dir, 'update.json'), 'utf8')
+    expect(() =>
+      store.update((state) => {
+        state.items.bad = { ...item('bad'), outbox: [{ id: 'x', kind: 'comment', state: 'bogus', marker: 'm' }] }
+      }),
+    ).toThrow(/invalid state/)
+    expect(readFileSync(join(dir, 'update.json'), 'utf8')).toBe(before)
+  })
 })

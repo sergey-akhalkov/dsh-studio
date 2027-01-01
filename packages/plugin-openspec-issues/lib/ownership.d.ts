@@ -1,6 +1,6 @@
 export declare class OwnershipError extends Error {
-    readonly code: 'coordinator-active' | 'stale-owner' | 'invalid-lock';
-    constructor(code: 'coordinator-active' | 'stale-owner' | 'invalid-lock', message: string);
+    readonly code: 'coordinator-active' | 'stale-owner' | 'invalid-lock' | 'invalid-epoch';
+    constructor(code: 'coordinator-active' | 'stale-owner' | 'invalid-lock' | 'invalid-epoch', message: string);
 }
 export interface OwnerLease {
     readonly ownerId: string;
@@ -15,6 +15,9 @@ export interface AcquireOwnerOptions {
     pid?: number;
     isAlive?: (pid: number) => boolean;
     now?: () => string;
+    renameSync?: (from: string, to: string) => void;
+    guardTimeoutMs?: number;
+    guardStaleMs?: number;
 }
 /** Acquire the one local writer lock and fence later work by a monotonic epoch. */
 export declare function acquireOwner(root: string, options?: AcquireOwnerOptions): OwnerLease;

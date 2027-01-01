@@ -1,6 +1,8 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { acquireOwner, OwnershipError } from '../../lib/ownership.js'
 
@@ -58,5 +60,82 @@ describe('openspec issues local coordinator ownership', () => {
     lease.release()
     await expect(work).rejects.toThrow(/stale|released|owner/)
     expect(committed).toBe(false)
+  })
+
+  it('does not let a late release overwrite a newer owner or epoch', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    const old = acquireOwner(dir, { ownerId: 'old' })
+    const lock = join(dir, 'owner.lock')
+    const replacement = { ownerId: 'new', pid: process.pid, epoch: 9, acquiredAt: '2027-01-01T00:00:00.000Z' }
+    writeFileSync(lock, `${JSON.stringify(replacement)}\n`, 'utf8')
+    writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":9}\n', 'utf8')
+    old.release()
+    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ ownerId: 'new', epoch: 9 })
+    expect(JSON.parse(readFileSync(join(dir, 'owner.epoch.json'), 'utf8'))).toEqual({ epoch: 9 })
+    expect(() => old.assertCurrent()).toThrow(/stale|released|owner/)
+  })
+
+  it('fails closed on a corrupt epoch and preserves the old epoch when writing fails', () => {
+    const corrupt = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    writeFileSync(join(corrupt, 'owner.epoch.json'), '{"epoch":"bad"}\n', 'utf8')
+    expect(() => acquireOwner(corrupt, { ownerId: 'owner' })).toThrow(/epoch/i)
+    expect(() => acquireOwner(corrupt, { ownerId: 'owner' })).toThrow(/epoch/i)
+
+    const failing = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    writeFileSync(join(failing, 'owner.epoch.json'), '{"epoch":5}\n', 'utf8')
+    expect(() =>
+      acquireOwner(failing, {
+        ownerId: 'owner',
+        renameSync: () => {
+          throw new Error('rename failed')
+        },
+      }),
+    ).toThrow(/rename failed/)
+    expect(readFileSync(join(failing, 'owner.epoch.json'), 'utf8')).toContain('5')
+    expect(() => readFileSync(join(failing, 'owner.lock'), 'utf8')).toThrow()
+  })
+
+  it('allows exactly one winner when two processes race for a dead owner lock', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-race-'))
+    writeFileSync(
+      join(dir, 'owner.lock'),
+      JSON.stringify({ ownerId: 'dead', pid: 424242, epoch: 4, acquiredAt: '2027-01-01T00:00:00.000Z' }),
+      'utf8',
+    )
+    writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":4}\n', 'utf8')
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, '../../lib/ownership.js')).href
+    const script = [
+      `import { acquireOwner } from ${JSON.stringify(moduleUrl)}`,
+      'const [dir, ownerId] = process.argv.slice(1)',
+      "const lease = acquireOwner(dir, { ownerId, pid: process.pid, isAlive: (pid) => pid !== 424242 })",
+      "console.log('WIN:' + lease.epoch)",
+      'await new Promise((resolve) => setTimeout(resolve, 150))',
+      'lease.release()',
+    ].join('; ')
+    const children = ['alpha', 'beta'].map(
+      (name) =>
+        new Promise<{ code: number | null; output: string }>((resolve) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir, name], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+          let output = ''
+          child.stdout.on('data', (chunk: Buffer) => {
+            output += chunk.toString()
+          })
+          child.stderr.on('data', (chunk: Buffer) => {
+            output += chunk.toString()
+          })
+          child.on('close', (code) => resolve({ code, output }))
+        }),
+    )
+    const results = await Promise.all(children)
+    expect(results.filter((entry) => entry.code === 0)).toHaveLength(1)
+    expect(results.map((entry) => entry.output).join(' ')).toMatch(/WIN:5/)
+    expect(
+      results
+        .filter((entry) => entry.code !== 0)
+        .map((entry) => entry.output)
+        .join(' '),
+    ).toMatch(/coordinator/i)
   })
 })
