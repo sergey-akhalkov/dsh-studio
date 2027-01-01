@@ -181,6 +181,7 @@ export class TodRuntimeManager {
     #validated = false;
     #validatePromise;
     #refreshPromise;
+    #autoPromise;
     #timer;
     #onChange;
     #disposed = false;
@@ -662,7 +663,7 @@ export class TodRuntimeManager {
             }, delay);
             this.#timer.unref();
         };
-        void run().catch((error) => {
+        this.#autoPromise = run().catch((error) => {
             if (!this.#disposed)
                 this.#log(`OneDev CLI refresh scheduler failed: ${redactSecrets(String(error))}`);
         });
@@ -679,6 +680,12 @@ export class TodRuntimeManager {
         const running = this.#refreshPromise;
         if (running !== undefined)
             await running.catch(() => { });
+        const auto = this.#autoPromise;
+        if (auto !== undefined)
+            await auto;
+        const validating = this.#validatePromise;
+        if (validating !== undefined)
+            await validating.catch(() => { });
         await this.#removeLease();
     }
     /** Whether an executable path belongs to this manager's cache. */

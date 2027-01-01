@@ -29,6 +29,11 @@ jobs:
     outputs:
       versions: ${{ steps.read.outputs.versions }}
       validation_mode: ${{ steps.policy.outputs.validation_mode }}
+      release_version: ${{ steps.release.outputs.version }}
+      release_channel: ${{ steps.release.outputs.channel }}
+      release_publish: ${{ steps.release.outputs.publish }}
+      release_automated: ${{ steps.release.outputs.automated }}
+      release_sha: ${{ steps.release.outputs.release_sha }}
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -69,6 +74,13 @@ jobs:
         run: |
           versions=$(node scripts/ci-versions.ts)
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+      # Push-RC publication reads outputs from this job: a downstream job that
+      # uses always() with a skipped need exposes no outputs on GitHub Actions.
+      - name: Classify the pushed release commit for publication
+        id: release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: node scripts/check-automated-release.ts >> "$GITHUB_OUTPUT"
 
   # The only full gate. It validates the pushed commit, and the same run
   # publishes when the setup version in that commit has no tag yet.
@@ -246,8 +258,8 @@ jobs:
           fi
 
   publish:
-    needs: gate
-    if: needs.gate.outputs.publish == 'true'
+    needs: [prepare, gate]
+    if: needs.prepare.outputs.release_publish == 'true' || needs.gate.outputs.publish == 'true'
     runs-on: windows-latest
     environment:
       name: github-pages
@@ -262,7 +274,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ needs.gate.outputs.release_sha }}
+          ref: ${{ needs.prepare.outputs.release_sha || needs.gate.outputs.release_sha }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
@@ -320,10 +332,13 @@ jobs:
   # and its notes untouched. Automated releases consume their tracked notes file; manual
   # releases keep the generated-notes path, and v2.0.0 keeps its tracked migration note.
   release:
-    needs: [gate, publish]
+    needs: [prepare, gate, publish]
     if: |
       always() && needs.gate.result == 'success' && (
-        (needs.gate.outputs.publish == 'true' && needs.publish.result == 'success') ||
+        (
+          (needs.prepare.outputs.release_publish == 'true' || needs.gate.outputs.publish == 'true') &&
+          needs.publish.result == 'success'
+        ) ||
         needs.gate.outputs.resume_stage == 'release'
       )
     runs-on: ubuntu-latest
@@ -333,16 +348,16 @@ jobs:
       - name: Check out the release commit for the tracked release note
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.gate.outputs.release_sha }}
+          ref: ${{ needs.prepare.outputs.release_sha || needs.gate.outputs.release_sha }}
 
       - name: Create the GitHub Release and its tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: v${{ needs.gate.outputs.version }}
-          RELEASE_SHA: ${{ needs.gate.outputs.release_sha }}
-          AUTOMATED: ${{ needs.gate.outputs.automated }}
-          CHANNEL: ${{ needs.gate.outputs.channel }}
+          TAG: v${{ needs.prepare.outputs.release_version || needs.gate.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha || needs.gate.outputs.release_sha }}
+          AUTOMATED: ${{ needs.prepare.outputs.release_automated || needs.gate.outputs.automated }}
+          CHANNEL: ${{ needs.prepare.outputs.release_channel || needs.gate.outputs.channel }}
         run: |
           if [ "$CHANNEL" = "alpha" ] || [ "$CHANNEL" = "rc" ]; then
             PRERELEASE="--prerelease"
@@ -357,7 +372,7 @@ jobs:
             cat "$RUNNER_TEMP/generated-notes.md" release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
             gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA" ${PRERELEASE:-}
           elif [ "$AUTOMATED" = "true" ]; then
-            NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"
+            NOTES="release-notes/v${{ needs.prepare.outputs.release_version || needs.gate.outputs.version }}.md"
             if [ ! -s "$NOTES" ]; then
               echo "missing tracked release notes: $NOTES"
               exit 1

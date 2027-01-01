@@ -467,4 +467,34 @@ describe('runtime locking, automatic modes and disposal', () => {
     expect(existsSync(join(cacheDir, 'runtime.lock'))).toBe(false)
     expect(existsSync(join(cacheDir, 'versions', '4.7.0'))).toBe(false)
   })
+
+  it('waits for background validation before disposal completes', async () => {
+    const cacheDir = await workspace()
+    const binary = join(cacheDir, 'versions', '4.6.1', 'tod.exe')
+    mkdirSync(join(cacheDir, 'versions', '4.6.1'), { recursive: true })
+    writeFileSync(binary, 'binary-4.6.1')
+    const gate = deferred<boolean>()
+    const probeStarted = deferred<void>()
+    const { manager } = managerFor(
+      cacheDir,
+      { version: '4.6.1', binary: todBinary('4.6.1') },
+      {
+        probe: async () => {
+          probeStarted.resolve()
+          return gate.promise
+        },
+      },
+    )
+    manager.startAuto({ autoInstall: false, autoUpdate: false, refreshHours: 1 })
+    await probeStarted.promise
+    let disposed = false
+    const disposing = manager.dispose().then(() => {
+      disposed = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(disposed).toBe(false)
+    gate.resolve(true)
+    await disposing
+    expect(disposed).toBe(true)
+  })
 })
