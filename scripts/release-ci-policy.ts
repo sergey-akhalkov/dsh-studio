@@ -3,12 +3,7 @@ import { pathToFileURL } from 'node:url'
 import { valid } from 'semver'
 import { releaseChannel } from './lib/release-channel.ts'
 
-/**
- * Decide early in CI whether this run is an alpha release that skips the
- * affected-module Vitest step. Ordinary pushes, pull requests, and manual
- * validation runs still execute tests; static validation and setup validators
- * are never controlled here.
- */
+/** Choose the CI validation route before resolving the DSH matrix or starting validation. */
 
 const SHA = /^[0-9a-f]{40}$/u
 
@@ -64,15 +59,15 @@ function parseVersion(text: string): string | undefined {
   return undefined
 }
 
-/** Classify the checked-out event and produce the validate job's test policy. */
-export function classifyReleaseTestPolicy(options: PolicyOptions = {}): PolicyResult {
+/** Classify the checked-out event and produce the validate policy. */
+export function classifyReleaseCiPolicy(options: PolicyOptions = {}): PolicyResult {
   const command = options.command ?? defaultCommand
   const eventName = options.eventName ?? process.env.GITHUB_EVENT_NAME ?? ''
   const ref = options.ref ?? process.env.GITHUB_REF ?? ''
   const resumeSha = (options.resumeSha ?? process.env.RESUME_SHA ?? '').trim()
-  const runTests = (reason: string): PolicyResult => ({
+  const mode = (validationMode: 'skip' | 'full' | 'affected', reason: string): PolicyResult => ({
     code: 0,
-    outputs: { skip_tests: 'false' },
+    outputs: { validation_mode: validationMode },
     errors: [],
     reason,
   })
@@ -80,7 +75,9 @@ export function classifyReleaseTestPolicy(options: PolicyOptions = {}): PolicyRe
   try {
     let sha: string
     if (eventName === 'push') {
-      if (ref !== 'refs/heads/main') return runTests('a non-main push runs tests')
+      if (ref !== 'refs/heads/main') {
+        return mode('affected', 'a non-main push runs affected-module validation')
+      }
       const head = command('git', ['rev-parse', 'HEAD'])
       if (head.status !== 0) {
         return fail(`the pushed commit could not be read: ${detailOf(head)}`)
@@ -88,13 +85,15 @@ export function classifyReleaseTestPolicy(options: PolicyOptions = {}): PolicyRe
       sha = head.stdout.trim()
       if (!SHA.test(sha)) return fail('the pushed commit is not a 40-character SHA')
     } else if (eventName === 'workflow_dispatch') {
-      if (resumeSha === '') return runTests('a manual validation dispatch runs tests')
+      if (resumeSha === '') {
+        return mode('affected', 'a manual validation dispatch runs affected-module validation')
+      }
       if (!SHA.test(resumeSha)) {
         return fail('resume_sha must be the full 40-character release commit SHA')
       }
       sha = resumeSha
     } else {
-      return runTests('pull requests and other events run tests')
+      return mode('affected', 'pull requests and other events run affected-module validation')
     }
     const exists = command('git', ['cat-file', '-e', `${sha}^{commit}`])
     if (exists.status !== 0) {
@@ -119,23 +118,32 @@ export function classifyReleaseTestPolicy(options: PolicyOptions = {}): PolicyRe
       if (previous.status !== 0) {
         return fail(`the parent setup manifest could not be read: ${detailOf(previous)}`)
       }
-      previousVersion = parseVersion(previous.stdout) ?? ''
+      const parsed = parseVersion(previous.stdout)
+      if (parsed === undefined || valid(parsed) === null) {
+        return fail('the parent setup manifest carries no valid semver version')
+      }
+      previousVersion = parsed
     }
     if (version === previousVersion) {
-      return runTests('the commit does not change the shared version')
+      return mode('affected', 'the commit does not change the shared version')
     }
-    if (releaseChannel(version) !== 'alpha') {
-      return runTests(`release ${version} is not an alpha release`)
+    const channel = releaseChannel(version)
+    if (eventName === 'push') {
+      if (channel === 'alpha' || channel === 'rc') {
+        return mode('skip', `${channel} release ${version} skips validation`)
+      }
+      if (channel === 'stable') {
+        return mode('full', `stable release ${version} runs full validation`)
+      }
+      return mode('affected', `release ${version} is not a publishable channel`)
     }
-    return {
-      code: 0,
-      outputs: { skip_tests: 'true' },
-      errors: [],
-      reason: `alpha release ${version} skips the affected-module Vitest step`,
+    if (channel === 'stable') {
+      return mode('full', `stable recovery ${version} runs full validation`)
     }
+    return mode('affected', `recovery of ${channel} release ${version} is not supported`)
   } catch (error) {
     return fail(
-      `the release test policy could not be classified: ${error instanceof Error ? error.message : String(error)}`,
+      `the release CI policy could not be classified: ${error instanceof Error ? error.message : String(error)}`,
     )
   }
 }
@@ -157,12 +165,12 @@ export function main(argv: readonly string[], options: MainOptions = {}): number
     else if (arg === '--resume-sha') resumeSha = value
     else {
       const errorOut = options.errorOut ?? console.error
-      errorOut(`release-test-policy: unknown argument: ${arg}`)
+      errorOut(`release-ci-policy: unknown argument: ${arg}`)
       return 1
     }
     index += 1
   }
-  const result = classifyReleaseTestPolicy({ ...options, eventName, ref, resumeSha })
+  const result = classifyReleaseCiPolicy({ ...options, eventName, ref, resumeSha })
   if (result.code !== 0) {
     for (const error of result.errors) (options.errorOut ?? console.error)(error)
     return result.code
