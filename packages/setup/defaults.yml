@@ -218,6 +218,10 @@
 # task that reuses one Session, and removing the bundle deletes that task.
 - id: dsh-studio-weekly-git-cleanup
   disabled: true
+# Issue-driven OpenSpec orchestration is opt-in: enabling the row without a
+# valid binding performs no scan, creates no session and writes no tracker.
+- id: dsh-studio-openspec-issues
+  disabled: true
 # Remote agents ships disabled by default: enabling the bundle exposes only the
 # admin setup page until the owner enables cluster setup and creates identity.
 - id: dsh-studio-remote-agents

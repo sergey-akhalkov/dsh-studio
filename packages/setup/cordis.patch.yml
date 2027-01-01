@@ -75,6 +75,9 @@
       name: "@dsh-studio/plugin-onedev-cli"
     - id: dsh-studio-openspec
       name: "@dsh-studio/plugin-openspec"
+    - id: dsh-studio-openspec-issues
+      name: "@dsh-studio/plugin-openspec-issues"
+      disabled: true
     - id: dsh-studio-ponytail
       name: "@dsh-studio/plugin-ponytail"
     - id: dsh-studio-question-timeout

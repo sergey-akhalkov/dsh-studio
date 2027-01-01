@@ -1,0 +1,124 @@
+import type { BindingConfig } from './config.js';
+export interface ProviderCapabilities {
+    readonly issueComments: boolean;
+    readonly editOwnComment: boolean;
+    readonly threadedReplies: boolean;
+    readonly labels: boolean;
+    readonly labelEvents: boolean;
+    readonly pullRequests: boolean;
+    readonly mergeObservation: boolean;
+    readonly artifacts: boolean;
+    readonly htmlArtifacts: boolean;
+    readonly reactions: boolean;
+}
+export declare const DEFAULT_CAPABILITIES: ProviderCapabilities;
+export type ProviderErrorCode = 'unauthorized' | 'forbidden' | 'not-found' | 'rate-limited' | 'network' | 'invalid-response' | 'unsupported' | 'conflict';
+export declare class ProviderError extends Error {
+    readonly code: ProviderErrorCode;
+    readonly definite: boolean;
+    readonly status?: number | undefined;
+    readonly retryAfterMs?: number | undefined;
+    constructor(code: ProviderErrorCode, message: string, definite: boolean, status?: number | undefined, retryAfterMs?: number | undefined);
+}
+export interface NormalizedIssue {
+    readonly number: number;
+    readonly url: string;
+    readonly title: string;
+    readonly state: 'open' | 'closed';
+    readonly labels: readonly string[];
+    readonly author: string;
+    readonly updatedAt: string;
+}
+export interface NormalizedComment {
+    readonly id: string;
+    readonly revision: string;
+    readonly author: string;
+    readonly body: string;
+    readonly createdAt: string;
+    readonly updatedAt?: string;
+    readonly kind: 'issue-comment' | 'review-comment' | 'review';
+    readonly resolved?: boolean;
+    readonly threadId?: string;
+    readonly replyToId?: string;
+    readonly reviewState?: string;
+    readonly path?: string;
+    readonly line?: number;
+}
+export interface NormalizedPullRequest {
+    readonly number: number;
+    readonly url: string;
+    readonly title: string;
+    readonly state: 'open' | 'closed' | 'merged';
+    readonly headBranch: string;
+    readonly baseBranch: string;
+    readonly headSha?: string;
+    readonly mergeCommit?: string;
+    readonly labels: readonly string[];
+    readonly body: string;
+    readonly author?: string;
+}
+export interface NormalizedLabelEvent {
+    readonly id: string;
+    readonly action: 'added' | 'removed';
+    readonly label: string;
+    readonly actor: string;
+    readonly createdAt: string;
+}
+export interface IssueObservation {
+    readonly issue: NormalizedIssue;
+    readonly comments: readonly NormalizedComment[];
+    readonly labelEvents?: readonly NormalizedLabelEvent[];
+}
+export interface PullObservation {
+    readonly pullRequest: NormalizedPullRequest;
+    readonly comments: readonly NormalizedComment[];
+    readonly labelEvents?: readonly NormalizedLabelEvent[];
+}
+export interface ProviderScan {
+    readonly issues: readonly NormalizedIssue[];
+    readonly cursor?: string;
+}
+export interface RemoteRef {
+    readonly id: string;
+    readonly url?: string;
+}
+export interface CommentInput {
+    readonly target: 'issue' | 'pr';
+    readonly number: number;
+    readonly body: string;
+    readonly marker: string;
+    readonly existingId?: string;
+}
+export interface PullRequestInput {
+    readonly number?: number;
+    readonly headBranch: string;
+    readonly baseBranch: string;
+    readonly title: string;
+    readonly body: string;
+    readonly marker: string;
+}
+export interface LabelTarget {
+    readonly target: 'issue' | 'pr';
+    readonly number: number;
+}
+export interface ProviderAdapter {
+    readonly kind: 'github' | 'onedev';
+    readonly capabilities: ProviderCapabilities;
+    getActor(): Promise<string>;
+    isMaintainer(binding: BindingConfig, actor: string): Promise<boolean>;
+    listCandidateIssues(binding: BindingConfig, since?: string): Promise<ProviderScan>;
+    observeIssue(binding: BindingConfig, number: number): Promise<IssueObservation>;
+    observePullRequest(binding: BindingConfig, number: number): Promise<PullObservation>;
+    findPullRequest(binding: BindingConfig, headBranch: string, baseBranch: string, marker?: string): Promise<NormalizedPullRequest | undefined>;
+    upsertComment(binding: BindingConfig, input: CommentInput): Promise<RemoteRef>;
+    ensurePullRequest(binding: BindingConfig, input: PullRequestInput): Promise<NormalizedPullRequest>;
+    setLabel(binding: BindingConfig, target: LabelTarget, label: string, present: boolean): Promise<void>;
+    publishArtifact?(binding: BindingConfig, target: LabelTarget, name: string, mediaType: string, bytes: Uint8Array, marker: string): Promise<RemoteRef>;
+    findArtifact?(binding: BindingConfig, target: LabelTarget, marker: string, name: string, mediaType: string): Promise<RemoteRef | undefined>;
+}
+export declare function markerFor(id: string): string;
+export declare function markerOf(text: string): string | undefined;
+export declare function hasMarker(text: string, marker: string): boolean;
+export declare function withMarker(body: string, marker: string): string;
+export declare function revisionOf(id: string, body: string, updatedAt: string, context?: string): string;
+export declare function isRateLimitStatus(status: number, headers: Record<string, string | undefined>): boolean;

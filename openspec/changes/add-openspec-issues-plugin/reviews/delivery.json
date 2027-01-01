@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "planPr": {
+    "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/139",
+    "state": "merged",
+    "mergeCommit": "01985ed8779f00835139e0a3ac9a267cc086bac2"
+  },
+  "implementationPr": {
+    "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/140",
+    "state": "open"
+  }
+}
