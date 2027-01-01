@@ -397,7 +397,7 @@ function sanitizeStrictJson(raw, path, sensitive, opaqueRef, allowedKeys, what) 
                 throw new SanitizerError('unknown-operation-field', `${fieldPath} is not a classified ${what} field`, { path: fieldPath, opaqueRef });
             }
             if (key === 'last_status_code') {
-                if (typeof entry !== 'number' || !Number.isFinite(entry)) {
+                if (entry !== null && (typeof entry !== 'number' || !Number.isFinite(entry))) {
                     throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
                         path: fieldPath,
                         opaqueRef,

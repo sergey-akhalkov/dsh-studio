@@ -528,7 +528,7 @@ function sanitizeStrictJson(
         )
       }
       if (key === 'last_status_code') {
-        if (typeof entry !== 'number' || !Number.isFinite(entry)) {
+        if (entry !== null && (typeof entry !== 'number' || !Number.isFinite(entry))) {
           throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
             path: fieldPath,
             opaqueRef,

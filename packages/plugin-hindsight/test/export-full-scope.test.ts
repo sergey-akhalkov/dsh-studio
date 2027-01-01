@@ -787,7 +787,7 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
             operation_id: 'op-webhook-retry',
             operation_type: 'webhook_delivery',
             result_metadata: {
-              last_status_code: 0,
+              last_status_code: null,
               last_response_body: '',
               last_attempt_at: '2026-12-30T09:10:00Z',
               last_retry_error: 'request timed out',
