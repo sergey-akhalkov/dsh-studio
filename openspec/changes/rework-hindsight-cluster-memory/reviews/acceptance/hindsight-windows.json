@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "kind": "hindsight-windows-acceptance",
-  "startedAt": "2026-12-31T11:09:31.290Z",
-  "finishedAt": "2026-12-31T11:09:31.342Z",
-  "durationMs": 52,
-  "result": "blocked",
+  "startedAt": "2027-01-01T21:17:21.593Z",
+  "finishedAt": "2027-01-01T21:45:02.423Z",
+  "durationMs": 1660830,
+  "result": "pass",
   "commit": {
-    "head": "263fe276f9658d7bf39317753b6f5c50b2c147f6",
-    "branch": "release-rc129",
+    "head": "5089e6e47b850cce461fac4a8aa26a2c10d9e30f",
+    "branch": "hindsight-credential-reuse",
     "dirty": false
   },
   "os": {
@@ -19,26 +19,541 @@
   "invocation": {
     "live": true,
     "profile": "acceptance",
-    "branch": "main",
+    "branch": "acceptance-1798838241437",
     "llmProvider": "deepseek",
     "llmModel": "deepseek-chat",
-    "testRemoteKind": null,
-    "clusterPcCount": 0,
+    "testRemoteKind": "https",
+    "clusterPcCount": 2,
     "report": "openspec/changes/rework-hindsight-cluster-memory/reviews/acceptance/hindsight-windows.json",
     "dshHome": "fresh-temp"
   },
-  "generations": [],
-  "restores": [],
+  "llmKeySource": "env:DEEPSEEK_API_KEY",
+  "runtime": {
+    "generation": "1.4.1+1.4.1-fcf6fc8901bc",
+    "embed": "1.4.1",
+    "api": "1.4.1",
+    "python": "3.12",
+    "uv": "uv 0.11.17 (a33a629d6 2026-05-28 x86_64-pc-windows-msvc)",
+    "createdAt": "2027-01-01T19:46:41.648Z",
+    "manifestSha256": "5b3b5238fd667b6a9abb3fd46d6fa9a965a26d409ff4952884dce08c15d40a63",
+    "checksumEntries": 50764,
+    "apiVersion": "1.4.1",
+    "health": "healthy"
+  },
+  "generations": [
+    {
+      "label": "full-generation",
+      "generationId": "snap-340d0e70787ebf0ebbd1824d",
+      "parentId": null,
+      "commit": "d16abab930fd682d27ce922f17b65e3254b31d12",
+      "contentHash": "8febfd650642c1b658cbdc0b092cc8510720d75430de6ae7a2edbce09c4c6eec",
+      "logicalClock": 1,
+      "writerNodeId": "acceptance-writer",
+      "checksumCount": 25,
+      "checksumsDigest": "9442f6ad5e5ba270b6f6f7eeab6f60109d542e2647ff35fd5b283ebdc4b0cc87",
+      "operationHistoryCount": 6,
+      "operationHistoryChecksum": "612909912cedd3dcee5fadda574b0cd298cd286b8048ab06734509a7b141a36a",
+      "operationHistoryStatusCounts": {
+        "processing": 5,
+        "pending": 1
+      },
+      "banks": [
+        {
+          "bankId": "acceptance-memory",
+          "counts": {
+            "documents": 8,
+            "facts": 7,
+            "observations": 8,
+            "mentalModels": 0,
+            "knowledgePages": 1,
+            "directives": 1,
+            "attachments": 0,
+            "includesHistory": true
+          },
+          "fileCount": 24,
+          "webhookCount": 1
+        }
+      ],
+      "published": true
+    },
+    {
+      "label": "second-export",
+      "generationId": "snap-386cb9f1d2369dc34f6b6eb0",
+      "parentId": "snap-340d0e70787ebf0ebbd1824d",
+      "commit": "57c4b887e981b9288c30b7d486e9ee96a82041eb",
+      "contentHash": "ba1a39920adf971f10dc50998fee0c792eb728a46d1825041593e098688b6c19",
+      "logicalClock": 3,
+      "writerNodeId": "acceptance-writer",
+      "checksumCount": 25,
+      "checksumsDigest": "95b5a1e98a501c9a9e31d44fd005755933fa29a11f2c8a5b316c75089be6c020",
+      "operationHistoryCount": 6,
+      "operationHistoryChecksum": "612909912cedd3dcee5fadda574b0cd298cd286b8048ab06734509a7b141a36a",
+      "operationHistoryStatusCounts": {
+        "processing": 5,
+        "pending": 1
+      },
+      "banks": [
+        {
+          "bankId": "acceptance-memory",
+          "counts": {
+            "documents": 8,
+            "facts": 7,
+            "observations": 8,
+            "mentalModels": 0,
+            "knowledgePages": 1,
+            "directives": 1,
+            "attachments": 0,
+            "includesHistory": true
+          },
+          "fileCount": 24,
+          "webhookCount": 1
+        }
+      ],
+      "published": true
+    }
+  ],
+  "restores": [
+    {
+      "label": "matching",
+      "generationId": "snap-340d0e70787ebf0ebbd1824d",
+      "source": "remote",
+      "status": "ready",
+      "historyEntries": 6,
+      "operationHistoryStatusCounts": {
+        "processing": 5,
+        "pending": 1
+      },
+      "webhookStatuses": [
+        "attached"
+      ],
+      "queueRows": {
+        "pending": 0,
+        "processing": 1
+      },
+      "countsVerified": true,
+      "embeddingsVerified": true,
+      "checksumsVerified": true
+    },
+    {
+      "label": "missing",
+      "generationId": "snap-340d0e70787ebf0ebbd1824d",
+      "source": "remote",
+      "status": "ready",
+      "historyEntries": 6,
+      "operationHistoryStatusCounts": {
+        "processing": 5,
+        "pending": 1
+      },
+      "webhookStatuses": [
+        "missing-reference"
+      ],
+      "queueRows": {
+        "pending": 0,
+        "processing": 1
+      },
+      "countsVerified": true,
+      "embeddingsVerified": true,
+      "checksumsVerified": true
+    },
+    {
+      "label": "restart",
+      "generationId": "snap-340d0e70787ebf0ebbd1824d",
+      "source": "remote",
+      "status": "ready",
+      "historyEntries": 6,
+      "operationHistoryStatusCounts": {
+        "processing": 5,
+        "pending": 1
+      },
+      "webhookStatuses": [
+        "attached"
+      ],
+      "queueRows": {
+        "pending": 0,
+        "processing": 1
+      },
+      "countsVerified": true,
+      "embeddingsVerified": true,
+      "checksumsVerified": true
+    },
+    {
+      "label": "idempotent",
+      "generationId": "snap-386cb9f1d2369dc34f6b6eb0",
+      "source": "remote",
+      "status": "ready",
+      "historyEntries": 6,
+      "operationHistoryStatusCounts": {
+        "processing": 5,
+        "pending": 1
+      },
+      "webhookStatuses": [
+        "attached"
+      ],
+      "queueRows": {
+        "pending": 0,
+        "processing": 1
+      },
+      "countsVerified": true,
+      "embeddingsVerified": true,
+      "checksumsVerified": true
+    }
+  ],
   "operationHistory": {
-    "statusCounts": {},
-    "entries": 0
+    "statusCounts": {
+      "processing": 5,
+      "pending": 1
+    },
+    "entries": 6,
+    "artifactChecksum": "612909912cedd3dcee5fadda574b0cd298cd286b8048ab06734509a7b141a36a"
+  },
+  "merge": {
+    "status": "merged",
+    "documentIds": [
+      "doc-new"
+    ],
+    "skipped": {
+      "inCommonAncestor": 2,
+      "inWinner": 1,
+      "deleted": 1,
+      "invalid": 0
+    },
+    "importedDocuments": 1,
+    "loserArchiveRetained": true,
+    "winnerConflictPreserved": true,
+    "winnerDeletionNotResurrected": true,
+    "loserMarkersNotImported": true,
+    "manualQueueRequired": false,
+    "servingAfterMerge": true
   },
   "failover": {
-    "pcCount": 0,
-    "timeline": [],
-    "status": "pending"
+    "pcCount": 2,
+    "timeline": [
+      {
+        "at": "2027-01-01T21:44:40.651Z",
+        "phase": "failover",
+        "event": "single memory writer active and second voter follows",
+        "status": "passed",
+        "detail": "writer=node-f26aeece554b75c0 generation=0a159ebbd054aff63fc8807418a506b36cbc8914"
+      },
+      {
+        "at": "2027-01-01T21:44:40.651Z",
+        "phase": "failover",
+        "event": "initial writer runtime removed while durable state was kept",
+        "status": "passed"
+      },
+      {
+        "at": "2027-01-01T21:44:40.651Z",
+        "phase": "failover",
+        "event": "surviving voter restored the generation before serving in emergency mode",
+        "status": "passed",
+        "detail": "takeoverMs=350021 absenceTimeoutMs=45000"
+      },
+      {
+        "at": "2027-01-01T21:44:40.651Z",
+        "phase": "failover",
+        "event": "returned voter yielded to the current owner and did not serve memory",
+        "status": "passed",
+        "detail": "returnMs=160250"
+      },
+      {
+        "at": "2027-01-01T21:44:40.651Z",
+        "phase": "failover",
+        "event": "second voter kept serving while the returned voter yielded",
+        "status": "passed"
+      },
+      {
+        "at": "2027-01-01T21:44:40.651Z",
+        "phase": "failover",
+        "event": "two-voter removal and return completed with one healthy writer",
+        "status": "passed",
+        "detail": "writer=node-f7a89840b7a4ecd1 remoteRequests=1096"
+      }
+    ],
+    "status": "passed"
   },
-  "timeline": [],
+  "timeline": [
+    {
+      "at": "2027-01-01T21:17:22.950Z",
+      "phase": "install",
+      "event": "candidate-build passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:17:46.037Z",
+      "phase": "install",
+      "event": "candidate build installed into throwaway profile",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:17:46.037Z",
+      "phase": "install",
+      "event": "candidate-install passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:18:31.466Z",
+      "phase": "runtime",
+      "event": "plugin staged latest stable compatible runtime",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:18:31.466Z",
+      "phase": "runtime",
+      "event": "runtime-staging passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:19:15.261Z",
+      "phase": "standalone",
+      "event": "real Hindsight retain and recall succeeded",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:19:15.261Z",
+      "phase": "standalone",
+      "event": "standalone-retain passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:21:05.580Z",
+      "phase": "standalone",
+      "event": "normal Harness restart reopened durable store and recalled",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:21:05.580Z",
+      "phase": "standalone",
+      "event": "standalone-restart-recall passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:23:28.664Z",
+      "phase": "standalone",
+      "event": "forced Hindsight process stop recovered from durable store",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:23:28.664Z",
+      "phase": "standalone",
+      "event": "standalone-forced-stop-recall passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:24:33.536Z",
+      "phase": "standalone",
+      "event": "corrupt/locked store refused without empty replacement",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:24:33.536Z",
+      "phase": "standalone",
+      "event": "standalone-corrupt-locked-refusal passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:25:18.503Z",
+      "phase": "gateway",
+      "event": "gateway and writer diagnostics verified",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:25:18.503Z",
+      "phase": "gateway",
+      "event": "diagnose-gateway-writer passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:25:36.888Z",
+      "phase": "row",
+      "event": "disabled Hindsight row stopped tools and injection",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:25:36.888Z",
+      "phase": "row",
+      "event": "row-disable passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:26:08.186Z",
+      "phase": "cluster",
+      "event": "cluster transition preserved standalone store without merging",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:26:08.186Z",
+      "phase": "cluster",
+      "event": "cluster-isolation passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:26:50.363Z",
+      "phase": "webhook",
+      "event": "real signed webhook delivery, rotation and deletion succeeded",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:26:50.363Z",
+      "phase": "webhook",
+      "event": "webhook-delivery-rotate-delete passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:26:55.229Z",
+      "phase": "webhook",
+      "event": "raw export contained pending and processing credential-bearing webhook rows",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:26:55.229Z",
+      "phase": "webhook",
+      "event": "pending-processing-webhook-ops passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:27:02.725Z",
+      "phase": "backup",
+      "event": "complete sanitized full generation published to the owner test remote",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:27:02.725Z",
+      "phase": "backup",
+      "event": "full-generation-publish passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:27:44.096Z",
+      "phase": "restore",
+      "event": "restore with matching protected sidecar reattached webhook without replay",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:27:45.359Z",
+      "phase": "restore",
+      "event": "restore-matching-sidecar passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:28:29.400Z",
+      "phase": "restore",
+      "event": "restore without sidecar left webhook disabled with no delivery attempt",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:28:30.724Z",
+      "phase": "restore",
+      "event": "restore-missing-sidecar passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:30:04.508Z",
+      "phase": "restore",
+      "event": "process restart and repeated export/restore preserved history without duplicates",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:30:07.473Z",
+      "phase": "restore",
+      "event": "restore-restart-idempotent passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:30:15.182Z",
+      "phase": "merge",
+      "event": "conflict merge report",
+      "status": "info",
+      "detail": "automatic conflict merge for bank merge-winner: 1 unique document(s)"
+    },
+    {
+      "at": "2027-01-01T21:30:15.775Z",
+      "phase": "merge",
+      "event": "unique-document merge kept winner rules and retained the sanitized loser archive",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:30:15.775Z",
+      "phase": "merge",
+      "event": "conflict-merge passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:31:57.539Z",
+      "phase": "settings",
+      "event": "owner-confirmed Settings first-run, credentials and reconfiguration succeeded",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:31:57.542Z",
+      "phase": "settings",
+      "event": "settings-owner-flow passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:36:10.379Z",
+      "phase": "failover",
+      "event": "single memory writer active and second voter follows",
+      "status": "passed",
+      "detail": "writer=node-f26aeece554b75c0 generation=0a159ebbd054aff63fc8807418a506b36cbc8914"
+    },
+    {
+      "at": "2027-01-01T21:36:11.788Z",
+      "phase": "failover",
+      "event": "initial writer runtime removed while durable state was kept",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:42:00.400Z",
+      "phase": "failover",
+      "event": "surviving voter restored the generation before serving in emergency mode",
+      "status": "passed",
+      "detail": "takeoverMs=350021 absenceTimeoutMs=45000"
+    },
+    {
+      "at": "2027-01-01T21:44:40.650Z",
+      "phase": "failover",
+      "event": "returned voter yielded to the current owner and did not serve memory",
+      "status": "passed",
+      "detail": "returnMs=160250"
+    },
+    {
+      "at": "2027-01-01T21:44:40.650Z",
+      "phase": "failover",
+      "event": "second voter kept serving while the returned voter yielded",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:44:40.650Z",
+      "phase": "failover",
+      "event": "two-voter removal and return completed with one healthy writer",
+      "status": "passed",
+      "detail": "writer=node-f7a89840b7a4ecd1 remoteRequests=1096"
+    },
+    {
+      "at": "2027-01-01T21:44:40.651Z",
+      "phase": "failover",
+      "event": "two-voter writer removal, emergency restore-before-serving and returning-node yield verified across real peer processes",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:44:40.651Z",
+      "phase": "failover",
+      "event": "two-voter-failover-return passed",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:44:58.578Z",
+      "phase": "sanitization",
+      "event": "old, rotated and current webhook sentinels absent from shared artifacts, logs and report evidence",
+      "status": "passed"
+    },
+    {
+      "at": "2027-01-01T21:44:58.578Z",
+      "phase": "sanitization",
+      "event": "sentinel-absence passed",
+      "status": "passed"
+    }
+  ],
   "checks": [
     {
       "id": "platform-win32",
@@ -71,7 +586,7 @@
       "status": "passed",
       "details": {
         "location": "os-temp",
-        "existed": false,
+        "existed": true,
         "fresh": true
       }
     },
@@ -79,22 +594,28 @@
       "id": "llm-key",
       "area": "preflight",
       "required": true,
-      "status": "blocked",
-      "reason": "no real LLM key found in HINDSIGHT_API_LLM_API_KEY, DEEPSEEK_API_KEY, HINDSIGHT_LLM_API_KEY, or the fresh DSH credential store"
+      "status": "passed",
+      "details": {
+        "source": "env:DEEPSEEK_API_KEY"
+      }
     },
     {
       "id": "test-remote-format",
       "area": "preflight",
       "required": true,
-      "status": "blocked",
-      "reason": "--test-remote is required"
+      "status": "passed",
+      "details": {
+        "kind": "https"
+      }
     },
     {
       "id": "cluster-pcs",
       "area": "preflight",
       "required": true,
-      "status": "blocked",
-      "reason": "--cluster-pcs is required"
+      "status": "passed",
+      "details": {
+        "count": 2
+      }
     },
     {
       "id": "dsh-cli",
@@ -115,151 +636,480 @@
       "id": "candidate-build",
       "area": "install",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "build": "passed",
+        "generate": "passed"
+      }
     },
     {
       "id": "candidate-install",
       "area": "install",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "build": "passed",
+        "generate": "passed",
+        "profileCreated": true,
+        "installerExit": 0,
+        "setupBundleSelected": true,
+        "hindsightRowMounted": true,
+        "cliSource": "installed"
+      }
     },
     {
       "id": "runtime-staging",
       "area": "runtime",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "generation": "1.4.1+1.4.1-fcf6fc8901bc",
+        "embed": "1.4.1",
+        "api": "1.4.1",
+        "python": "3.12",
+        "uv": "uv 0.11.17 (a33a629d6 2026-05-28 x86_64-pc-windows-msvc)",
+        "manifestSha256": "5b3b5238fd667b6a9abb3fd46d6fa9a965a26d409ff4952884dce08c15d40a63",
+        "apiVersion": "1.4.1",
+        "checksumEntries": 50764
+      }
     },
     {
       "id": "standalone-retain",
       "area": "standalone",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "bankId": "acceptance-memory",
+        "retained": true,
+        "recallContainsToken": true,
+        "gatewayConfigured": true
+      }
     },
     {
       "id": "standalone-restart-recall",
       "area": "standalone",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "normalRestart": true,
+        "durableStoreReopened": true,
+        "freshSessionRecalled": true
+      }
     },
     {
       "id": "standalone-forced-stop-recall",
       "area": "standalone",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "forcedStop": true,
+        "durableStoreReopened": true,
+        "freshSessionRecalled": true
+      }
     },
     {
       "id": "standalone-corrupt-locked-refusal",
       "area": "standalone",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
-    },
-    {
-      "id": "cluster-isolation",
-      "area": "cluster",
-      "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "lockedRefused": true,
+        "corruptRefused": true,
+        "emptyReinitializationPrevented": true,
+        "recoveredAfterRepair": true
+      }
     },
     {
       "id": "diagnose-gateway-writer",
       "area": "gateway",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "policy": "standalone",
+        "ready": true,
+        "health": "healthy",
+        "runtimeVersion": "1.4.1",
+        "apiVersion": "1.4.1",
+        "gateway": "http://127.0.0.1:61138",
+        "gatewayInEffectiveConfig": true,
+        "hindsightLoopbackOnly": true,
+        "writer": {
+          "nodeIdHash": "25bf8e1a2393",
+          "generation": 1,
+          "ownershipMode": "normal"
+        }
+      }
     },
     {
       "id": "row-disable",
       "area": "row",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "rowDisabledInComposition": true,
+        "memoryServicesStopped": true,
+        "toolsInjectionStopped": true,
+        "hindsightToolsAbsent": true,
+        "hindsightInjectionAbsent": true
+      }
+    },
+    {
+      "id": "cluster-isolation",
+      "area": "cluster",
+      "required": true,
+      "status": "passed",
+      "details": {
+        "detachedPreserved": true,
+        "standaloneBankNotMerged": true,
+        "isolatedActivationDirectory": true,
+        "standaloneBytesUnchanged": true
+      }
     },
     {
       "id": "webhook-delivery-rotate-delete",
       "area": "webhook",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "oldDelivered": true,
+        "rotatedDelivered": true,
+        "signaturesVerified": true,
+        "authorizationHeadersVerified": true,
+        "urlUserinfoAndQueryVerified": true,
+        "combinedUserinfoAndAuthorizationDelivery": false,
+        "retiredWebhookDeleted": true,
+        "currentWebhookRegistered": true,
+        "sinkRequestCount": 5
+      }
     },
     {
       "id": "pending-processing-webhook-ops",
       "area": "webhook",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "pendingRows": 1,
+        "processingRows": 3,
+        "credentialBearingRows": 3,
+        "rawArchiveCredentialBearing": true
+      }
     },
     {
       "id": "full-generation-publish",
       "area": "backup",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
-    },
-    {
-      "id": "sentinel-absence",
-      "area": "sanitization",
-      "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "generationId": "snap-340d0e70787ebf0ebbd1824d",
+        "commit": "d16abab930fd682d27ce922f17b65e3254b31d12",
+        "parentId": null,
+        "contentHash": "8febfd650642c1b658cbdc0b092cc8510720d75430de6ae7a2edbce09c4c6eec",
+        "logicalClock": 1,
+        "writerNodeId": "acceptance-writer",
+        "checksumCount": 25,
+        "checksumsDigest": "9442f6ad5e5ba270b6f6f7eeab6f60109d542e2647ff35fd5b283ebdc4b0cc87",
+        "operationHistoryEntries": 6,
+        "operationHistoryStatusCounts": {
+          "processing": 5,
+          "pending": 1
+        },
+        "operationHistoryChecksum": "612909912cedd3dcee5fadda574b0cd298cd286b8048ab06734509a7b141a36a",
+        "banks": [
+          {
+            "bankId": "acceptance-memory",
+            "counts": {
+              "documents": 8,
+              "facts": 7,
+              "observations": 8,
+              "mentalModels": 0,
+              "knowledgePages": 1,
+              "directives": 1,
+              "attachments": 0,
+              "includesHistory": true
+            },
+            "fileCount": 24,
+            "webhookCount": 1
+          }
+        ],
+        "published": true,
+        "sanitizedArchiveLiveRows": 0,
+        "sanitizedFinishedOperations": 15,
+        "manifestWebhookCount": 1
+      }
     },
     {
       "id": "restore-matching-sidecar",
       "area": "restore",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "label": "matching",
+        "generationId": "snap-340d0e70787ebf0ebbd1824d",
+        "source": "remote",
+        "status": "ready",
+        "historyEntries": 6,
+        "operationHistoryStatusCounts": {
+          "processing": 5,
+          "pending": 1
+        },
+        "webhookStatuses": [
+          "attached"
+        ],
+        "queueRows": {
+          "pending": 0,
+          "processing": 1
+        },
+        "countsVerified": true,
+        "embeddingsVerified": true,
+        "checksumsVerified": true,
+        "matchingWebhookAttached": true,
+        "historicalDeliveryStarted": false
+      }
     },
     {
       "id": "restore-missing-sidecar",
       "area": "restore",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "label": "missing",
+        "generationId": "snap-340d0e70787ebf0ebbd1824d",
+        "source": "remote",
+        "status": "ready",
+        "historyEntries": 6,
+        "operationHistoryStatusCounts": {
+          "processing": 5,
+          "pending": 1
+        },
+        "webhookStatuses": [
+          "missing-reference"
+        ],
+        "queueRows": {
+          "pending": 0,
+          "processing": 1
+        },
+        "countsVerified": true,
+        "embeddingsVerified": true,
+        "checksumsVerified": true,
+        "webhookDisabledWithoutSidecar": true,
+        "deliveryAttempted": false
+      }
     },
     {
       "id": "restore-restart-idempotent",
       "area": "restore",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "restartHistoryEntries": 6,
+        "secondExportGenerationId": "snap-386cb9f1d2369dc34f6b6eb0",
+        "secondExportCommit": "57c4b887e981b9288c30b7d486e9ee96a82041eb",
+        "secondExportHistoryStatusCounts": {
+          "processing": 5,
+          "pending": 1
+        },
+        "idempotentHistoryEntries": 6,
+        "duplicateHistoryEntries": 0,
+        "historicalDeliveryStarted": false,
+        "countsVerified": true,
+        "embeddingsVerified": true,
+        "checksumsVerified": true
+      }
     },
     {
       "id": "conflict-merge",
       "area": "merge",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "status": "merged",
+        "documentIds": [
+          "doc-new"
+        ],
+        "skipped": {
+          "inCommonAncestor": 2,
+          "inWinner": 1,
+          "deleted": 1,
+          "invalid": 0
+        },
+        "importedDocuments": 1,
+        "loserArchiveRetained": true,
+        "winnerConflictPreserved": true,
+        "winnerDeletionNotResurrected": true,
+        "loserMarkersNotImported": true,
+        "manualQueueRequired": false,
+        "servingAfterMerge": true
+      }
     },
     {
       "id": "settings-owner-flow",
       "area": "settings",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "firstRun": true,
+        "policy": "cluster",
+        "ownerApprovalOperations": [
+          "hindsight.initialize",
+          "hindsight.credential.write",
+          "hindsight.credential.write",
+          "hindsight.credential.write",
+          "hindsight.settings.update"
+        ],
+        "credentialModes": [
+          "set",
+          "set",
+          "replace"
+        ],
+        "ownerCeremony": {
+          "kind": "interactive-webauthn",
+          "registration": "completed",
+          "verification": "owner-approval-broker",
+          "assertionsApproved": 5,
+          "operations": [
+            "hindsight.initialize",
+            "hindsight.credential.write",
+            "hindsight.settings.update"
+          ]
+        },
+        "initialized": true,
+        "restored": true,
+        "credentialsConfigured": {
+          "llm": true,
+          "git": true
+        },
+        "reconfigured": true,
+        "settingsRevision": 2,
+        "staleRevisionRejected": true,
+        "invalidRemoteRejected": true,
+        "secretsAbsentFromStatusAndLogs": true,
+        "bootstrapGenerationId": "snap-386cb9f1d2369dc34f6b6eb0"
+      }
     },
     {
       "id": "two-voter-failover-return",
       "area": "failover",
       "required": true,
-      "status": "blocked",
-      "reason": "preflight blocked the live acceptance run"
+      "status": "passed",
+      "details": {
+        "pcCount": 2,
+        "implementation": "RemoteAgentsHostRuntime+MeshTransport+CapabilityFailoverController+HindsightHostController",
+        "transitions": [
+          "single memory writer active and second voter follows",
+          "initial writer runtime removed while durable state was kept",
+          "surviving voter restored the generation before serving in emergency mode",
+          "returned voter yielded to the current owner and did not serve memory",
+          "second voter kept serving while the returned voter yielded",
+          "two-voter removal and return completed with one healthy writer"
+        ],
+        "restoreBeforeServingVerified": true,
+        "yieldingVerified": true,
+        "crossPcRemovalAutomated": true,
+        "failoverEvidence": {
+          "peerTransport": {
+            "kind": "authenticated-peer-rpc",
+            "exercised": true,
+            "pcCount": 2,
+            "remoteRequests": 1096
+          },
+          "crossPcRemovalAutomated": true,
+          "restoreBeforeServingVerified": true,
+          "yieldingVerified": true,
+          "initialWriterNodeId": "node-f26aeece554b75c0",
+          "finalWriterNodeId": "node-f7a89840b7a4ecd1",
+          "generationCommit": "0a159ebbd054aff63fc8807418a506b36cbc8914",
+          "takeoverMs": 350021,
+          "absenceTimeoutMs": 45000,
+          "returnedNodeYielded": true,
+          "singleWriterAfterReturn": true,
+          "nodes": [
+            {
+              "nodeId": "node-f26aeece554b75c0",
+              "fingerprint": "75CC-DA29-472F-E67C-F8CC-DCC2-76BE-7F49"
+            },
+            {
+              "nodeId": "node-f7a89840b7a4ecd1",
+              "fingerprint": "AFB2-D19F-B5AC-AA27-2C47-385E-B9D6-C583"
+            }
+          ],
+          "timeline": [
+            {
+              "at": "2027-01-01T21:44:40.651Z",
+              "phase": "initial",
+              "event": "single memory writer active and second voter follows",
+              "status": "passed",
+              "detail": "writer=node-f26aeece554b75c0 generation=0a159ebbd054aff63fc8807418a506b36cbc8914"
+            },
+            {
+              "at": "2027-01-01T21:44:40.651Z",
+              "phase": "removed",
+              "event": "initial writer runtime removed while durable state was kept",
+              "status": "passed"
+            },
+            {
+              "at": "2027-01-01T21:44:40.651Z",
+              "phase": "takeover",
+              "event": "surviving voter restored the generation before serving in emergency mode",
+              "status": "passed",
+              "detail": "takeoverMs=350021 absenceTimeoutMs=45000"
+            },
+            {
+              "at": "2027-01-01T21:44:40.651Z",
+              "phase": "returned",
+              "event": "returned voter yielded to the current owner and did not serve memory",
+              "status": "passed",
+              "detail": "returnMs=160250"
+            },
+            {
+              "at": "2027-01-01T21:44:40.651Z",
+              "phase": "returned",
+              "event": "second voter kept serving while the returned voter yielded",
+              "status": "passed"
+            },
+            {
+              "at": "2027-01-01T21:44:40.651Z",
+              "phase": "final",
+              "event": "two-voter removal and return completed with one healthy writer",
+              "status": "passed",
+              "detail": "writer=node-f7a89840b7a4ecd1 remoteRequests=1096"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "sentinel-absence",
+      "area": "sanitization",
+      "required": true,
+      "status": "passed",
+      "details": {
+        "gitObjectsAndHistory": true,
+        "mirrors": true,
+        "archive": true,
+        "quarantine": true,
+        "logs": true,
+        "reportEvidence": true,
+        "scannedFiles": 3827,
+        "scannedGitRepos": 7,
+        "sidecarDeliveries": 2,
+        "sidecarRegistryEntries": 19,
+        "currentDeliveryOnlyInSidecar": true,
+        "retiredSentinelsOnlyInRegistry": true,
+        "sidecarProtected": true
+      }
     }
   ],
   "summary": {
-    "passed": 7,
+    "passed": 30,
     "failed": 0,
-    "blocked": 23,
+    "blocked": 0,
     "total": 30
   },
   "limitations": [
     "settings-owner-flow requires an interactive owner WebAuthn registration and approval ceremony in Microsoft Edge; an automated run without the owner completing it stays blocked. It drives the production Settings routes/workflow and OwnerApprovalBroker against an isolated temporary cluster settings port; replicated Raft settings and secret delivery are exercised by two-voter-failover-return.",
-    "two-voter-failover-return requires exactly two --cluster-pcs entries with a peer operator endpoint (<local-id>,<peer-id>=<host>:<port>), a clean candidate checkout at the same commit on the peer PC, owner-started scripts/accept-hindsight-peer.ts, and an interactive owner WebAuthn ceremony. In-process capability controllers are never acceptance evidence."
+    "two-voter-failover-return requires exactly two --cluster-pcs entries with a peer operator endpoint (<local-id>,<peer-id>=<host>:<port>), a clean candidate checkout at the same commit on the peer PC, owner-started scripts/accept-hindsight-peer.ts, and an interactive owner WebAuthn ceremony. In-process capability controllers are never acceptance evidence.",
+    "Hindsight 1.4.1 webhook delivery rejects a URL with embedded userinfo combined with an explicit Authorization header (aiohttp ValueError); live delivery exercises URL userinfo with Basic authorization on the old webhook and an explicit Authorization header on the rotated webhook, while the current full-generation webhook carries both for sanitizer and sidecar coverage.",
+    "settings-owner-flow uses the production Hindsight Settings routes and workflow, OwnerApprovalBroker and OwnerVerificationService in-process with an isolated temporary credential file and in-memory cluster settings port; real Remote Agents Raft settings replication, secret delivery and owner trust are exercised by two-voter-failover-return, and the DSH credential store is represented by the same file-backed acceptance adapter.",
+    "two-voter-failover-return runs two candidate processes with production RemoteAgentsHostRuntime (PSK mesh and Raft) and HindsightHostController on the local PC and the owner-started peer agent, which must already have the same clean candidate commit checked out; the DSH desktop UI is not part of this check, and the quorum-absence timeout is configured to 45 seconds for acceptance instead of the default five minutes."
   ]
 }

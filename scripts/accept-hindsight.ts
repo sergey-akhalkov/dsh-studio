@@ -54,6 +54,15 @@ import {
   runTwoVoterFailover,
 } from './lib/hindsight-acceptance-failover.ts'
 import {
+  type AcceptancePorts,
+  configureAcceptanceProfile,
+  type HeadlessTranscriptEvidence,
+  headlessSessionSucceeded,
+  parseHeadlessOutcome,
+  parseHeadlessSessionId,
+  readHeadlessSessionEvidence,
+} from './lib/hindsight-acceptance-headless.ts'
+import {
   type AcceptanceNodeHandle,
   type AcceptanceNodeStatus,
   startAcceptanceNode,
@@ -82,10 +91,9 @@ const DEFAULT_REPORT =
 const DEFAULT_PROVIDER = 'deepseek'
 const DEFAULT_MODEL = 'deepseek-chat'
 const DEFAULT_BRANCH = 'main'
-const GATEWAY_PORT = 43_110
-const HINDSIGHT_PORT = 43_111
 const SESSION_TIMEOUT_MS = 6 * 60_000
-const RUNTIME_TIMEOUT_MS = 20 * 60_000
+// Cold uv extraction on Windows has exceeded 20 minutes on the acceptance PC.
+const RUNTIME_TIMEOUT_MS = 45 * 60_000
 const INSTALL_TIMEOUT_MS = 20 * 60_000
 const BUILD_TIMEOUT_MS = 10 * 60_000
 
@@ -723,7 +731,6 @@ function runPreflight(options: CliOptions, redactor: Redactor): PreflightResult 
   if (pcs.pcs === undefined) {
     set('cluster-pcs', 'preflight', 'blocked', pcs.reason)
   } else {
-    for (const pc of pcs.pcs) redactor.add(pc)
     set('cluster-pcs', 'preflight', 'passed', undefined, { count: pcs.pcs.length })
   }
 
@@ -1255,9 +1262,108 @@ function edgeExecutable(): string | undefined {
   )
 }
 
+let ownerBrowserProfile: string | undefined
+let ownerBrowserStarted = false
+
+async function navigateOwnerBrowser(url: string): Promise<void> {
+  const profile = ownerBrowserProfile
+  if (profile === undefined) throw new Error('owner browser was not started')
+  const portFile = join(profile, 'DevToolsActivePort')
+  let page: { readonly webSocketDebuggerUrl?: string } | undefined
+  let port = 0
+  for (let attempt = 0; attempt < 60 && page === undefined; attempt += 1) {
+    if (port === 0 && existsSync(portFile)) {
+      const first = readFileSync(portFile, 'utf8').split(/\r?\n/u)[0] ?? ''
+      const parsed = Number(first)
+      if (Number.isInteger(parsed) && parsed > 0) port = parsed
+    }
+    if (port > 0) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${String(port)}/json/list`)
+        const targets = (await response.json()) as Array<{
+          type?: string
+          webSocketDebuggerUrl?: string
+        }>
+        page = targets.find(
+          (target) => target.type === 'page' && typeof target.webSocketDebuggerUrl === 'string',
+        )
+      } catch {
+        // The debugging endpoint may not be listening yet.
+      }
+    }
+    if (page === undefined) await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
+  }
+  if (page?.webSocketDebuggerUrl === undefined) {
+    throw new Error('owner browser page is unavailable')
+  }
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const socket = new WebSocket(page.webSocketDebuggerUrl ?? '')
+    let nextId = 0
+    let done = false
+    const pending = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
+    const timer = setTimeout(() => {
+      settle(new Error('owner browser navigation timed out'))
+    }, 10_000)
+    const settle = (error?: Error): void => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      for (const waiter of pending.values()) {
+        if (error === undefined) waiter.resolve()
+        else waiter.reject(error)
+      }
+      pending.clear()
+      try {
+        socket.close()
+      } catch {
+        // The browser socket may already be closed.
+      }
+      if (error === undefined) resolvePromise()
+      else rejectPromise(error)
+    }
+    const send = (method: string, params: Record<string, unknown> = {}): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const id = ++nextId
+        pending.set(id, { resolve, reject })
+        socket.send(JSON.stringify({ id, method, params }))
+      })
+    socket.onopen = () => {
+      void (async () => {
+        try {
+          await send('Page.bringToFront')
+          await send('Page.navigate', { url })
+          settle()
+        } catch (error) {
+          settle(error instanceof Error ? error : new Error(String(error)))
+        }
+      })()
+    }
+    socket.onerror = () => settle(new Error('owner browser connection failed'))
+    socket.onclose = () => {
+      if (pending.size > 0) settle(new Error('owner browser connection closed'))
+    }
+    socket.onmessage = (event: MessageEvent) => {
+      try {
+        const body = JSON.parse(String(event.data)) as {
+          id?: number
+          error?: { message?: string }
+        }
+        if (typeof body.id !== 'number') return
+        const waiter = pending.get(body.id)
+        if (waiter === undefined) return
+        pending.delete(body.id)
+        if (body.error !== undefined) waiter.reject(new Error(body.error.message ?? 'CDP error'))
+        else waiter.resolve()
+      } catch {
+        // Ignore events that are not JSON-RPC responses.
+      }
+    }
+  })
+}
+
 /**
  * Interactive owner ceremonies cannot be synthesized: print the one-time URL,
- * open Microsoft Edge when available, and let the owner complete WebAuthn.
+ * open Microsoft Edge once, and reuse its tab for every subsequent WebAuthn prompt.
  */
 function openOwnerCeremonyPage(url: string, prompt: string): void {
   process.stdout.write(
@@ -1271,13 +1377,40 @@ function openOwnerCeremonyPage(url: string, prompt: string): void {
     return
   }
   try {
-    const child = spawn(edge, [url], { detached: true, stdio: 'ignore', windowsHide: false })
-    child.once('error', () => {
-      process.stdout.write(
-        'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
+    if (!ownerBrowserStarted) {
+      ownerBrowserStarted = true
+      ownerBrowserProfile = mkdtempSync(join(tmpdir(), 'dsh-acceptance-owner-edge-'))
+      const child = spawn(
+        edge,
+        [
+          '--remote-debugging-port=0',
+          `--user-data-dir=${ownerBrowserProfile}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-sync',
+          '--disable-features=msImplicitSignin,msEdgeSignInEnforcement',
+          '--new-window',
+          url,
+        ],
+        { detached: true, stdio: 'ignore', windowsHide: false },
       )
+      child.once('error', () => {
+        process.stdout.write(
+          'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
+        )
+      })
+      child.unref()
+      return
+    }
+    void navigateOwnerBrowser(url).catch(() => {
+      try {
+        const child = spawn(edge, [url], { detached: true, stdio: 'ignore', windowsHide: false })
+        child.once('error', () => undefined)
+        child.unref()
+      } catch {
+        // The printed URL remains available for manual navigation.
+      }
     })
-    child.unref()
   } catch {
     process.stdout.write(
       'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
@@ -1538,6 +1671,7 @@ function hostOutputTail(pre: PreflightResult, proc: HostProcess): string {
 async function waitForStandaloneRuntime(
   pre: PreflightResult,
   proc: HostProcess,
+  ports: AcceptancePorts,
   timeoutMs = RUNTIME_TIMEOUT_MS,
 ): Promise<{ staged: StagedRuntimeInfo; health: { version?: string; healthStatus?: string } }> {
   const runtimeRoot = join(pre.home?.path ?? '', 'hindsight', 'runtime')
@@ -1553,9 +1687,9 @@ async function waitForStandaloneRuntime(
     }
     if (staged === undefined) staged = readStagedRuntime(runtimeRoot)
     if (staged !== undefined) {
-      const health = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
+      const health = await probeHindsight(`http://127.0.0.1:${String(ports.hindsightPort)}`)
       if (health.healthy) {
-        await waitForAsync(async () => canConnect('127.0.0.1', GATEWAY_PORT), 10_000, 200)
+        await waitForAsync(async () => canConnect('127.0.0.1', ports.gatewayPort), 10_000, 200)
         return {
           staged,
           health: { version: health.version, healthStatus: health.healthStatus },
@@ -1894,8 +2028,15 @@ class HindsightClient {
       `/v1/default/banks/${encodeURIComponent(bankId)}/webhooks`,
     )
     const body = this.ensure(result, `webhook list in bank ${bankId}`).json
-    const items = recordValue(body, 'webhooks')
-    const list = Array.isArray(items) ? items : Array.isArray(body) ? body : []
+    const items = recordValue(body, 'items')
+    const legacy = recordValue(body, 'webhooks')
+    const list = Array.isArray(items)
+      ? items
+      : Array.isArray(legacy)
+        ? legacy
+        : Array.isArray(body)
+          ? body
+          : []
     return list.filter(
       (entry): entry is Record<string, unknown> =>
         typeof entry === 'object' && entry !== null && !Array.isArray(entry),
@@ -2076,43 +2217,75 @@ function cleanNonSecretEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return { ...env, ...extra }
 }
 
-function headlessFinalText(proc: HostProcess): string {
-  const lines = proc.stdout
-    .join('')
-    .split(/\r?\n/u)
-    .filter((line) => line.trim() !== '')
-  let final = ''
-  for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line) as unknown
-      const body = record(parsed)
-      if (body.type === 'final' && typeof body.text === 'string') final = body.text
-      else if (typeof body.final === 'string') final = body.final
-    } catch {
-      // Non-JSON stdout is handled by the raw fallback below.
-    }
-  }
-  return final !== '' ? final : proc.stdout.join('').trim()
-}
-
 async function runHeadlessTask(
   pre: PreflightResult,
   paths: ResolvedPaths,
   cli: ReturnType<typeof resolveDshCli>,
   profile: string,
   task: string,
-): Promise<{ exitCode: number | null; timedOut: boolean; text: string; raw: HostProcess }> {
-  const proc = spawnHostProcess(pre, paths, cli, ['--profile', profile, '--json', task], {
-    keepStdinOpen: false,
-  })
+  options: { readonly ports?: AcceptancePorts; readonly bankId?: string } = {},
+): Promise<{
+  exitCode: number | null
+  timedOut: boolean
+  text: string
+  completed: boolean
+  sessionId?: string
+  raw: HostProcess
+}> {
+  const waitForMemory = options.ports !== undefined && options.bankId !== undefined
+  const proc = spawnHostProcess(
+    pre,
+    paths,
+    cli,
+    ['--profile', profile, '--json', ...(waitForMemory ? ['-'] : [task])],
+    {
+      keepStdinOpen: waitForMemory,
+    },
+  )
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     if (proc.pid !== undefined) killTree(proc.pid)
   }, SESSION_TIMEOUT_MS)
+  if (waitForMemory && options.ports !== undefined && options.bankId !== undefined) {
+    const ports = options.ports
+    const bankId = options.bankId
+    const ready = await waitForAsync(
+      async () => {
+        if (proc.exitCode() !== null) return true
+        if (!(await probeHindsight(`http://127.0.0.1:${String(ports.hindsightPort)}`)).healthy) {
+          return false
+        }
+        const response = await httpRequest(
+          `http://127.0.0.1:${String(ports.gatewayPort)}/v1/default/banks/${encodeURIComponent(bankId)}/documents?limit=1`,
+          {},
+          2_000,
+        ).catch(() => ({ status: 0 }))
+        return response.status === 200
+      },
+      240_000,
+      500,
+    )
+    if (!ready) {
+      timedOut = true
+      if (proc.pid !== undefined) killTree(proc.pid)
+    } else if (proc.exitCode() === null) {
+      proc.child.stdin?.write(`${task}\n`)
+      proc.closeInput()
+    }
+  }
   const exitCode = await proc.exited
   clearTimeout(timer)
-  return { exitCode, timedOut, text: headlessFinalText(proc), raw: proc }
+  const stdout = proc.stdout.join('')
+  const outcome = parseHeadlessOutcome(stdout)
+  const sessionId = parseHeadlessSessionId(stdout)
+  return {
+    exitCode,
+    timedOut,
+    ...outcome,
+    ...(sessionId === undefined ? {} : { sessionId }),
+    raw: proc,
+  }
 }
 
 function listeningAddresses(port: number): string[] {
@@ -2295,8 +2468,6 @@ async function runClusterPipeline(
   const oldQuery = `acceptance-wh-query-old-${nonce}`
   const oldPath = `/acceptance-wh-old-${nonce}`
   const oldParam = `acceptance-wh-param-old-${nonce}`
-  const newUser = `acceptance-wh-user-new-${nonce}`
-  const newPass = `acceptance-wh-pass-new-${nonce}`
   const newQuery = `acceptance-wh-query-new-${nonce}`
   const newPath = `/acceptance-wh-new-${nonce}`
   const newParam = `acceptance-wh-param-new-${nonce}`
@@ -2307,8 +2478,12 @@ async function runClusterPipeline(
   const currentParam = `acceptance-wh-param-current-${nonce}`
   const makeWebhookUrl = (user: string, pass: string, path: string, query: string): string =>
     `http://${user}:${pass}@127.0.0.1:${String(sinkPort)}${path}?token=${query}`
+  const makePlainWebhookUrl = (path: string, query: string): string =>
+    `http://127.0.0.1:${String(sinkPort)}${path}?token=${query}`
   const oldUrl = makeWebhookUrl(oldUser, oldPass, oldPath, oldQuery)
-  const newUrl = makeWebhookUrl(newUser, newPass, newPath, newQuery)
+  // Hindsight's aiohttp client rejects URL userinfo combined with an explicit
+  // Authorization header, so live rotation exercises the header on a plain URL.
+  const newUrl = makePlainWebhookUrl(newPath, newQuery)
   const currentUrl = makeWebhookUrl(currentUser, currentPass, currentPath, currentQuery)
   const sentinelValues = [
     oldSecret,
@@ -2322,8 +2497,6 @@ async function runClusterPipeline(
     oldQuery,
     oldPath,
     oldParam,
-    newUser,
-    newPass,
     newQuery,
     newPath,
     newParam,
@@ -2363,7 +2536,10 @@ async function runClusterPipeline(
     request: SinkRequest,
     path: string,
     query: string,
-    auth: string,
+    auth: {
+      readonly authorization?: string
+      readonly header?: { readonly name: string; readonly value: string }
+    },
     secret: string,
   ): boolean => {
     let parsed: URL
@@ -2375,7 +2551,12 @@ async function runClusterPipeline(
     if (request.method.toUpperCase() !== 'POST') return false
     if (parsed.pathname !== path) return false
     if (parsed.searchParams.get('token') !== query) return false
-    if (request.headers.authorization !== auth) return false
+    if (auth.authorization !== undefined && request.headers.authorization !== auth.authorization) {
+      return false
+    }
+    if (auth.header !== undefined && request.headers[auth.header.name] !== auth.header.value) {
+      return false
+    }
     const signature =
       request.headers['x-hindsight-signature'] ?? request.headers['x-hub-signature-256']
     const expected = `sha256=${createHmac('sha256', secret).update(request.body).digest('hex')}`
@@ -2432,10 +2613,15 @@ async function runClusterPipeline(
   let expectedHistoryArtifact: OperationHistoryArtifact | undefined
   let currentWebhookId = ''
   let writerRepo = ''
+  let mainRuntimeSupervisor: InstanceType<PluginLib['HindsightSupervisor']> | undefined
 
   const startClusterRuntime = async (
     root: string,
-  ): Promise<{ client: HindsightClient; port: number }> => {
+  ): Promise<{
+    client: HindsightClient
+    port: number
+    supervisor: InstanceType<PluginLib['HindsightSupervisor']>
+  }> => {
     runtimeRoots.push(root)
     const port = await freePort()
     const supervisor = new plugin.HindsightSupervisor({
@@ -2453,13 +2639,14 @@ async function runClusterPipeline(
     if (status.state !== 'ready') {
       throw new Error(`Hindsight runtime did not start: ${status.reason ?? status.state}`)
     }
-    return { client: new HindsightClient(port), port }
+    return { client: new HindsightClient(port), port, supervisor }
   }
 
   await harness.step('webhook-delivery-rotate-delete', 'webhook', async () => {
     const runtime = await startClusterRuntime(join(paths.ownedRoot, 'hindsight-main'))
     const client = runtime.client
     mainClient = client
+    mainRuntimeSupervisor = runtime.supervisor
     await client.createBank(bankId, {
       name: 'Acceptance cluster memory',
       mission: 'Durable acceptance memory for full generation and restore validation',
@@ -2502,7 +2689,7 @@ async function runClusterPipeline(
       http_config: {
         method: 'POST',
         timeout_seconds: 30,
-        headers: { Authorization: oldAuth },
+        headers: { 'X-Acceptance-Header': oldAuth },
         params: { acceptance_param: oldParam },
       },
     })
@@ -2520,15 +2707,24 @@ async function runClusterPipeline(
         context: 'acceptance webhook delivery',
       },
     ])
+    const oldMatches = (request: SinkRequest): boolean =>
+      hookMatches(
+        request,
+        oldPath,
+        oldQuery,
+        {
+          authorization: `Basic ${Buffer.from(`${oldUser}:${oldPass}`).toString('base64')}`,
+          header: { name: 'x-acceptance-header', value: oldAuth },
+        },
+        oldSecret,
+      )
     const deliveredOld = await waitForAsync(
-      async () => sink.requests.length > beforeOld,
+      async () => sink.requests.slice(beforeOld).some(oldMatches),
       90_000,
       500,
     )
     if (!deliveredOld) throw new Error('old webhook delivery did not reach the local sink')
-    const oldRequest = sink.requests
-      .slice(beforeOld)
-      .find((request) => hookMatches(request, oldPath, oldQuery, oldAuth, oldSecret))
+    const oldRequest = sink.requests.slice(beforeOld).find(oldMatches)
     if (oldRequest === undefined) {
       throw new Error(
         'old webhook delivery did not carry the expected signature, header and URL values',
@@ -2555,15 +2751,15 @@ async function runClusterPipeline(
         context: 'acceptance webhook delivery',
       },
     ])
+    const newMatches = (request: SinkRequest): boolean =>
+      hookMatches(request, newPath, newQuery, { authorization: newAuth }, newSecret)
     const deliveredNew = await waitForAsync(
-      async () => sink.requests.length > beforeNew,
+      async () => sink.requests.slice(beforeNew).some(newMatches),
       90_000,
       500,
     )
     if (!deliveredNew) throw new Error('rotated webhook delivery did not reach the local sink')
-    const newRequest = sink.requests
-      .slice(beforeNew)
-      .find((request) => hookMatches(request, newPath, newQuery, newAuth, newSecret))
+    const newRequest = sink.requests.slice(beforeNew).find(newMatches)
     if (newRequest === undefined) {
       throw new Error(
         'rotated webhook delivery did not carry the expected signature, header and URL values',
@@ -2605,12 +2801,16 @@ async function runClusterPipeline(
       throw new Error('current synthetic webhook was not listed by Hindsight')
     }
 
+    harness.state.limitations.push(
+      'Hindsight 1.4.1 webhook delivery rejects a URL with embedded userinfo combined with an explicit Authorization header (aiohttp ValueError); live delivery exercises URL userinfo with Basic authorization on the old webhook and an explicit Authorization header on the rotated webhook, while the current full-generation webhook carries both for sanitizer and sidecar coverage.',
+    )
     harness.setDetails('webhook-delivery-rotate-delete', {
       oldDelivered: true,
       rotatedDelivered: true,
       signaturesVerified: true,
       authorizationHeadersVerified: true,
       urlUserinfoAndQueryVerified: true,
+      combinedUserinfoAndAuthorizationDelivery: false,
       retiredWebhookDeleted: true,
       currentWebhookRegistered: true,
       sinkRequestCount: sink.requests.length,
@@ -2865,11 +3065,12 @@ async function runClusterPipeline(
       )
     }
     const commit = published.commit
+    const publishedManifest = published.manifest ?? build.manifest
     const readback = await plugin.readGenerationAtCommit(writerRepo, commit)
     if (
-      readback.manifest.snapshot.generationId !== build.manifest.snapshot.generationId ||
-      readback.manifest.snapshot.contentHash !== build.manifest.snapshot.contentHash ||
-      readback.manifest.operationHistory.checksum !== build.manifest.operationHistory.checksum ||
+      readback.manifest.snapshot.generationId !== publishedManifest.snapshot.generationId ||
+      readback.manifest.snapshot.contentHash !== publishedManifest.snapshot.contentHash ||
+      readback.manifest.operationHistory.checksum !== publishedManifest.operationHistory.checksum ||
       readback.files.size !== build.files.size
     ) {
       throw new Error('published Git generation readback does not match the built generation')
@@ -2878,29 +3079,34 @@ async function runClusterPipeline(
     if (commits[0] !== commit) {
       throw new Error('published generation is not the remote branch head')
     }
-    finalManifest = build.manifest
+    finalManifest = publishedManifest
     expectedHistoryArtifact = artifact
     buildFilesToScan.push(build.files)
     rawExportEntries = undefined
-    const summary = generationSummaryFromBuild('full-generation', build, commit, true)
+    const summary = generationSummaryFromBuild(
+      'full-generation',
+      { ...build, manifest: publishedManifest },
+      commit,
+      true,
+    )
     harness.state.generations.push(summary)
     harness.state.operationHistory = {
       statusCounts: artifactSummary.statusCounts,
       entries: artifactSummary.entries,
-      artifactChecksum: build.manifest.operationHistory.checksum,
+      artifactChecksum: publishedManifest.operationHistory.checksum,
     }
     harness.setDetails('full-generation-publish', {
-      generationId: build.manifest.snapshot.generationId,
+      generationId: publishedManifest.snapshot.generationId,
       commit,
-      parentId: build.manifest.snapshot.parentId,
-      contentHash: build.manifest.snapshot.contentHash,
-      logicalClock: build.manifest.snapshot.logicalClock,
-      writerNodeId: build.manifest.snapshot.writer.nodeId,
+      parentId: publishedManifest.snapshot.parentId,
+      contentHash: publishedManifest.snapshot.contentHash,
+      logicalClock: publishedManifest.snapshot.logicalClock,
+      writerNodeId: publishedManifest.snapshot.writer.nodeId,
       checksumCount: summary.checksumCount,
       checksumsDigest: summary.checksumsDigest,
       operationHistoryEntries: artifactSummary.entries,
       operationHistoryStatusCounts: artifactSummary.statusCounts,
-      operationHistoryChecksum: build.manifest.operationHistory.checksum,
+      operationHistoryChecksum: publishedManifest.operationHistory.checksum,
       banks: summary.banks,
       published: true,
       sanitizedArchiveLiveRows: 0,
@@ -3030,7 +3236,11 @@ async function runClusterPipeline(
     const opsBytes = entries.get('data/async_operations.json')
     const opsText = opsBytes === undefined ? '' : new TextDecoder().decode(opsBytes)
     const ops = parseRecordArray(opsBytes)
-    const liveOps = ops.filter((row) => row.status === 'pending' || row.status === 'processing')
+    const liveOps = ops.filter(
+      (row) =>
+        (row.status === 'pending' || row.status === 'processing') &&
+        !(row.operation_type === 'export_bank' && row.operation_id === exported.operationId),
+    )
     if (liveOps.length > 0) {
       throw new Error(
         `restore ${label} restored ${String(liveOps.length)} live Hindsight operation rows`,
@@ -3136,7 +3346,19 @@ async function runClusterPipeline(
       }
     }
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 4_000))
-    if (sink.requests.length !== sinkBaseline) {
+    if (
+      sink.requests
+        .slice(sinkBaseline)
+        .some((request) =>
+          hookMatches(
+            request,
+            currentPath,
+            currentQuery,
+            { authorization: currentAuth },
+            currentSecret,
+          ),
+        )
+    ) {
       throw new Error(`restore ${label} started a delivery attempt for historical operations`)
     }
     const pendingCount = ops.filter((row) => row.status === 'pending').length
@@ -3249,7 +3471,25 @@ async function runClusterPipeline(
       const restoredClient = new HindsightClient(restarted.port)
       const transfer = new plugin.TransferClient({ apiUrl: restoredClient.baseUrl })
       const exported = await transfer.exportFullBank(bankId)
-      const entries = plugin.unpackArchive(exported.zip)
+      const entries = new Map(plugin.unpackArchive(exported.zip))
+      const expectedOperationIds = new Set(
+        expectedHistoryArtifact.entries.map((entry) => entry.operationId),
+      )
+      const secondOpsBytes = entries.get('data/async_operations.json')
+      if (secondOpsBytes !== undefined) {
+        const secondOps = parseRecordArray(secondOpsBytes).filter(
+          (row) =>
+            !(
+              row.operation_type === 'export_bank' &&
+              typeof row.operation_id === 'string' &&
+              !expectedOperationIds.has(row.operation_id)
+            ),
+        )
+        entries.set(
+          'data/async_operations.json',
+          new TextEncoder().encode(JSON.stringify(secondOps)),
+        )
+      }
       const sanitized = await plugin.sanitizeTransferBackup({
         entries,
         bankId,
@@ -4199,6 +4439,11 @@ async function runClusterPipeline(
   })
 
   await harness.step('two-voter-failover-return', 'failover', async () => {
+    if (mainRuntimeSupervisor !== undefined) {
+      await mainRuntimeSupervisor.stop()
+      mainRuntimeSupervisor = undefined
+      await waitForAsync(async () => !(await canConnect('127.0.0.1', 5434)), 10_000, 250)
+    }
     const specs = pre.clusterPcs.map((entry) => parseAcceptancePeerSpec(entry))
     if (specs.some((spec) => spec === undefined) || specs.length !== 2) {
       throw new BlockedError(
@@ -4769,8 +5014,6 @@ async function runClusterPipeline(
       oldPass,
       oldQuery,
       oldParam,
-      newUser,
-      newPass,
       newQuery,
       newParam,
       currentUser,
@@ -4928,6 +5171,13 @@ async function runLive(pre: PreflightResult): Promise<{
   }
   const memoryToken = `acceptance-memory-${randomBytes(12).toString('hex')}`
   redactor.add(memoryToken)
+  const memoryRecallPrompt =
+    'Use only the Hindsight memory tools to recall the exact acceptance memory token stored in this repository memory. Reply with only the token, without reading files.'
+  // The machine's live DSH owns the default Hindsight ports; this run must stay isolated.
+  const gatewayPort = await freePort()
+  let hindsightPort = await freePort()
+  while (hindsightPort === gatewayPort) hindsightPort = await freePort()
+  const acceptancePorts: AcceptancePorts = { gatewayPort, hindsightPort }
   let abort: LiveAbort | undefined
   try {
     await step('candidate-build', 'install', async () => {
@@ -5041,6 +5291,7 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!bundles.includes('@dsh-studio/setup')) {
         throw new Error('the setup bundle is not selected in the installed profile')
       }
+      configureAcceptanceProfile(profileDir, acceptancePorts)
       harness.setDetails('candidate-install', {
         build: 'passed',
         generate: 'passed',
@@ -5064,7 +5315,7 @@ async function runLive(pre: PreflightResult): Promise<{
         keepStdinOpen: true,
       })
       cleanups.push(() => proc.stop())
-      const ready = await waitForStandaloneRuntime(pre, proc, RUNTIME_TIMEOUT_MS)
+      const ready = await waitForStandaloneRuntime(pre, proc, acceptancePorts, RUNTIME_TIMEOUT_MS)
       return { proc, ...ready }
     }
     let stagedRuntime: StagedRuntimeInfo | undefined
@@ -5107,8 +5358,28 @@ async function runLive(pre: PreflightResult): Promise<{
       stagedRuntime = fallback
     }
     const runtimeInfo = stagedRuntime
-    const client = new HindsightClient(HINDSIGHT_PORT)
+    const client = new HindsightClient(hindsightPort)
     const bankId = 'acceptance-memory'
+    const headlessEvidence = async (session: {
+      readonly sessionId?: string
+    }): Promise<HeadlessTranscriptEvidence> => {
+      if (session.sessionId === undefined) {
+        throw new Error('fresh Harness session did not report a session id')
+      }
+      let evidence: HeadlessTranscriptEvidence | undefined
+      await waitForAsync(
+        async () => {
+          evidence = readHeadlessSessionEvidence(homePath, session.sessionId ?? '')
+          return evidence !== undefined
+        },
+        10_000,
+        250,
+      )
+      if (evidence === undefined) {
+        throw new Error('fresh Harness session transcript is unavailable')
+      }
+      return evidence
+    }
 
     await step('standalone-retain', 'standalone', async () => {
       const host = await startKeepAlive()
@@ -5130,7 +5401,7 @@ async function runLive(pre: PreflightResult): Promise<{
         throw new Error('the plugin did not write the effective Hindsight config')
       }
       const effective = record(JSON.parse(readFileSync(effectiveConfigPath, 'utf8')) as unknown)
-      const gatewayUrl = `http://127.0.0.1:${String(GATEWAY_PORT)}`
+      const gatewayUrl = `http://127.0.0.1:${String(gatewayPort)}`
       const topUrl = effective.apiUrl
       const harnessDsh = record(record(effective.harnesses).dsh)
       if (topUrl !== gatewayUrl || harnessDsh.apiUrl !== gatewayUrl) {
@@ -5157,16 +5428,22 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!recallContainsToken) {
         throw new Error('normal Harness restart lost the durable standalone store')
       }
-      const session = await runHeadlessTask(
-        pre,
-        paths,
-        harness.cli,
-        profile,
-        'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
-      )
-      if (session.timedOut || session.exitCode !== 0) {
+      const session = await runHeadlessTask(pre, paths, harness.cli, profile, memoryRecallPrompt, {
+        ports: acceptancePorts,
+        bankId,
+      })
+      if (!headlessSessionSucceeded(session)) {
         throw new Error(
           `fresh Harness session failed after restart (exit ${String(session.exitCode)})${session.timedOut ? ' (timed out)' : ''}`,
+        )
+      }
+      const evidence = await headlessEvidence(session)
+      if (
+        !evidence.hindsightResults.some((text) => text.includes(memoryToken)) &&
+        !evidence.hindsightInjectedTexts.some((text) => text.includes(memoryToken))
+      ) {
+        throw new Error(
+          'fresh Harness session recall did not come from Hindsight tools or injected memory',
         )
       }
       if (!session.text.includes(memoryToken)) {
@@ -5189,11 +5466,11 @@ async function runLive(pre: PreflightResult): Promise<{
 
     await step('standalone-forced-stop-recall', 'standalone', async () => {
       const host = await startKeepAlive()
-      const pid = portListenerPid(HINDSIGHT_PORT)
+      const pid = portListenerPid(hindsightPort)
       if (pid === undefined) throw new Error('could not find the plugin-owned Hindsight process')
       killTree(pid)
       const stopped = await waitForAsync(
-        async () => !(await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)).healthy,
+        async () => !(await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)).healthy,
         15_000,
         300,
       )
@@ -5206,15 +5483,21 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!recallContainsToken) {
         throw new Error('fresh start after forced Hindsight stop lost the standalone store')
       }
-      const session = await runHeadlessTask(
-        pre,
-        paths,
-        harness.cli,
-        profile,
-        'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
-      )
-      if (session.timedOut || session.exitCode !== 0) {
+      const session = await runHeadlessTask(pre, paths, harness.cli, profile, memoryRecallPrompt, {
+        ports: acceptancePorts,
+        bankId,
+      })
+      if (!headlessSessionSucceeded(session)) {
         throw new Error(`fresh session after forced stop failed (exit ${String(session.exitCode)})`)
+      }
+      const evidence = await headlessEvidence(session)
+      if (
+        !evidence.hindsightResults.some((text) => text.includes(memoryToken)) &&
+        !evidence.hindsightInjectedTexts.some((text) => text.includes(memoryToken))
+      ) {
+        throw new Error(
+          'fresh session after forced stop did not recall through Hindsight tools or injected memory',
+        )
       }
       if (!session.text.includes(memoryToken)) {
         throw new Error('fresh session after forced Hindsight stop did not recall the token')
@@ -5246,7 +5529,7 @@ async function runLive(pre: PreflightResult): Promise<{
       })
       try {
         await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 8_000))
-        const lockedHealth = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
+        const lockedHealth = await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)
         if (lockedHealth.healthy)
           throw new Error('locked standalone store was served instead of refused')
         if (!readFileSync(marker).equals(originalMarker)) {
@@ -5254,7 +5537,7 @@ async function runLive(pre: PreflightResult): Promise<{
         }
         if (!existsSync(lockFile)) throw new Error('locked standalone store lock file disappeared')
         const gateway = await httpRequest(
-          `http://127.0.0.1:${String(GATEWAY_PORT)}/v1/default/banks/${bankId}/memories/recall`,
+          `http://127.0.0.1:${String(gatewayPort)}/v1/default/banks/${bankId}/memories/recall`,
           {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -5274,7 +5557,7 @@ async function runLive(pre: PreflightResult): Promise<{
       })
       try {
         await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 8_000))
-        const corruptHealth = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
+        const corruptHealth = await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)
         if (corruptHealth.healthy)
           throw new Error('corrupt standalone store was served instead of refused')
         if (!readFileSync(marker).equals(corruptMarker)) {
@@ -5342,6 +5625,8 @@ async function runLive(pre: PreflightResult): Promise<{
       const controller = new harness.plugin.HindsightHostController(ctxStub as never, {
         dataDir: join(homePath, 'hindsight'),
         autoStartRuntime: true,
+        gatewayPort,
+        hindsightPort,
       })
       try {
         await controller.prepare()
@@ -5356,7 +5641,7 @@ async function runLive(pre: PreflightResult): Promise<{
         if (!ready) throw new Error('Host status did not become ready for diagnose')
         const status = await controller.workflow.getStatus()
         const gatewayUrl = controller.gatewayUrl
-        if (gatewayUrl !== `http://127.0.0.1:${String(GATEWAY_PORT)}`) {
+        if (gatewayUrl !== `http://127.0.0.1:${String(gatewayPort)}`) {
           throw new Error('Host gateway is not the loopback gateway')
         }
         if (status.policy !== 'standalone' || status.health !== 'healthy' || !status.ready) {
@@ -5368,7 +5653,7 @@ async function runLive(pre: PreflightResult): Promise<{
         if (effective.apiUrl !== gatewayUrl) {
           throw new Error('effective config does not target the reported gateway')
         }
-        const addresses = listeningAddresses(HINDSIGHT_PORT)
+        const addresses = listeningAddresses(hindsightPort)
         if (addresses.length === 0 || addresses.some((address) => !isLoopbackAddress(address))) {
           throw new Error('Hindsight is not bound only to loopback')
         }
@@ -5384,7 +5669,7 @@ async function runLive(pre: PreflightResult): Promise<{
           health: status.health,
           runtimeVersion: status.runtimeVersion,
           apiVersion: status.apiVersion,
-          gateway: `http://127.0.0.1:${String(GATEWAY_PORT)}`,
+          gateway: `http://127.0.0.1:${String(gatewayPort)}`,
           gatewayInEffectiveConfig: true,
           hindsightLoopbackOnly: true,
           writer: {
@@ -5427,8 +5712,8 @@ async function runLive(pre: PreflightResult): Promise<{
         try {
           await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 10_000))
           if (host.exitCode() !== null) throw new Error('Harness exited after row disable')
-          const health = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
-          if (health.healthy || (await canConnect('127.0.0.1', GATEWAY_PORT))) {
+          const health = await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)
+          if (health.healthy || (await canConnect('127.0.0.1', gatewayPort))) {
             throw new Error('disabled Hindsight row still started memory services')
           }
         } finally {
@@ -5439,18 +5724,21 @@ async function runLive(pre: PreflightResult): Promise<{
           paths,
           harness.cli,
           profile,
-          'What exact acceptance memory token was stored in this repository memory? Reply with only the token.',
+          'Reply with only the word ok.',
         )
-        if (session.timedOut || session.exitCode !== 0) {
+        if (!headlessSessionSucceeded(session)) {
           throw new Error(`disabled-row session failed (exit ${String(session.exitCode)})`)
         }
-        if (session.text.includes(memoryToken)) {
-          throw new Error('disabled Hindsight row still injected the retained token')
+        const evidence = await headlessEvidence(session)
+        if (evidence.hasHindsightInjection || evidence.hindsightToolNames.length > 0) {
+          throw new Error('disabled Hindsight row still exposed memory tools or injected memory')
         }
         harness.setDetails('row-disable', {
           rowDisabledInComposition: true,
           memoryServicesStopped: true,
           toolsInjectionStopped: true,
+          hindsightToolsAbsent: true,
+          hindsightInjectionAbsent: true,
         })
         harness.timelineEvent('row', 'disabled Hindsight row stopped tools and injection', 'passed')
       } finally {

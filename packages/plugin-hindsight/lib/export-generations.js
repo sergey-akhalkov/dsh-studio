@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ERROR_JSON_KEYS, OPERATION_HISTORY_ARTIFACT_FILE, OPERATION_RESULT_KEYS, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
+import { ERROR_JSON_KEYS, KNOWN_OPERATION_TYPES, OPERATION_HISTORY_ARTIFACT_FILE, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
 import { bankFolderName } from './export-archive.js';
 import { packArchive } from './export-zip.js';
 import { compareSnapshotFreshness, createSnapshotMetadata, retainLosingSnapshot, snapshotChecksums, } from './snapshot-version.js';
@@ -26,22 +26,6 @@ const ASYNC_OPERATION_KEYS = new Set([
     'task_payload',
     'next_retry_at',
     'serialization_key',
-]);
-const KNOWN_OPERATION_TYPES = new Set([
-    'webhook_delivery',
-    'export_bank',
-    'import_bank',
-    'consolidation',
-    'mental_model_refresh',
-    'observation_recompute',
-    'recompute_observations',
-    'retain',
-    'reflect',
-    'document_import',
-    'bank_config_update',
-    'knowledge_page_refresh',
-    'refresh_mental_models',
-    'run_consolidation',
 ]);
 const WEBHOOK_MANIFEST_KEYS = new Set([
     'id',
@@ -283,7 +267,7 @@ function validateClassifiedJson(value, path, allowedKeys, what) {
         if (typeof entry === 'string') {
             const nested = parseJsonEncoded(entry);
             if (nested !== entry) {
-                if (key === 'last_response_body') {
+                if (key === 'last_response_body' || key === 'last_retry_error') {
                     validateClassifiedJson(nested, fieldPath, ERROR_JSON_KEYS, 'operation error');
                 }
                 else {
@@ -459,12 +443,17 @@ export function validateGenerationForPublication(files, options = {}) {
                         if (!isRecord(resultValue) && !Array.isArray(resultValue)) {
                             throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata is not classified operation result JSON`, { path: `${rowPath}.result_metadata` });
                         }
-                        validateClassifiedJson(resultValue, `${rowPath}.result_metadata`, OPERATION_RESULT_KEYS, 'operation result metadata');
+                        const deliveryHit = containsForbiddenDeliveryKeys(resultValue, `${rowPath}.result_metadata`);
+                        if (deliveryHit !== undefined) {
+                            throw new GenerationError('webhook-delivery-field', `delivery field is present at ${deliveryHit}`, { path: deliveryHit });
+                        }
                     }
                     if (typeof row.error_message === 'string') {
                         const parsedError = parseJsonEncoded(row.error_message);
                         if (isRecord(parsedError) || Array.isArray(parsedError)) {
-                            validateClassifiedJson(parsedError, `${rowPath}.error_message`, ERROR_JSON_KEYS, 'operation error');
+                            if (row.operation_type === 'webhook_delivery') {
+                                validateClassifiedJson(parsedError, `${rowPath}.error_message`, ERROR_JSON_KEYS, 'operation error');
+                            }
                         }
                         const errorDelivery = containsForbiddenDeliveryKeys(parsedError, `${rowPath}.error_message`);
                         if (errorDelivery !== undefined) {

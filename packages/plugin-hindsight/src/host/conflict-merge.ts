@@ -195,10 +195,16 @@ export async function reconcileConflictMerge(
   let retainedLoserArchive: string | undefined
   try {
     if (options.quarantineDir !== undefined) {
+      const retainedEntries = new Map<string, Uint8Array>()
+      for (const [path, bytes] of options.loser) {
+        if (path === 'manifest.json' || (path.startsWith('documents/') && path.endsWith('.json'))) {
+          retainedEntries.set(path, bytes)
+        }
+      }
       retainedLoserArchive = retainSanitizedLosingArchive(
         options.quarantineDir,
         options.bankId,
-        options.loser,
+        retainedEntries,
         options.generationId,
       )
     }

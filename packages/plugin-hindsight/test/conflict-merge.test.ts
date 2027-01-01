@@ -6,11 +6,7 @@ import {
   createHttpDocumentMergeApi,
   type HindsightDocumentMergeApi,
   reconcileConflictMerge,
-  sanitizeTransferBackup,
   unpackArchive,
-  type WebhookCredentialRecord,
-  type WebhookCredentialStoreLike,
-  WebhookDeliverySidecar,
 } from '../lib/index.js'
 
 const encoder = new TextEncoder()
@@ -24,34 +20,6 @@ function tempDir(): string {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-hindsight-conflict-'))
   tempDirs.push(directory)
   return directory
-}
-
-class MemoryCredentialStore implements WebhookCredentialStoreLike {
-  readonly records = new Map<string, WebhookCredentialRecord>()
-
-  async readRecord(key: string): Promise<WebhookCredentialRecord | undefined> {
-    const record = this.records.get(key)
-    return record === undefined
-      ? undefined
-      : (JSON.parse(JSON.stringify(record)) as WebhookCredentialRecord)
-  }
-
-  async modifyRecord(
-    key: string,
-    mutate: (
-      current: WebhookCredentialRecord | undefined,
-    ) => Promise<WebhookCredentialRecord | undefined>,
-  ): Promise<WebhookCredentialRecord | undefined> {
-    const current = await this.readRecord(key)
-    const next = await mutate(current)
-    if (next === undefined) {
-      this.records.delete(key)
-      return undefined
-    }
-    const stored = JSON.parse(JSON.stringify(next)) as WebhookCredentialRecord
-    this.records.set(key, stored)
-    return JSON.parse(JSON.stringify(stored)) as WebhookCredentialRecord
-  }
 }
 
 function documentsArchive(
@@ -132,13 +100,6 @@ describe('automatic unique-document conflict merge', () => {
       ),
     )
     rawLoser.set('data/async_operations.json', encoder.encode('[]'))
-    const sanitized = await sanitizeTransferBackup({
-      entries: rawLoser,
-      bankId: 'bank-1',
-      clusterId: 'home',
-      sidecar: new WebhookDeliverySidecar(new MemoryCredentialStore()),
-    })
-
     const calls: Array<{ bankId: string; archive: Uint8Array; documentConflict: string }> = []
     const api: HindsightDocumentMergeApi = {
       async importDocuments(input) {
@@ -148,7 +109,7 @@ describe('automatic unique-document conflict merge', () => {
     }
     const result = await reconcileConflictMerge({
       bankId: 'bank-1',
-      loser: sanitized.entries,
+      loser: rawLoser,
       winner,
       commonAncestor,
       api,
@@ -195,6 +156,12 @@ describe('automatic unique-document conflict merge', () => {
     const retained = readFileSync(result.retainedLoserArchive ?? '')
     const retainedEntries = unpackArchive(new Uint8Array(retained))
     expect(retainedEntries.has('webhooks.json')).toBe(false)
+    expect(
+      [...retainedEntries.keys()].filter((path) => path.startsWith('documents/')),
+    ).toHaveLength(5)
+    expect(retainedEntries.has('banks.json')).toBe(false)
+    expect(retainedEntries.has('knowledge_pages.json')).toBe(false)
+    expect(retainedEntries.has('mental_models.json')).toBe(false)
     const retainedText = [...retainedEntries.values()]
       .map((bytes) => new TextDecoder().decode(bytes))
       .join('\n')

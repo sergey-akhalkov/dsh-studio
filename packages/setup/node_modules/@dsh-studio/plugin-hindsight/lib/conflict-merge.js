@@ -120,7 +120,13 @@ export async function reconcileConflictMerge(options) {
     let retainedLoserArchive;
     try {
         if (options.quarantineDir !== undefined) {
-            retainedLoserArchive = retainSanitizedLosingArchive(options.quarantineDir, options.bankId, options.loser, options.generationId);
+            const retainedEntries = new Map();
+            for (const [path, bytes] of options.loser) {
+                if (path === 'manifest.json' || (path.startsWith('documents/') && path.endsWith('.json'))) {
+                    retainedEntries.set(path, bytes);
+                }
+            }
+            retainedLoserArchive = retainSanitizedLosingArchive(options.quarantineDir, options.bankId, retainedEntries, options.generationId);
         }
         const filtered = filterUniqueDocuments({
             bankId: options.bankId,

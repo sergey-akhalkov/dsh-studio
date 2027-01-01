@@ -78,18 +78,17 @@ export function buildEffectiveHindsightConfig(raw, gatewayUrl) {
     const harnesses = isRecord(source.harnesses) ? source.harnesses : {};
     const nextHarnesses = {};
     for (const [name, section] of Object.entries(harnesses)) {
-        if (name === 'dsh' && isRecord(section)) {
-            const forced = forceConnectionFields(section, gateway);
-            if (isRecord(section.paths))
-                forced.paths = forceNamedSections(section.paths, gateway);
-            if (isRecord(section.banks))
-                forced.banks = forceNamedSections(section.banks, gateway);
-            nextHarnesses[name] = forced;
-        }
-        else {
-            nextHarnesses[name] = cloneJson(section);
-        }
+        if (name === 'dsh')
+            continue;
+        nextHarnesses[name] = cloneJson(section);
     }
+    const dsh = isRecord(harnesses.dsh) ? harnesses.dsh : {};
+    const forcedDsh = forceConnectionFields(dsh, gateway);
+    if (isRecord(dsh.paths))
+        forcedDsh.paths = forceNamedSections(dsh.paths, gateway);
+    if (isRecord(dsh.banks))
+        forcedDsh.banks = forceNamedSections(dsh.banks, gateway);
+    nextHarnesses.dsh = forcedDsh;
     return {
         ...top,
         harnesses: nextHarnesses,

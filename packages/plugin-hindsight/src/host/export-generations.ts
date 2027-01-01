@@ -15,8 +15,8 @@ import { dirname, join } from 'node:path'
 import {
   ERROR_JSON_KEYS,
   type GenerationWebhookMetadata,
+  KNOWN_OPERATION_TYPES,
   OPERATION_HISTORY_ARTIFACT_FILE,
-  OPERATION_RESULT_KEYS,
   type OperationHistoryArtifact,
   parseOperationHistoryArtifact,
   type SanitizedTransferBackup,
@@ -53,23 +53,6 @@ const ASYNC_OPERATION_KEYS = new Set([
   'task_payload',
   'next_retry_at',
   'serialization_key',
-])
-
-const KNOWN_OPERATION_TYPES = new Set([
-  'webhook_delivery',
-  'export_bank',
-  'import_bank',
-  'consolidation',
-  'mental_model_refresh',
-  'observation_recompute',
-  'recompute_observations',
-  'retain',
-  'reflect',
-  'document_import',
-  'bank_config_update',
-  'knowledge_page_refresh',
-  'refresh_mental_models',
-  'run_consolidation',
 ])
 
 const WEBHOOK_MANIFEST_KEYS = new Set([
@@ -406,7 +389,7 @@ function validateClassifiedJson(
     if (typeof entry === 'string') {
       const nested = parseJsonEncoded(entry)
       if (nested !== entry) {
-        if (key === 'last_response_body') {
+        if (key === 'last_response_body' || key === 'last_retry_error') {
           validateClassifiedJson(nested, fieldPath, ERROR_JSON_KEYS, 'operation error')
         } else {
           validateClassifiedJson(nested, fieldPath, allowedKeys, what)
@@ -633,22 +616,29 @@ export function validateGenerationForPublication(
                 { path: `${rowPath}.result_metadata` },
               )
             }
-            validateClassifiedJson(
+            const deliveryHit = containsForbiddenDeliveryKeys(
               resultValue,
               `${rowPath}.result_metadata`,
-              OPERATION_RESULT_KEYS,
-              'operation result metadata',
             )
+            if (deliveryHit !== undefined) {
+              throw new GenerationError(
+                'webhook-delivery-field',
+                `delivery field is present at ${deliveryHit}`,
+                { path: deliveryHit },
+              )
+            }
           }
           if (typeof row.error_message === 'string') {
             const parsedError = parseJsonEncoded(row.error_message)
             if (isRecord(parsedError) || Array.isArray(parsedError)) {
-              validateClassifiedJson(
-                parsedError,
-                `${rowPath}.error_message`,
-                ERROR_JSON_KEYS,
-                'operation error',
-              )
+              if (row.operation_type === 'webhook_delivery') {
+                validateClassifiedJson(
+                  parsedError,
+                  `${rowPath}.error_message`,
+                  ERROR_JSON_KEYS,
+                  'operation error',
+                )
+              }
             }
             const errorDelivery = containsForbiddenDeliveryKeys(
               parsedError,

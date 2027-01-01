@@ -64,18 +64,28 @@ const ASYNC_OPERATION_KEYS = new Set([
   'serialization_key',
 ])
 
-const KNOWN_OPERATION_TYPES = new Set([
+export const KNOWN_OPERATION_TYPES = new Set([
   'webhook_delivery',
   'export_bank',
+  'export_documents',
   'import_bank',
+  'import_documents',
+  'clone_bank',
+  'delete_documents',
   'consolidation',
   'mental_model_refresh',
+  'refresh_mental_model',
   'observation_recompute',
   'recompute_observations',
+  'graph_maintenance',
+  'vector_index_maintenance',
   'retain',
+  'batch_retain',
+  'file_convert_retain',
   'reflect',
   'document_import',
   'bank_config_update',
+  'knowledge_ingest',
   'knowledge_page_refresh',
   'refresh_mental_models',
   'run_consolidation',
@@ -87,6 +97,7 @@ export const WEBHOOK_RESULT_KEYS = new Set([
   'last_status_code',
   'last_response_body',
   'last_attempt_at',
+  'last_retry_error',
 ])
 export const OPERATION_RESULT_KEYS = new Set([
   'documents_imported',
@@ -117,6 +128,40 @@ export const OPERATION_RESULT_KEYS = new Set([
   'bank_id',
   'operation_id',
   'duration_ms',
+  'progress',
+  'at',
+  'stage',
+  'facts_committed',
+  'document_events',
+  'kind',
+  'fact_id',
+  'created_at',
+  'document_id',
+  'document_ids',
+  'facts_added',
+  'facts_removed',
+  'observations_created',
+  'observations_removed',
+  'observations_updated',
+  'ids',
+  'unit_ids_count',
+  'original_filename',
+  'extraction_errors_count',
+  'name',
+  'outcome',
+  'content_len',
+  'failure_reason',
+  'based_on_counts',
+  'world',
+  'opinion',
+  'directives',
+  'experience',
+  'observation',
+  'mental-models',
+  'mental_model_id',
+  'delta_ops_applied',
+  'delta_ops_skipped',
+  'populated_content',
 ])
 export const ERROR_JSON_KEYS = new Set([
   'message',
@@ -125,6 +170,7 @@ export const ERROR_JSON_KEYS = new Set([
   'reason',
   'code',
   'status',
+  'ok',
   'last_response_body',
 ])
 
@@ -428,7 +474,7 @@ function sanitizeStrictJson(
   path: string,
   sensitive: Set<string>,
   opaqueRef: string,
-  allowedKeys: ReadonlySet<string>,
+  allowedKeys: ReadonlySet<string> | undefined,
   what: string,
 ): unknown {
   const parsed = parseMaybeJson(raw)
@@ -474,7 +520,7 @@ function sanitizeStrictJson(
         }
         continue
       }
-      if (!allowedKeys.has(key)) {
+      if (allowedKeys !== undefined && !allowedKeys.has(key)) {
         throw new SanitizerError(
           'unknown-operation-field',
           `${fieldPath} is not a classified ${what} field`,
@@ -482,7 +528,7 @@ function sanitizeStrictJson(
         )
       }
       if (key === 'last_status_code') {
-        if (typeof entry !== 'number' || !Number.isFinite(entry)) {
+        if (entry !== null && (typeof entry !== 'number' || !Number.isFinite(entry))) {
           throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
             path: fieldPath,
             opaqueRef,
@@ -526,14 +572,40 @@ function sanitizeStrictJson(
         }
         continue
       }
-      if (typeof entry !== 'string' && typeof entry !== 'number' && typeof entry !== 'boolean') {
-        throw new SanitizerError(
-          'unknown-operation-field',
-          `${fieldPath} has an unclassified nested structure`,
-          { path: fieldPath, opaqueRef },
-        )
+      if (key === 'last_retry_error') {
+        if (typeof entry !== 'string') {
+          throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
+            path: fieldPath,
+            opaqueRef,
+          })
+        }
+        const nested = parseMaybeJson(entry)
+        if (nested !== entry && (isRecord(nested) || Array.isArray(nested))) {
+          output[key] = JSON.stringify(
+            sanitizeStrictJson(
+              nested,
+              fieldPath,
+              sensitive,
+              opaqueRef,
+              ERROR_JSON_KEYS,
+              'operation error',
+            ),
+          )
+        } else {
+          extractUrlsFromText(entry, sensitive)
+          output[key] = entry
+        }
+        continue
       }
-      output[key] = typeof entry === 'string' ? walk(entry, fieldPath) : entry
+      if (entry === null || typeof entry === 'number' || typeof entry === 'boolean') {
+        output[key] = entry
+        continue
+      }
+      if (typeof entry === 'string') {
+        output[key] = walk(entry, fieldPath)
+        continue
+      }
+      output[key] = walk(entry, fieldPath)
     }
     return output
   }
@@ -557,6 +629,37 @@ function sanitizeOperationError(
   if (parsed !== raw && (isRecord(parsed) || Array.isArray(parsed))) {
     return JSON.stringify(
       sanitizeStrictJson(parsed, path, sensitive, opaqueRef, ERROR_JSON_KEYS, 'operation error'),
+    )
+  }
+  extractUrlsFromText(raw, sensitive)
+  return raw
+}
+
+function sanitizeGenericOperationResult(
+  raw: unknown,
+  path: string,
+  sensitive: Set<string>,
+  opaqueRef: string,
+): unknown {
+  return sanitizeStrictJson(raw, path, sensitive, opaqueRef, undefined, 'operation result metadata')
+}
+
+function sanitizeGenericOperationError(
+  raw: unknown,
+  path: string,
+  sensitive: Set<string>,
+  opaqueRef: string,
+): string {
+  if (typeof raw !== 'string') {
+    throw new SanitizerError('invalid-operation-field', `${path} is not a string`, {
+      path,
+      opaqueRef,
+    })
+  }
+  const parsed = parseMaybeJson(raw)
+  if (isRecord(parsed) || Array.isArray(parsed)) {
+    return JSON.stringify(
+      sanitizeStrictJson(parsed, path, sensitive, opaqueRef, undefined, 'operation error'),
     )
   }
   extractUrlsFromText(raw, sensitive)
@@ -769,7 +872,19 @@ function parseAsyncOperations(
     const errorMessage =
       raw.error_message === undefined || raw.error_message === null
         ? undefined
-        : sanitizeOperationError(raw.error_message, `${path}.error_message`, sensitive, operationId)
+        : raw.operation_type === 'webhook_delivery'
+          ? sanitizeOperationError(
+              raw.error_message,
+              `${path}.error_message`,
+              sensitive,
+              operationId,
+            )
+          : sanitizeGenericOperationError(
+              raw.error_message,
+              `${path}.error_message`,
+              sensitive,
+              operationId,
+            )
     const cleanResult =
       raw.result_metadata === undefined || raw.result_metadata === null
         ? undefined
@@ -782,13 +897,11 @@ function parseAsyncOperations(
               WEBHOOK_RESULT_KEYS,
               'webhook result metadata',
             )
-          : sanitizeStrictJson(
+          : sanitizeGenericOperationResult(
               raw.result_metadata,
               `${path}.result_metadata`,
               sensitive,
               operationId,
-              OPERATION_RESULT_KEYS,
-              'operation result metadata',
             )
     if (errorMessage !== undefined) {
       // Text errors are redacted later against the complete active+retired registry.

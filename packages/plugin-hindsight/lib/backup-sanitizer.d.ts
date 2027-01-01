@@ -9,6 +9,7 @@ export declare const FULL_TRANSFER_SCOPE: Readonly<{
     includeHistory: true;
     includeAttachments: true;
 }>;
+export declare const KNOWN_OPERATION_TYPES: Set<string>;
 export declare const WEBHOOK_RESULT_KEYS: Set<string>;
 export declare const OPERATION_RESULT_KEYS: Set<string>;
 export declare const ERROR_JSON_KEYS: Set<string>;

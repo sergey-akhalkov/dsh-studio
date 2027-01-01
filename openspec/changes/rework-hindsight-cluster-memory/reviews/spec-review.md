@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS (round 13); round 12 and round 10 PASS are historical only
-- **Reviewer**: spec-reviewer-r13 (latest round); earlier `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: spec-reviewer-r13 (latest round)
-- **Latest verdict**: PASS (round 13)
-- **Reviewed commit**: 510ce6512d347bb58e1ddfd43a03f6309eab2037
-- **Current status**: **Round 13 returned PASS** at `510ce6512`, approving the branch-default and approved-progress plan amendments. Round 12 and round 10 PASS remain historical for their commits only. Tasks 2.17–2.20 are complete including lane review PASS at `9fc9d737d`; task 5.2 real acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
+- **Verdict**: PASS (Codex round 5); earlier rounds are historical only
+- **Reviewer**: Codex (`subagent_codex`, round 5); earlier rounds `spec-reviewer-r14`, `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
+- **Session**: `spec-reviewer-codex-r5` (latest audit)
+- **Latest verdict**: PASS (Codex round 5)
+- **Reviewed commit**: 52a2427ae4dc1a94c2b5cacfc57d9dc8fda12382
+- **Current status**: Independent Codex round 5 at `52a2427ae` returned **PASS** on plan and evidence-record consistency. All prior findings are closed: live acceptance scope fits standalone + two real PCs with 3+ voter policies automated; tasks 5.2–5.8 are complete; acceptance is 30/30 at `5089e6e47`; owner-approved deviations are covered by round 14; requirements/scenarios are 73/297 (including 175 Hindsight); PR #144 is open, mergeable at this HEAD, and GIF is attached. Read-only audit; no code, tests or build rerun by Codex.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -132,6 +132,61 @@ Fresh read-only `subagent_codex` session; scope: owner-requested first-run `main
 - No blocking findings. Default `main` applies only when no saved branch exists and remains editable/validated; Back/Cancel behavior is unchanged. Applying shows Approved plus the multi-minute first-start explanation, hides the two-minute expiry note and verification link, and keeps Cancel disabled. Single-use proof, no-mutation-before-approval, deny/expiry/retry and standalone/cluster boundaries are unaffected.
 - Tasks 2.19/2.20 contain concrete RED expectations and lane review traceability. Non-blocking test suggestion: assert the verification link is hidden while applying; added to `settings-journey.test.ts`.
 
+## Round 14 — reviewer `spec-reviewer-r14`
+
+Fresh read-only review of the owner-approved presentation deviations recorded in `design.md` under “Owner-approved presentation deviations (2027-01-02)”, against variant C and the current plan. Commit not required; reviewed in the working tree without file changes. Verdict: **PASS**.
+
+- The amendment explicitly records the owner’s decision to keep the shipped Hindsight Settings UI and enumerates the presentation deviations: neutral Ready card border and secondary “Back up now” button; compact status section with `Runtime`/`Health` metadata and no prototype sidebar; heading “Hindsight memory settings” without subtitle; compact first-run copy; and compact owner-confirmation summary/context without a separate operation title.
+- No delta-spec conflict exists. `specs/hindsight-memory/spec.md` fixes required labels, content, actions, approval behavior, accessibility and narrow layout, but does not require the prototype’s tinted card, primary-button styling, sidebar, subtitle or operation title. The section label remains “Hindsight memory”; “Hindsight memory settings” is the page heading.
+- The compact first-run card still displays the three-step “Repository → Credentials → Initialize” explanation and the warning that existing memory on other PCs is not merged automatically, satisfying spec line 810 and design line 116.
+- The amendment explicitly preserves the round 13 requirements: first-run `main` prefill (editable and validated) and the distinct Approved/applying state with Approved badge, starting-memory status, hidden expiry note and verification link, multi-minute explanation, and disabled Cancel. This matches design lines 114/118 and spec lines 824–829, 868 and 880–883.
+- Boundary: plan-text review only; code and acceptance were not reviewed. Refreshing final-tree captures and the GIF remains required by the amendment and tasks 5.6–5.8 and was not verified. This PASS covers the specification coverage of the approved deviations, not implementation or acceptance.
+
 ## Current status
 
-**PASS (round 13)** against `510ce6512d347bb58e1ddfd43a03f6309eab2037`. Round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is pending; final conformance, real acceptance and tasks 5.5–5.8 remain open because task 5.2 is BLOCKED on owner-supplied resources, and no final acceptance PASS is claimed.
+**PASS (round 14)** in the working tree after `2c63e805b`. Round 13, round 12 and round 10 PASS remain historical for their recorded commits only. Tasks 2.17–2.19 are implemented; lane review task 2.20 is complete at `9fc9d737d`. Task 5.2 real Windows acceptance passed 30/30 at `5089e6e47`; refreshed UI evidence, merged-tree full gate, independent integration review PASS and PR #144 close tasks 5.5–5.8.
+
+## Independent Codex plan audit — 2027-01-02
+
+- Reviewer/session: Codex (subagent_codex), session `spec-reviewer-codex-hindsight`.
+- Working tree: D:\sa-gh\dsh-setup\.agents\worktrees\rework-hindsight-cluster-memory.
+- Branch: `hindsight-credential-reuse`.
+- Audited commit: `700bc9ee5c7a2a143dbdd11da26afe1096bdd4ff`.
+- Verdict: **FINDINGS** (plan/evidence consistency only; no code changes required).
+
+Findings at audit time:
+1. **P2 — live acceptance scope mismatch**: `design.md:198` required Windows owner acceptance on single-, two-, and three-PC setups, while `tasks.md:56` and the acceptance report's limitations describe standalone plus a two-PC failover run. Repaired by scoping design.md live acceptance to a standalone PC plus real two-PC failover with a test remote, and stating that three-or-more-voter ownership policies are covered by automated cross-package tests.
+2. **P2 — stale delivery statuses**: `reviews/spec-review.md` and `reviews/conformance.md` still described tasks 5.5–5.8 as open and PR/GIF attachment as pending, contradicting ticked tasks and conformance rows. Repaired: tasks 5.5–5.8 are complete; PR [#144](https://github.com/sergey-akhalkov/dsh-studio/pull/144) is open and mergeable with the GIF uploaded via `user-attachments`; integration review round 3 PASS at `2ed3f6312` is recorded.
+
+Confirmed by the audit: owner-approved presentation deviations and round 13 requirements are compatible with the delta specs; acceptance report is 30 passed / 0 failed / 0 blocked at `5089e6e47` (no new run at HEAD was claimed). This was a plan/evidence-record audit, not an implementation review; files were not modified and no tests/build were run by the reviewer.
+
+## Codex (subagent_codex), round 2 — 2027-01-02
+
+- Reviewer/session: Codex (subagent_codex), round 2.
+- Audited commit: `937eb0eeedc10e206808015df8cef502f5fa1331`.
+- Verdict: **FINDINGS**.
+- Scope: plan and evidence-record consistency; no implementation review.
+
+Previous finding 1 is closed: design.md now scopes live owner acceptance to standalone + real two-PC failover, with three-plus voter policies covered by automated tests, consistent with tasks.md and the passing acceptance report.
+
+Finding 2 was not fully closed: conformance.md still stated tasks 5.5–5.8 remain open, one row stated both passed and blocked for live webhook/sanitizer/restore checks, and one historical clause denied visual/interaction PASS. These three residual statuses were repaired after the audit. Acceptance remains PASS 30/30 at `5089e6e47`; no new run at HEAD was claimed. Files were not modified and no tests/build were run by Codex; fresh round 3 re-review pending.
+
+## Codex (subagent_codex), round 4 — 2027-01-02
+
+- Audited commit: `f87c891a2d7eadddfcff9df46bf4cd63a29d9560`.
+- Verdict: **PASS** — plan and evidence-record consistency audit.
+- Prior findings closed: stale live-blocked qualifiers in conformance.md:93,95,102 removed; row 185 corrected to 33 PNG.
+- Live acceptance scope, tasks 5.2–5.8, current review statuses and historical integration PASS are consistent. Acceptance remains 30/30 at `5089e6e47`; no new run at HEAD is claimed.
+- PR #144 is open and mergeable; the uploaded GIF matches the local file by SHA-256. No blocking contradictions found.
+- Read-only audit: code, tests and build were not re-run by the reviewer.
+
+## Codex (subagent_codex), round 5 — 2027-01-02
+
+- Reviewer/session: Codex (subagent_codex), round 5.
+- Audited commit: `52a2427ae4dc1a94c2b5cacfc57d9dc8fda12382`.
+- Verdict: **PASS** — plan and evidence-record consistency.
+- Prior rounds 1–3 fixes remain closed: live scope is consistent (`design.md:198`, `tasks.md:55–56`); tasks 5.2–5.8 are complete and current statuses align (`conformance.md:294–300`).
+- Acceptance is 30/30 at `5089e6e47`, with no new run claimed at HEAD. Counts confirmed: 73 requirements (57 active, 16 removed), 297 scenarios.
+- Owner-approved presentation deviations are covered by round 14; first-run `main` and Approved/applying requirements remain.
+- PR #144 is open, mergeable at this audited HEAD, and the GIF is attached. Historical blocked/pending records are not current blockers; no blocking contradictions found.
+- Read-only audit; no files modified, tests or build not run.

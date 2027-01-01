@@ -677,6 +677,7 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
             result_metadata: {
               last_status_code: 502,
               last_response_body: JSON.stringify({
+                ok: true,
                 secret: retiredBody,
                 message: 'upstream failed',
               }),
@@ -702,7 +703,7 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
     expect(JSON.parse(String(ops[0]?.error_message))).toEqual({ message: 'provider failed' })
     expect(ops[0]?.result_metadata).toEqual({
       last_status_code: 502,
-      last_response_body: JSON.stringify({ message: 'upstream failed' }),
+      last_response_body: JSON.stringify({ ok: true, message: 'upstream failed' }),
     })
 
     await expect(
@@ -737,6 +738,95 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
         sidecar: sidecar().sidecar,
       }),
     ).rejects.toMatchObject({ code: 'unknown-operation-field' })
+  })
+
+  it('classifies current Hindsight operation types and their safe result metadata', async () => {
+    const h = sidecar()
+    const result = await sanitizeTransferBackup({
+      entries: fullArchive({
+        webhooks: [],
+        operations: [
+          operationRow('completed', {
+            operation_id: 'op-refresh',
+            operation_type: 'refresh_mental_model',
+            task_payload: { type: 'refresh_mental_model', bank_id: 'bank-1' },
+            result_metadata: {
+              name: 'Page',
+              outcome: 'content_written',
+              content_len: 10,
+              based_on_counts: { world: 0, 'mental-models': 0 },
+              delta_ops_applied: 1,
+              delta_ops_skipped: 0,
+              populated_content: 'safe page content',
+              filename: 'page.md',
+              detail: { custom_runtime_field: { nested: true } },
+            },
+          }),
+          operationRow('completed', {
+            operation_id: 'op-retain',
+            operation_type: 'retain',
+            task_payload: { type: 'retain', bank_id: 'bank-1', contents: [] },
+            result_metadata: {
+              progress: { stage: 'storing', processed: 1, detail: { facts_committed: 2 } },
+              document_events: [
+                {
+                  kind: 'consolidation',
+                  observations_created: { ids: ['obs-1'], count: 1 },
+                },
+              ],
+              original_filename: 'note.md',
+            },
+          }),
+          operationRow('completed', {
+            operation_id: 'op-file',
+            operation_type: 'file_convert_retain',
+            task_payload: { type: 'file_convert_retain', bank_id: 'bank-1' },
+            result_metadata: { document_id: 'doc-1', original_filename: 'note.md' },
+          }),
+          operationRow('completed', {
+            operation_id: 'op-webhook-retry',
+            operation_type: 'webhook_delivery',
+            result_metadata: {
+              last_status_code: null,
+              last_response_body: '',
+              last_attempt_at: '2026-12-30T09:10:00Z',
+              last_retry_error: 'request timed out',
+            },
+          }),
+        ],
+      }),
+      bankId: 'bank-1',
+      clusterId: 'home',
+      sidecar: h.sidecar,
+    })
+    const ops = JSON.parse(
+      new TextDecoder().decode(result.entries.get('data/async_operations.json')),
+    ) as Array<Record<string, unknown>>
+    expect(ops.map((row) => row.operation_id)).toEqual([
+      'op-refresh',
+      'op-retain',
+      'op-file',
+      'op-webhook-retry',
+    ])
+    expect(ops.every((row) => row.task_payload === undefined)).toBe(true)
+    expect(ops[1]?.result_metadata).toMatchObject({
+      progress: { stage: 'storing', detail: { facts_committed: 2 } },
+      original_filename: 'note.md',
+    })
+    expect(ops[0]?.result_metadata).toMatchObject({
+      filename: 'page.md',
+      detail: { custom_runtime_field: { nested: true } },
+    })
+    expect(ops[3]?.result_metadata).toMatchObject({
+      last_retry_error: 'request timed out',
+      last_attempt_at: '2026-12-30T09:10:00Z',
+    })
+    const built = buildGeneration({
+      banks: [{ bankId: 'bank-1', sanitized: result }],
+      writerNodeId: 'pc-1',
+      writerGeneration: 1,
+    })
+    expect(() => validateGenerationForPublication(built.files, { sentinels: [] })).not.toThrow()
   })
 
   it('collects secrets from non-webhook operation payloads and keeps them out of the generation guard path', async () => {
