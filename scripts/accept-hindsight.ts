@@ -3339,7 +3339,25 @@ async function runClusterPipeline(
       const restoredClient = new HindsightClient(restarted.port)
       const transfer = new plugin.TransferClient({ apiUrl: restoredClient.baseUrl })
       const exported = await transfer.exportFullBank(bankId)
-      const entries = plugin.unpackArchive(exported.zip)
+      const entries = new Map(plugin.unpackArchive(exported.zip))
+      const expectedOperationIds = new Set(
+        expectedHistoryArtifact.entries.map((entry) => entry.operationId),
+      )
+      const secondOpsBytes = entries.get('data/async_operations.json')
+      if (secondOpsBytes !== undefined) {
+        const secondOps = parseRecordArray(secondOpsBytes).filter(
+          (row) =>
+            !(
+              row.operation_type === 'export_bank' &&
+              typeof row.operation_id === 'string' &&
+              !expectedOperationIds.has(row.operation_id)
+            ),
+        )
+        entries.set(
+          'data/async_operations.json',
+          new TextEncoder().encode(JSON.stringify(secondOps)),
+        )
+      }
       const sanitized = await plugin.sanitizeTransferBackup({
         entries,
         bankId,
