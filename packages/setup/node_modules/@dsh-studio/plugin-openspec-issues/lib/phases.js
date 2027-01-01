@@ -3,7 +3,7 @@ export function phasePrompt(input) {
         `You are the single lead session for tracker issue ${input.item.issueUrl}.`,
         `Use the packaged skill \`${input.phase === 'apply' ? 'openspec-apply-change' : input.phase === 'archive' ? 'openspec-archive-change' : `openspec-${input.phase}`}\` and follow it completely.`,
         `Phase: ${input.phase}. Job: ${input.jobId}. Reason: ${input.reason}.`,
-        `Work only in workspace ${input.item.workspaceId}; target branch: ${input.binding.targetBranch}.`,
+        `Work only in workspace ${input.item.assignedWorkspaceId ?? input.item.workspaceId}; target branch: ${input.binding.targetBranch}.`,
         input.item.prs.length === 0
             ? 'No phase pull request is recorded yet.'
             : `Current phase pull request: ${input.item.prs.at(-1)?.url ?? 'none'}.`,

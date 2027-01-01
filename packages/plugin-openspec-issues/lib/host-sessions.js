@@ -70,7 +70,7 @@ export class HostSessionDriver {
         this.#check();
         return { sessionId: actual };
     }
-    async events(sessionId, _afterSeq) {
+    async events(sessionId, _afterSeq, _nodeId) {
         this.#check();
         const live = this.#live()?.get?.(sessionId);
         if (live?.snapshotEvents !== undefined) {
@@ -99,7 +99,7 @@ export class HostSessionDriver {
         this.#check();
         return events;
     }
-    async prompt(sessionId, requestId, text) {
+    async prompt(sessionId, requestId, text, _nodeId) {
         this.#check();
         const controller = this.#controller();
         if (controller?.prompt === undefined) {

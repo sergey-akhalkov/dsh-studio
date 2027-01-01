@@ -79,6 +79,8 @@ export interface WorkItemRecord {
     sessionId: string;
     sessionConfirmed?: boolean;
     workspaceId: string;
+    assignedNodeId?: string;
+    assignedWorkspaceId?: string;
     agentPreset: string;
     phase?: Phase;
     state: 'idle' | 'working' | 'waiting-owner' | 'review' | 'done' | 'attention';

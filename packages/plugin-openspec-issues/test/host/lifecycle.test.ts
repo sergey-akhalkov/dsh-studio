@@ -83,11 +83,14 @@ describe('full multi-session lifecycle across two providers', () => {
       bindings: [ghBinding, odBinding],
       sessions,
       coordinatorId: 'coord',
+      maxActiveItems: 2,
     })
     const config: ResolvedConfig = {
       scanIntervalSeconds: 60,
       fullSweepSeconds: 3600,
       maxActiveItems: 2,
+      cluster: false,
+      remoteAgentsStateDir: 'remote-agents',
       bindings: [ghBinding, odBinding],
     }
     const reconciler = new Reconciler({
@@ -258,6 +261,8 @@ describe('full multi-session lifecycle across two providers', () => {
       scanIntervalSeconds: 60,
       fullSweepSeconds: 3600,
       maxActiveItems: 2,
+      cluster: false,
+      remoteAgentsStateDir: 'remote-agents',
       bindings: [binding],
     }
     const reconciler1 = new Reconciler({
@@ -339,6 +344,8 @@ describe('full multi-session lifecycle across two providers', () => {
       scanIntervalSeconds: 60,
       fullSweepSeconds: 3600,
       maxActiveItems: 2,
+      cluster: false,
+      remoteAgentsStateDir: 'remote-agents',
       bindings: [binding],
     }
     const reconciler = new Reconciler({

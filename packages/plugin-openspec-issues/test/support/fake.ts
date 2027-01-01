@@ -287,19 +287,46 @@ export class FakeTracker implements ProviderAdapter {
 
 export class FakeSessions implements SessionDriver {
   readonly existing = new Set<string>()
-  readonly prompts: Array<{ sessionId: string; requestId: string; text: string }> = []
+  readonly ensureInputs: Array<{
+    sessionId: string
+    workspaceId: string
+    agentPreset: string
+    nodeId?: string
+  }> = []
+  readonly prompts: Array<{
+    sessionId: string
+    requestId: string
+    text: string
+    nodeId?: string
+  }> = []
   readonly eventsBySession = new Map<string, SessionEvent[]>()
   private turn = 1
 
-  async ensure(input: { sessionId: string }): Promise<{ sessionId: string }> {
+  async ensure(input: {
+    sessionId: string
+    workspaceId?: string
+    agentPreset?: string
+    nodeId?: string
+  }): Promise<{ sessionId: string }> {
+    this.ensureInputs.push({
+      sessionId: input.sessionId,
+      workspaceId: input.workspaceId ?? '',
+      agentPreset: input.agentPreset ?? '',
+      ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+    })
     this.existing.add(input.sessionId)
     return { sessionId: input.sessionId }
   }
   async exists(sessionId: string): Promise<boolean> {
     return this.existing.has(sessionId)
   }
-  async prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult> {
-    this.prompts.push({ sessionId, requestId, text })
+  async prompt(
+    sessionId: string,
+    requestId: string,
+    text: string,
+    nodeId?: string,
+  ): Promise<SessionPromptResult> {
+    this.prompts.push({ sessionId, requestId, text, ...(nodeId === undefined ? {} : { nodeId }) })
     return { outcome: 'accepted', cursor: 0 }
   }
   async events(sessionId: string): Promise<readonly SessionEvent[]> {

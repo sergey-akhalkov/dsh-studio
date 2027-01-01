@@ -252,6 +252,8 @@ function validateItem(value, label) {
         'sessionId',
         'sessionConfirmed',
         'workspaceId',
+        'assignedNodeId',
+        'assignedWorkspaceId',
         'agentPreset',
         'phase',
         'state',
@@ -293,7 +295,13 @@ function validateItem(value, label) {
     if (record.intent !== undefined)
         phaseOf(record.intent, `${label}.intent`);
     oneOf(record.state, ITEM_STATES, `${label}.state`);
-    for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
+    for (const key of [
+        'changeName',
+        'lastCompletedJob',
+        'attentionReason',
+        'assignedNodeId',
+        'assignedWorkspaceId',
+    ])
         optionalString(record, key, label);
     if (record.answeredQuestionIds !== undefined) {
         if (!Array.isArray(record.answeredQuestionIds) ||

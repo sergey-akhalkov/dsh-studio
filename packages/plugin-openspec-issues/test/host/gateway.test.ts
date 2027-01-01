@@ -355,6 +355,8 @@ describe('publication gateway', () => {
       scanIntervalSeconds: 60,
       fullSweepSeconds: 3600,
       maxActiveItems: 2,
+      cluster: false,
+      remoteAgentsStateDir: 'remote-agents',
       bindings: [firstBinding, secondBinding],
     }
     const reconciler = new Reconciler({

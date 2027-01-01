@@ -8,9 +8,10 @@ export declare class HostSessionDriver implements SessionDriver {
         readonly workspaceId: string;
         readonly sessionId: string;
         readonly agentPreset: string;
+        readonly nodeId?: string;
     }): Promise<{
         readonly sessionId: string;
     }>;
-    events(sessionId: string, _afterSeq?: number): Promise<readonly SessionEvent[]>;
-    prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult>;
+    events(sessionId: string, _afterSeq?: number, _nodeId?: string): Promise<readonly SessionEvent[]>;
+    prompt(sessionId: string, requestId: string, text: string, _nodeId?: string): Promise<SessionPromptResult>;
 }

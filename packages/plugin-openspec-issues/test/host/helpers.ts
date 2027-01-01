@@ -1,6 +1,7 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Placement } from '../../lib/cluster.js'
 import type { BindingConfig, ProviderKind } from '../../lib/config.js'
 import { OpenspecIssuesEngine } from '../../lib/engine.js'
 import {
@@ -202,7 +203,14 @@ export class ScriptedSessions extends FakeSessions {
   override async ensure(input: { sessionId: string }): Promise<{ sessionId: string }> {
     this.ensureCalls.push(input.sessionId)
     if (this.beforeEnsure !== undefined) await this.beforeEnsure(input)
-    const result = await super.ensure(input)
+    const result = await super.ensure(
+      input as {
+        sessionId: string
+        workspaceId?: string
+        agentPreset?: string
+        nodeId?: string
+      },
+    )
     if (!this.createdSessions.includes(input.sessionId)) this.createdSessions.push(input.sessionId)
     if (this.failNextEnsureAfterAdd) {
       this.failNextEnsureAfterAdd = false
@@ -215,9 +223,10 @@ export class ScriptedSessions extends FakeSessions {
     sessionId: string,
     requestId: string,
     text: string,
+    nodeId?: string,
   ): Promise<{ outcome: 'accepted' | 'refused' | 'unknown'; cursor?: number; code?: string }> {
     if (this.beforePrompt !== undefined) await this.beforePrompt(sessionId, requestId, text)
-    this.prompts.push({ sessionId, requestId, text })
+    this.prompts.push({ sessionId, requestId, text, ...(nodeId === undefined ? {} : { nodeId }) })
     const outcome = this.promptOutcomes.shift() ?? 'accepted'
     if (outcome === 'accepted') return { outcome: 'accepted', cursor: 0 }
     if (outcome === 'refused') return { outcome: 'refused', code: 'prompt-refused' }
@@ -260,6 +269,7 @@ export function setupLane(
     readonly assertCurrent?: () => void
     readonly now?: () => string
     readonly maxActiveItems?: number
+    readonly placement?: Placement
   } = {},
 ): LaneSetup {
   const kind = options.kind ?? 'github'
@@ -275,6 +285,7 @@ export function setupLane(
     sessions,
     coordinatorId: 'openspec-issues',
     ...(options.maxActiveItems === undefined ? {} : { maxActiveItems: options.maxActiveItems }),
+    ...(options.placement === undefined ? {} : { placement: options.placement }),
     ...(options.assertCurrent === undefined ? {} : { assertCurrent: options.assertCurrent }),
     ...(options.now === undefined ? {} : { now: options.now }),
   })

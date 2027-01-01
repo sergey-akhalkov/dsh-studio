@@ -380,6 +380,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ~3.21.0
         version: 3.21.0
+      '@dsh-studio/mesh-core':
+        specifier: 11.1.0-rc.13
+        version: link:../mesh-core
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.3.0

@@ -162,6 +162,7 @@ describe('openspec issues Host plugin lifecycle', () => {
     vi.stubGlobal('fetch', fetchSpy)
     const config = {
       stateDir: root,
+      remoteAgentsStateDir: join(root, 'remote-agents'),
       bindings: [{ ...bindingConfig(), server: 'github.com' }],
     }
     const fiber = await ctx.plugin(OpenspecIssuesPlugin, config)

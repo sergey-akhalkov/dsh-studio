@@ -96,6 +96,8 @@ export interface WorkItemRecord {
   sessionId: string
   sessionConfirmed?: boolean
   workspaceId: string
+  assignedNodeId?: string
+  assignedWorkspaceId?: string
   agentPreset: string
   phase?: Phase
   state: 'idle' | 'working' | 'waiting-owner' | 'review' | 'done' | 'attention'
@@ -423,6 +425,8 @@ function validateItem(value: unknown, label: string): void {
       'sessionId',
       'sessionConfirmed',
       'workspaceId',
+      'assignedNodeId',
+      'assignedWorkspaceId',
       'agentPreset',
       'phase',
       'state',
@@ -463,7 +467,13 @@ function validateItem(value: unknown, label: string): void {
   if (record.phase !== undefined) phaseOf(record.phase, `${label}.phase`)
   if (record.intent !== undefined) phaseOf(record.intent, `${label}.intent`)
   oneOf(record.state, ITEM_STATES, `${label}.state`)
-  for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
+  for (const key of [
+    'changeName',
+    'lastCompletedJob',
+    'attentionReason',
+    'assignedNodeId',
+    'assignedWorkspaceId',
+  ])
     optionalString(record, key, label)
   if (record.answeredQuestionIds !== undefined) {
     if (
