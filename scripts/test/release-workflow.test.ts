@@ -33,8 +33,7 @@ const document = parse(readFileSync(join(workflowDir, 'release.yml'), 'utf8')) a
 const jobs = document.jobs ?? {}
 const runOf = (job: string, pattern: string): string =>
   jobs[job]?.steps?.find((step) => step.run?.includes(pattern))?.run ?? ''
-const normalized = (value: string | undefined): string =>
-  (value ?? '').replace(/\s+/gu, ' ').trim()
+const normalized = (value: string | undefined): string => (value ?? '').replace(/\s+/gu, ' ').trim()
 const publishIf =
   "always() && !cancelled() && needs.gate.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) ) && needs.gate.outputs.publish == 'true'"
 
