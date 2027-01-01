@@ -525,3 +525,260 @@ Explore requests. It MUST NOT modify cached upstream skill files or any workspac
   or root-guidance prompt loader
 - **AND** the plugin's general workflow skill delivery and change-delegation pointer remain governed
   by `openspec-skills`
+
+### Requirement: Feasible option verification in Explore
+
+Before offering options, the Explore guidance SHALL require the lead to verify each essential
+mechanism against actual source and contracts of the pinned/installed target version and allowed
+repositories. Active, available Codex collaboration SHALL independently verify the same. Options
+SHALL record checked evidence; missing, future-API or unapproved external dependencies MUST NOT be
+selectable.
+
+#### Scenario: Option verified against real contracts
+
+- **WHEN** Explore offers a UI, API, tool or skill option
+- **THEN** the lead verifies its essential mechanism against the actual source and contracts of the
+  pinned/installed target version and the allowed repositories
+- **AND** when collaboration is active and Codex is available, the independent Codex draft verifies
+  it too
+- **AND** the lead merges material disagreements before offering options
+- **AND** the offered option states its mechanism, scope, checked evidence, dependencies,
+  unresolved assumptions, status and remaining limits
+
+#### Scenario: Collaboration suspended or Codex unavailable
+
+- **WHEN** Explore collaboration is suspended or Codex is unavailable, fails, times out or returns
+  no usable draft
+- **THEN** the lead-only draft keeps the same feasibility evidence threshold and discloses the
+  limitation without fabricating Codex contribution
+- **AND** it does not treat the lead-only check as a review verdict
+
+#### Scenario: Missing or future capability
+
+- **WHEN** an option depends on an API, slot or contract absent from the pinned/installed target
+  version or available only in a future release
+- **THEN** the guidance requires marking that option blocked and excluding it from the selectable
+  variants
+
+#### Scenario: Unapproved external change
+
+- **WHEN** an option requires changing another repository or product, or waiting for its release,
+  without explicit user acceptance, allowed scope and verified source/access
+- **THEN** the option is a stated blocker and is not shown as implementable
+
+#### Scenario: Unsettled critical assumption
+
+- **WHEN** source and contracts do not confirm a critical property and no permitted bounded
+  technical check settles it
+- **THEN** the option remains unverified and is not offered for selection
+- **AND** Explore performs no implementation to resolve it
+
+#### Scenario: Research boundary preserved
+
+- **WHEN** the feasibility gate completes in Explore
+- **THEN** it grants no implementation approval and no review verdict
+
+### Requirement: Verified prototype mechanisms in Explore
+
+Explore prototypes SHALL demonstrate only verified mechanisms, and an illustrative label MUST NOT
+excuse an impossible or out-of-scope flow. When only one mechanism is confirmed, visual directions
+SHALL stay within it rather than inventing infeasible alternatives. Explore MUST NOT implement to
+prove feasibility.
+
+#### Scenario: Prototype shows verified mechanism
+
+- **WHEN** Explore presents a prototype
+- **THEN** every demonstrated interaction maps to a verified mechanism
+- **AND** an illustrative label does not make an impossible or out-of-scope flow selectable
+- **AND** visual directions remain within a confirmed mechanism when only one mechanism is viable
+
+### Requirement: Approved design handoff to the change
+
+Explore SHALL keep prototypes as scratch files under `<workspace>/.tmp/answers/` and MUST NOT write
+OpenSpec artifacts or project files. When the user approves a prototype or UX direction, Explore
+SHALL report the selected prototype path, approved states/flows and user decision for
+Propose/Update to copy into the tracked change reference.
+
+#### Scenario: Approved prototype handoff
+
+- **WHEN** the user approves an Explore prototype direction
+- **THEN** the lead reports the selected prototype path, approved states/flows and user decision
+  for Propose/Update
+- **AND** Explore writes no OpenSpec artifact and leaves project files unchanged
+
+#### Scenario: Scratch prototype remains scratch
+
+- **WHEN** Explore renders or refines a prototype
+- **THEN** it remains under `<workspace>/.tmp/answers/` until Propose/Update copies the approved
+  reference into the change
+
+### Requirement: Native answer-me-with-html design guidance
+
+For relevant architecture and design investigations, the Explore guidance SHALL direct the lead to explain the solution in the existing HTML report using only native `answer-me-with-html` components. It MUST reuse `explorer` for C4-like levels and `flow` with groups and `steps` for boundaries, roles and technologies. It MUST stay within the existing scratch report lifecycle and MUST NOT require a new renderer, artifact type or upstream change.
+
+#### Scenario: Relevant multi-level architecture
+
+- **WHEN** an eligible Explore investigation needs to explain an architecture with nested levels
+- **THEN** the guidance selects `explorer` levels and `flow` diagrams with groups and `steps`
+- **AND** it asks for the smallest useful set of levels with roles and technologies explained
+- **AND** it does not invent a UI prototype for an internal architecture change
+
+#### Scenario: Report uses only native diagram components
+
+- **WHEN** the guidance asks for an architecture or UML view inside an Explore report
+- **THEN** the view uses the installed native components rather than hand-authored HTML, CSS or SVG
+- **AND** trivial clarifications and investigations with no design value require no such diagrams
+
+### Requirement: Native diagram change semantics
+
+The guidance SHALL assign green `+` to new, blue `~` to changed and red `-` to removed elements, with unchanged elements neutral, and SHALL apply markers to relationships where the component supports them. It MUST use `state` and `er` where their change markers work, keep `class` and `sequence` neutral, show a replaced relationship as removed plus added, and MUST NOT claim typed C4, validated cross-level consistency or a blue changed relationship.
+
+#### Scenario: Changed elements use the semantic colors
+
+- **WHEN** a native diagram marks entities or relationships for a plan
+- **THEN** new items use `+` and green, changed items use `~` and blue, and removed items use `-` and red
+- **AND** unchanged or reused items stay neutral rather than receiving a change color
+- **AND** a static highlight such as `*` is not presented as a change marker
+
+#### Scenario: C4-like levels are an explicit convention
+
+- **WHEN** `explorer` or `flow` presents a C4-like context, container or component level
+- **THEN** groups express boundaries and `steps` or labels explain roles and technologies
+- **AND** the guidance states that the renderer does not type or validate C4 elements or cross-level consistency
+
+#### Scenario: Relationship changes have no blue state
+
+- **WHEN** a diagram changes a relationship, including its label or contract
+- **THEN** the old relationship is removed with `-` and red and the new relationship is added with `+` and green
+- **AND** the guidance does not use `~` on a relationship or present a single blue relationship as supported
+
+#### Scenario: UML views stay honest about markers
+
+- **WHEN** `class` or `sequence` shows types, members or messages
+- **THEN** the guidance keeps those views neutral because they have no change markers
+- **AND** it uses marker-capable `state` or `er` views when the change semantics must be visible
+
+### Requirement: Design diff theme delivery and installation
+
+The plugin SHALL ship the approved `design-diff` theme asset and append its runtime path to delivered Explore guidance. For a report using change markers, the lead SHALL copy the asset to `<workspace>/.tmp/answers/.am/themes/design-diff.json` within the confined renderer home and select `theme: design-diff`. The guidance SHALL state that this theme also colors warnings blue. If the theme cannot be installed, the report SHALL disclose the default palette instead of claiming the approved colors.
+
+#### Scenario: Delivered guidance names the theme asset
+
+- **WHEN** the plugin delivers the `openspec-explore` skill
+- **THEN** its appended guidance names the runtime path of the shipped `design-diff` theme asset
+- **AND** the same path is available to the read-only rulebook without changing other workflow skills
+
+#### Scenario: Marker report installs the approved palette
+
+- **WHEN** the lead renders an Explore report with `+`, `~` or `-` markers
+- **THEN** it copies the shipped asset into `<workspace>/.tmp/answers/.am/themes/design-diff.json` after confirming that destination stays in the renderer home
+- **AND** the draft selects `theme: design-diff` so the self-contained report carries the approved colors
+
+#### Scenario: Blue warnings are not change markers
+
+- **WHEN** a marker report uses the `design-diff` theme and contains a warning callout or note
+- **THEN** the guidance explains that the shared `--warn` token makes warnings blue as well as changed elements
+- **AND** it does not treat a blue warning as a change marker or rely on color alone for severity
+
+#### Scenario: Theme installation is unavailable
+
+- **WHEN** the theme asset cannot be copied, is rejected by the renderer or leaves the confined renderer home
+- **THEN** the report uses the default theme without presenting the palette as approved
+- **AND** the reply states the palette limitation while preserving the chat answer and the report if it is otherwise valid
+
+### Requirement: Journey-first prototype selection in Explore
+
+The delivered Explore guidance SHALL require any UX-affecting change to describe one user journey
+with entry, actors, handoffs and recovery, then present at least three complete clickable journey
+variants that differ structurally while staying product-native and feasible. The user SHALL choose
+one variant before handoff; Explore SHALL report the chosen path, states and decision without writing
+project artifacts. The report-embed limit SHALL NOT reduce the three standalone prototypes.
+
+#### Scenario: UX-affecting change
+
+- **WHEN** a change affects what a user sees, reads, chooses, does or waits for
+- **THEN** Explore guidance requires one user journey from entry through the outcome, including
+  actors, handoffs and recovery
+- **AND** it requires at least three complete clickable variants, with no exception for small changes
+  or a single confirmed mechanism
+
+#### Scenario: Structurally different variants
+
+- **WHEN** the three variants are produced
+- **THEN** all share one user story, demonstration data and product visual language
+- **AND** they differ in journey structure such as entry point, order of actions, main screen object,
+  handoff or disclosure
+- **AND** a colour, shadow or typography restyle alone is not a variant
+- **AND** each variant exposes the relevant first-entry, waiting, success, error, cancel and return
+  states
+
+#### Scenario: User chooses before handoff
+
+- **WHEN** Explore shows the variants
+- **THEN** it waits for the user to choose one complete variant
+- **AND** it reports the selected path, approved states and user decision for Propose/Update
+- **AND** it does not choose for the user or implement the change
+
+#### Scenario: Report embed and standalone files
+
+- **WHEN** an Explore report embeds one bounded illustrative prototype
+- **THEN** the report retains its single script-free embed limit
+- **AND** the three complete interactive prototypes remain separate scratch files under
+  `<workspace>/.tmp/answers/`
+- **AND** Explore writes no OpenSpec artifact or project file
+
+#### Scenario: No user-visible effect
+
+- **WHEN** a change is internal and has no effect on a user interface or journey
+- **THEN** the journey-variant requirements do not apply
+
+### Requirement: Self-evident path and product fidelity in Explore
+
+The delivered Explore guidance SHALL require journey prototypes to follow Don't Make Me Think and the
+product's visual language: each state has an obvious next action and visible result, no unexplained
+terminology or noise, and components, spacing, typography and copy follow the existing product. A UI
+defect or avoidable friction found in a shown prototype SHALL be repaired before the direction is
+offered for approval.
+
+#### Scenario: Self-evident state
+
+- **WHEN** a journey prototype shows a step or wait state
+- **THEN** the next action and its result are self-evident without the author's explanation
+- **AND** waiting is distinguishable from completion and an error names its cause and recovery
+
+#### Scenario: Product-native visual result
+
+- **WHEN** a prototype is constructed from the captured product interface
+- **THEN** it reuses the product's components, tokens, typography, spacing and copy patterns
+- **AND** stray, foreign or decorative details do not appear
+- **AND** pixel-perfect is treated as visual consistency and precision rather than a fixed matrix of
+  themes and window sizes
+
+#### Scenario: Defect before approval
+
+- **WHEN** an author or reviewer finds a visible UI defect or avoidable friction in a shown prototype
+- **THEN** the prototype is repaired before the direction is offered for approval
+- **AND** a known defect is not carried into handoff
+
+### Requirement: Change capture hands off to Propose
+
+When the user accepts creating an OpenSpec change from Explore, the delivered Explore guidance
+SHALL require loading `openspec-propose` and following its complete planning workflow with delivery
+guidance. The upstream `references/create-change.md` path MUST NOT terminate the capture or replace
+Propose, and every captured change SHALL produce the full plan before review or handoff. Cached
+upstream skill files remain unchanged.
+
+#### Scenario: Create accepted from Explore
+
+- **WHEN** the user in official Explore accepts creating an OpenSpec change
+- **THEN** the delivered guidance directs the model to load `openspec-propose` and follow its complete planning workflow
+
+#### Scenario: Create-change shortcut is not terminal
+
+- **WHEN** the model has read `references/create-change.md` after user consent
+- **THEN** it does not treat artifact `done` status as plan handoff and does not present the plan before an independent spec-review PASS
+
+#### Scenario: Upstream cache stays untouched
+
+- **WHEN** the plugin delivers the Explore handoff guidance
+- **THEN** the cached upstream `openspec-explore` skill and its reference files remain unchanged

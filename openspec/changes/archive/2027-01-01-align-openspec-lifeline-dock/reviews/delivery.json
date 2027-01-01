@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "planPr": {
+    "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/116",
+    "state": "merged",
+    "mergeCommit": "84abd81706cc404747be0f8dc232dcb9d2802a2b"
+  },
+  "implementationPr": {
+    "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/118",
+    "state": "merged",
+    "mergeCommit": "397d4bc73c37752bb9c9aaa455531576289a933f"
+  },
+  "release": {
+    "state": "released",
+    "version": "v11.0.0-rc127"
+  },
+  "sync": true
+}

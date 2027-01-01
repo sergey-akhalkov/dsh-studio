@@ -34,7 +34,10 @@ The plugin SHALL contribute one tab type to the DSH right sidebar through the ho
 
 ### Requirement: Change list is the default view
 
-Opening the panel SHALL show the requesting session's workspace header with Explore and Propose actions and counted Changes, Specs and Archive segments. Changes SHALL be selected on first open and list every CLI-reported active change, unfinished first. Active rows SHALL appear as soon as ready. Missing Specs and Archive totals SHALL load independently and display `…` until known.
+Opening the panel SHALL show the requesting session's workspace header with Explore and Propose
+actions and counted Changes, Specs and Archive segments. Changes SHALL be selected on first open and
+list every CLI-reported active change, unfinished first. Active rows SHALL appear as soon as ready.
+Missing Specs and Archive totals SHALL load independently and display `…` until known.
 
 #### Scenario: Default view lists changes
 
@@ -49,7 +52,7 @@ Opening the panel SHALL show the requesting session's workspace header with Expl
 #### Scenario: Row carries the decision facts
 
 - **WHEN** an active change has 4 of 12 tasks done and carries a proposal and a design
-- **THEN** its row shows the name, the in-progress status, `4/12` in its numeric gutter, the artifact navigation, a two-line purpose, when it was last modified, and no commit fact
+- **THEN** its row shows the name, `33%` in its numeric gutter, the artifact navigation, a two-line purpose, when it was last modified, and no commit fact or status label
 
 #### Scenario: Unfinished first
 
@@ -149,15 +152,25 @@ SHALL open the same way from the Archive segment or a capability's History.
 
 ### Requirement: Artifact tabs
 
-A change tab SHALL offer one tab per artifact kind — proposal, design, delta specs, and tasks — and
-SHALL render the selected artifact in its readable form. A kind the change does not contain MUST appear
-as unavailable with the reason, never as an empty document. A change with several delta specs MUST let
-the user choose which capability's spec is shown. The artifact tabs MUST follow the shipped control's
-keyboard behaviour.
+For an active change, a change tab SHALL offer proposal, design, delta specs, and tasks tabs and
+render them only while canonical spec-review admission is PASS. Before PASS, active-change tabs
+SHALL stay locked and explain that independent review is required, without revealing content.
+Archived changes SHALL remain readable read-only regardless of review records. Missing kinds are
+explained; several delta specs are selectable; keyboard behaviour follows the shipped control.
+
+#### Scenario: Locked before PASS
+
+- **WHEN** an active change lacks current spec-review PASS
+- **THEN** each present artifact tab is locked, states that independent review is required, and reveals no artifact content
+
+#### Scenario: Archived change remains readable
+
+- **WHEN** an archived change has no recognized review record, including immediately after archiving
+- **THEN** all present artifact tabs render read-only without requiring a review record
 
 #### Scenario: Four artifact kinds
 
-- **WHEN** a change carries a proposal, a design, one delta spec, and tasks
+- **WHEN** a change has current PASS and carries a proposal, a design, one delta spec, and tasks
 - **THEN** the tab offers those four kinds and renders each in its readable form
 
 #### Scenario: Missing artifact is explained
@@ -172,7 +185,7 @@ keyboard behaviour.
 
 #### Scenario: Progress stays visible on the tasks artifact
 
-- **WHEN** the tasks artifact is selected
+- **WHEN** the tasks artifact is selected with current PASS
 - **THEN** the grouped checklist renders while the change's completed and total task counts and progress bar stay visible
 
 #### Scenario: Keyboard operation
@@ -192,13 +205,11 @@ keyboard behaviour.
 
 ### Requirement: Read-only with one composer handoff
 
-The panel SHALL read only, with one exception: the `Archive` action on a completed change is an
-authorized write that archives that change after the Host verifies the user-clicked authorization
-and that the change's tasks are complete. The click is the final authorization. Every other
-outward action SHALL place a command draft in the composer without submitting:
-`/openspec-apply-change <name>` for a change that is not complete, `/openspec-explore ` for
-exploration, and `/openspec-propose ` for a new proposal. The panel MUST NOT sync, validate, tick
-a task, edit any file, or archive a change that is not complete.
+The panel SHALL be read-only. Every outward action SHALL place a command draft in the composer
+without submitting: `/openspec-apply-change <name>` for an incomplete change,
+`/openspec-archive-change <name>` for any active change, `/openspec-explore ` for exploration, and
+`/openspec-propose ` for a new proposal. The panel MUST NOT sync, validate, tick a task, edit any
+file, archive a change, or send a request that mutates project data.
 
 #### Scenario: Apply fills the draft
 
@@ -228,20 +239,27 @@ a task, edit any file, or archive a change that is not complete.
 
 #### Scenario: Nothing else mutates
 
-- **WHEN** the user browses changes, archived changes, capabilities, and history, and closes the panel
+- **WHEN** the user activates any panel action or browses changes, archived changes, capabilities, artifacts, and history
 - **THEN** no workspace file changes and no OpenSpec command that writes is run
 
 #### Scenario: Authorized completed-change Archive
 
-- **WHEN** the user clicks Archive for a completed change and the Host confirms authorization,
-  current artifacts, and the retained safety conditions
-- **THEN** the guarded archive operation may execute once
-- **AND** the panel invalidates affected workspace data after success
+- **WHEN** the user activates Archive for an active change, including a completed change
+- **THEN** the panel only fills `/openspec-archive-change <name>` in the composer without
+  submitting it, and does not request Host archive authorization or run an archive operation
+- **AND** no project data changes
 
 #### Scenario: Archive is ineligible
 
-- **WHEN** a change is incomplete or its required authorization, artifacts, or safety conditions are missing
-- **THEN** the Host rejects the archive request before the write command runs
+- **WHEN** a change is archived or a former direct archive request is sent
+- **THEN** no archive action is offered, no archive route exists, and nothing is mutated
+
+#### Scenario: Archive fills the draft
+
+- **WHEN** the user activates the archive action on an active change named `add-auth`, including
+  when some tasks remain unchecked
+- **THEN** the composer draft becomes `/openspec-archive-change add-auth`, no message is sent, and
+  no archive request or project mutation occurs
 
 ### Requirement: Workspace-scoped reads
 
@@ -470,28 +488,31 @@ fresh session SHALL start on Changes.
 
 ### Requirement: Change status, summary, and provenance
 
-Each active change row SHALL state a derived status — planning, ready to apply, applying, complete, or
-archived — as a status dot with a short label, the task counts, a purpose taken from the proposal's
-Why clamped to two lines, and the last-modified time, inside the card layout. The planning status
-SHALL be a button: its click SHALL fill the composer with a request to finish the plan, without
-submitting it, and the informational statuses MUST NOT be buttons. The change detail header
-SHALL state the derived status, the task counts, the purpose, the last-modified time, and the last
-commit when available. An active change row MUST NOT show commit facts; an archived row keeps the
-archive facts the `Archived changes are browsable` requirement states.
+Each active change row SHALL show a status (planning, ready to apply, applying, complete, or
+archived), task counts, a two-line purpose and last-modified time. `ready-to-apply` MUST require a
+current spec-review PASS. The planning status SHALL be a button that fills the finish-plan request
+without submitting; other statuses are inert. The detail header SHALL show status, task counts,
+purpose, last-modified time and last commit; active rows omit commit facts, archived rows keep
+archive facts.
 
 #### Scenario: Planning change
 
 - **WHEN** a change has a proposal but no tasks
 - **THEN** its status reads planning in the attention colour, its gutter states a dash, its facts say that tasks are not written yet, and clicking the status fills the composer with the finish-the-plan request
 
+#### Scenario: Plan awaiting spec review
+
+- **WHEN** a change has tasks but none is done and the spec-review admission is not current PASS
+- **THEN** its status reads planning, its gutter states `0/14`, and clicking the status fills the composer with the finish-the-plan request
+
 #### Scenario: Ready to apply
 
-- **WHEN** a change has tasks and none is done
+- **WHEN** a change has tasks, none is done, and the spec-review admission is current PASS
 - **THEN** its status reads ready to apply in the informational colour and its gutter states `0/14`
 
 #### Scenario: Applying
 
-- **WHEN** a change has 4 of 12 tasks done
+- **WHEN** a change has 4 of 12 tasks done and a current spec-review PASS
 - **THEN** its status reads applying and its gutter states `4/12` with no progress bar
 
 #### Scenario: Complete and archived
@@ -642,14 +663,14 @@ block a read on git.
 
 The panel SHALL separate content into visually distinct tiers using the shipped primitives and design
 tokens: a page title, grouped section labels, a card surface with a hairline edge for each change and
-requirement, semantic status colours, task counts in a numeric gutter on active change rows, and
-supporting icons for status, commit, and actions. It MUST NOT introduce a literal colour, font size, or
+requirement, semantic progress colours, completion percentages in a numeric gutter on change rows,
+and commit icons. It MUST NOT introduce a literal colour, font size, or
 spacing value where a design token exists, and every interactive row MUST keep the host focus ring.
 
 #### Scenario: Status colours carry meaning
 
-- **WHEN** a status renders as planning, ready, applying, complete, or archived
-- **THEN** its colour comes from the matching semantic state token and the same status always uses the same colour
+- **WHEN** a gutter renders an in-progress, complete, or task-less change
+- **THEN** its percentage uses the informational, success, or tertiary label token respectively
 
 #### Scenario: Cards separate dense content
 
@@ -658,8 +679,8 @@ spacing value where a design token exists, and every interactive row MUST keep t
 
 #### Scenario: Progress is a count, not a bar
 
-- **WHEN** an active change row renders task progress
-- **THEN** it states the counts as a numeral in the gutter and draws no tracking bar on the row
+- **WHEN** a change row renders task progress
+- **THEN** it states the floored percentage in the gutter and draws no tracking bar on the row
 
 #### Scenario: Narrow width stays readable
 
@@ -669,7 +690,7 @@ spacing value where a design token exists, and every interactive row MUST keep t
 #### Scenario: Theme changes adapt
 
 - **WHEN** the host switches between light and dark appearance
-- **THEN** every panel surface, label, edge, and status colour follows the theme without a panel-specific colour value
+- **THEN** every panel surface, label, edge, and progress colour follows the theme without a panel-specific colour value
 
 #### Scenario: Keyboard focus stays visible
 
@@ -747,31 +768,38 @@ The visible Changes segment SHALL use shipped Host observation to update affecte
 
 ### Requirement: Change-card actions
 
-A change card for an active change SHALL render both actions the panel can perform — `Apply` and
-`Archive` — and SHALL enable only the one matching the change's task completion: `Apply` while the
-change is not complete, `Archive` once every task is done. The disabled action MUST be inert:
-activating it sends no request and opens nothing. The disabled control SHALL state the reason for
-its own state: `Archive` on an incomplete change states that every task must be complete before
-archiving, and `Apply` on a complete change states that the change is complete. `Apply` SHALL only
-fill the `/openspec-apply-change <name>` draft. `Archive` SHALL be the user's authorization: one
-archive request, a busy state cleared after success or refusal, and the Host-reported archived
-address opened only when one exists. Neither action MUST open the card. The change detail header
-keeps its single state-dependent action.
+A change card for an active change SHALL render `Apply` and `Archive` actions. `Apply` SHALL be
+enabled only while the change is not complete and its spec-review admission is current PASS, and
+SHALL fill `/openspec-apply-change <name>`.
+`Archive` SHALL be enabled for every active change and SHALL fill
+`/openspec-archive-change <name>`. Both actions MUST only fill composer drafts without submitting
+and MUST NOT open the card. A disabled action MUST be inert and state its reason: `Apply` on a
+complete change states that the change is complete. The detail header SHALL render the same draft
+actions for active changes; archived changes offer neither action.
 
 #### Scenario: Apply on a non-complete change fills the draft
 
-- **WHEN** an active change has 4 of 12 tasks done and the user activates `Apply` on its card
-- **THEN** the composer draft becomes `/openspec-apply-change <name>`, no message is sent, and the card's `Archive` is disabled
+- **WHEN** an active change has 4 of 12 tasks done with current spec-review PASS and the user activates `Apply` on its card
+- **THEN** the composer draft becomes `/openspec-apply-change <name>`, no message is sent, and the
+  card's `Archive` remains enabled as a draft action
+
+#### Scenario: Apply awaits spec review
+
+- **WHEN** an active change has tasks and no current spec-review PASS and the user activates `Apply`
+- **THEN** no draft is filled, no message is sent, the control is disabled, and its reason states that spec review has not passed
 
 #### Scenario: Archive on a complete change archives it
 
-- **WHEN** an active change has every task done and the user activates `Archive` on its card or in its detail header
-- **THEN** one archive request is made, the change is archived, and its archived view opens
+- **WHEN** an active change has every task done and the user activates `Archive` on its card or in
+  its detail header
+- **THEN** the composer draft becomes `/openspec-archive-change <name>`, no message is sent, and
+  no archive operation runs
 
 #### Scenario: Archive is not offered on an incomplete change
 
 - **WHEN** an active change has pending tasks and the user activates `Archive` on its card
-- **THEN** no archive request is sent, no busy state appears, the change stays active, the disabled control states that every task must be complete, and neither its card nor its detail header offers a usable `Archive`
+- **THEN** `Archive` is offered as a draft action and fills `/openspec-archive-change <name>`
+- **AND** no archive request is sent, no busy state appears, and the change stays active
 
 #### Scenario: Disabled action announces itself
 
@@ -781,104 +809,134 @@ keeps its single state-dependent action.
 #### Scenario: Apply is not offered on a complete change
 
 - **WHEN** an active change has every task done and the user activates `Apply` on its card
-- **THEN** no draft is filled, and the disabled control states that the change is complete
+- **THEN** no draft is filled, the disabled control states that the change is complete, and
+  `Archive` remains enabled as a draft action
 
 #### Scenario: A refusal keeps the change active
 
-- **WHEN** the Host refuses archive because the change is no longer complete or the OpenSpec CLI fails
-- **THEN** the bounded reason is shown inline, the change stays active, and the list is not told that it was archived
+- **WHEN** a user attempts an archive operation directly instead of sending the archive command
+- **THEN** no archive request is sent, no refusal state is rendered by the panel, and the change
+  remains active
 
 #### Scenario: The click is the authorization
 
 - **WHEN** the user activates an enabled `Archive`
-- **THEN** no separate question, dialog, or chat command is required, and the Host records the click as the authorization for that archive
+- **THEN** the panel only fills the archive command draft without submitting it
+- **AND** no Host authorization is recorded and no archive operation runs
 
 #### Scenario: An open run or missing approvals does not refuse the click
 
 - **WHEN** no Workflows review run or portable task approval exists for the change
-- **THEN** archive depends only on completed tasks and the ordinary Host checks, and the click is authorized
+- **THEN** the Archive draft action remains available and no archive request is sent
 
 #### Scenario: Archived change appears in Archive
 
-- **WHEN** the archive request succeeds
-- **THEN** the next change-list read no longer lists the change under `Changes` and the `Archive` segment lists it
+- **WHEN** an archive PR is merged by the owner and the change is archived
+- **THEN** the next change-list read no longer lists the change under `Changes` and the
+  `Archive` segment lists it
 
 #### Scenario: The Host cannot name the archived row
 
-- **WHEN** the archive succeeds but the Host reports no archived name for the new row
-- **THEN** the panel opens no address, clears the busy state, and the refreshed list shows the change in `Archive`
+- **WHEN** an archived change cannot be identified in the list response
+- **THEN** the panel opens no address, renders no archive busy state, and the refreshed list shows
+  the change in `Archive`
 
 #### Scenario: Two cards archive one after another
 
-- **WHEN** the user archives one complete card and then a second complete card
-- **THEN** both requests are sent, and the first success does not leave the second action busy or blocked
+- **WHEN** the user activates `Archive` on one active card and then on a second active card
+- **THEN** each activation fills the archive command draft in turn, with no archive request or
+  busy state blocking the second action
+
+#### Scenario: Archive fills the draft with pending tasks
+
+- **WHEN** an active change has 9 of 12 tasks done and the user activates `Archive` on its card or
+  in its detail header
+- **THEN** the composer draft becomes `/openspec-archive-change <name>`, no message is sent, and
+  the change stays active
+
+#### Scenario: Complete change disables Apply but keeps Archive draft
+
+- **WHEN** an active change has every task done
+- **THEN** `Apply` is disabled and states that the change is complete, while `Archive` remains
+  enabled and fills the archive command draft
+
+#### Scenario: Neither action opens the card
+
+- **WHEN** the user activates `Apply` or `Archive` on a card
+- **THEN** only the matching composer draft changes and the card is not opened
+
+#### Scenario: Archived change offers no actions
+
+- **WHEN** a change is archived
+- **THEN** neither its card nor its detail header offers Apply or Archive actions
 
 ### Requirement: Change card gutter
 
-A change card for an active change in the `Changes` list SHALL render a fixed-width task-count
-gutter, separated from the card body by a hairline. The gutter SHALL state the completed and total
-task counts over a `tasks` label, or a dash when no tasks are written. It MUST NOT render a
-readiness percentage, a reviewed-by-AI count, a review badge or a tracking bar. The gutter states
-task completion, not archive eligibility.
+A change card SHALL render a fixed-width completion gutter separated from the body by a hairline.
+The gutter SHALL state the floored percentage of completed tasks without a visible label, or a
+dash when no tasks are written; it SHALL expose exact completed/total counts to hover and
+assistive technology, with the visible percentage hidden from assistive technology. It MUST NOT
+render a review count, badge, status dot or tracking bar; it states task completion, not archive
+eligibility.
 
 #### Scenario: Counts lead the row
 
 - **WHEN** an active change reports 3 of 12 tasks done
-- **THEN** its gutter states `3/12` above `tasks`, and the body states the name, purpose, facts and navigation
+- **THEN** its gutter states `25%` without a visible label, its title and screen-reader text name `3/12 tasks`, and the body states the name, purpose and navigation
 
 #### Scenario: No tasks written
 
 - **WHEN** an active change has a proposal but no tasks file
-- **THEN** the gutter states a dash instead of a fraction and the facts row states that no tasks are written yet
+- **THEN** the gutter states a dash and the facts row states that no tasks are written beside `Finish plan`
 
 #### Scenario: Readiness from two counts
 
 - **WHEN** an active change has 9 tasks and 6 are checked
-- **THEN** the gutter reads `6/9` over `tasks` and shows no review count or percentage
+- **THEN** the gutter reads `66%` with `6/9 tasks` in its title and shows no review count
+
+#### Scenario: Rounding never reports completion
+
+- **WHEN** a change has 199 of 200 tasks done
+- **THEN** its gutter states `99%`, never `100%` before every task is checked
 
 #### Scenario: Fully implemented and reviewed
 
 - **WHEN** every task in a 9-task change is checked
-- **THEN** the gutter reads `9/9` over `tasks` with the success dot for completed tasks and no reviewed-by-AI line
-
-#### Scenario: Rounding never reports completion
-
-- **WHEN** a 100-task change has every task checked
-- **THEN** the gutter shows `100/100` over `tasks`, not a percentage or review-derived readiness
+- **THEN** the gutter states `100%` in the success colour and shows no reviewed-by-AI line
 
 #### Scenario: Readiness is not archive eligibility
 
 - **WHEN** every task is checked
-- **THEN** the gutter shows full task completion, while archive still requires the ordinary completed-task and Host checks
+- **THEN** the gutter shows `100%`, while archive still requires the ordinary completed-task and Host checks
 
 #### Scenario: No task-review state
 
 - **WHEN** no Workflows review state exists for the change
-- **THEN** the gutter always shows plain completed and total counts over `tasks`
+- **THEN** the gutter always shows the completion percentage without a review status
 
 #### Scenario: Uniform facts spacing
 
-- **WHEN** two cards render phases of different label length
+- **WHEN** two cards render different task percentages and actions
 - **THEN** the gap between any two facts is the same, because no item reserves a fixed column
 
 #### Scenario: Counts track task changes
 
 - **WHEN** a task checkbox changes in `tasks.md`
-- **THEN** the gutter shows the new completed and total counts without a review percentage
+- **THEN** the gutter shows the new completion percentage without a review status
 
 #### Scenario: No review state
 
 - **WHEN** a change has committed review records under `openspec/changes/<name>/reviews/`
-- **THEN** the gutter still shows only task counts and no review status
+- **THEN** the gutter still shows only the completion percentage and no review status
 
 ### Requirement: Change card body
 
-The body of an active change card SHALL state, in order, the change name with its last-modified time,
-the proposal's purpose clamped to two lines, one facts row, and one navigation row carrying the
-artifact entries beside the card's actions. An archived change card SHALL keep the same history
-facts — its last-modified time, task completion, purpose, artifact entries and last commit — in that
-shared skeleton, state the neutral `archived` dot and label in its facts row, and offer no action
-and no review state.
+The body of an active change card SHALL state, in order, the name with its last-modified time, the
+proposal's Why purpose clamped to two lines, an optional repair row only while tasks are not
+written, and one navigation row with artifact entries beside the actions. It MUST NOT render a
+status row or dot, and the `tasks` entry SHALL show the total task count when tasks exist. An
+archived card SHALL state the name, time, purpose, artifacts and last commit, with no status row
+and no actions.
 
 #### Scenario: Purpose stays short
 
@@ -888,16 +946,20 @@ and no review state.
 #### Scenario: Navigation row
 
 - **WHEN** an active change carries a proposal, a design, delta spec requirements and tasks
-- **THEN** one navigation row lists those artifacts beside the card's actions, and choosing an entry opens that artifact
+- **THEN** one navigation row lists those artifacts beside the card's actions, the tasks entry shows `tasks N`, and choosing an entry opens that artifact
 
 #### Scenario: Archived row keeps its history layout
 
 - **WHEN** a card renders an archived change in the `Archive` segment or in the empty-state recents
-- **THEN** it uses the same gutter, facts and navigation rows, states the neutral `archived` dot and label instead of a tag, shows its last commit where the actions sit, and offers no action and no review state
+- **THEN** it uses the same gutter and navigation rows, shows its last commit where the actions sit, renders no status row, and offers no action and no review state
 
 ### Requirement: Snapshot paint
 
-After the Host confirms the live session's workspace and root, the panel SHALL paint available successful data for that workspace and view with a refreshing indicator. Readers SHALL share current results and in-flight work for the same version. Writes MUST invalidate affected data. Obsolete responses MUST NOT enter the cache or overwrite a newer display. A retained snapshot alone MUST NOT authorize a named path.
+After the Host confirms the live session's workspace and root, the panel SHALL paint successful
+data with a refreshing indicator. Readers SHALL share current results and in-flight work per
+version. Obsolete responses MUST NOT enter the cache or overwrite newer display, and a retained
+snapshot MUST NOT authorize a path. External file changes appear through fresh reads on
+observation, open, Refresh or Retry.
 
 #### Scenario: Reopening the panel paints at once
 
@@ -921,9 +983,9 @@ After the Host confirms the live session's workspace and root, the panel SHALL p
 
 #### Scenario: The archive action clears the snapshot
 
-- **WHEN** an authorized archive POST succeeds after fresh completion and authorization checks
-- **THEN** affected Changes, Archive, Specs and history data are invalidated across sessions of that workspace
-- **AND** a pre-archive response cannot restore the removed active row or overwrite the new archive state
+- **WHEN** an archive PR is merged outside the panel or files change on disk and the workspace version advances
+- **THEN** affected Changes, Archive, Specs and history data use the new version across sessions of that workspace
+- **AND** a response started before the change cannot restore the removed active row or overwrite the new archive state
 
 #### Scenario: A second session opens on a warm workspace
 
@@ -938,8 +1000,8 @@ After the Host confirms the live session's workspace and root, the panel SHALL p
 
 #### Scenario: A second write arrives during verification
 
-- **WHEN** a second write affects the same data while the read for the first write is running
-- **THEN** verification covers the second write, and the first read cannot publish an obsolete result to the shared cache or the display
+- **WHEN** a second external file change affects the same data while the read for the first change is running
+- **THEN** verification covers the second change, and the first read cannot publish an obsolete result to the shared cache or the display
 
 #### Scenario: A background read fails
 
@@ -975,12 +1037,16 @@ After the Host confirms the live session's workspace and root, the panel SHALL p
 
 ### Requirement: Selected runtime for every CLI operation
 
-Every panel CLI operation SHALL acquire and use one immutable selection of the runtime manager's absolute executable, including membership, status, spec, detail, and archive operations. Successful selection changes MUST invalidate affected CLI verification. Responses from an obsolete runtime generation MUST NOT become current cached results or verify the new generation.
+Every panel CLI read operation SHALL acquire and use one immutable selection of the runtime
+manager's absolute executable, including membership, status, spec and detail reads. Successful
+selection changes MUST invalidate affected CLI verification. Responses from an obsolete runtime
+generation MUST NOT become current cached results or verify the new generation. The panel
+launches no project-writing CLI operation.
 
 #### Scenario: Global npm copy coexists
 
 - **WHEN** the global npm OpenSpec 1.15.0 installation coexists with a usable private managed runtime
-- **THEN** panel reads and archive operations use the selected absolute executable
+- **THEN** panel reads use the selected absolute executable
 - **AND** external command resolution and npm files remain unchanged
 
 #### Scenario: DSH shell resolves another copy
@@ -996,13 +1062,17 @@ Every panel CLI operation SHALL acquire and use one immutable selection of the r
 
 #### Scenario: Runtime changes during Archive
 
-- **WHEN** runtime selection changes during an authorized archive operation
-- **THEN** the operation may finish with its retained executable
-- **AND** the selection change does not restart or duplicate the mutation
+- **WHEN** runtime selection changes while the panel is idle or a read is pending
+- **THEN** no project-writing CLI command is started or duplicated
+- **AND** only read verification is invalidated
 
 ### Requirement: Compatible host routes and archive safeguards
 
-The retained `changes`, `change`, `specs`, and `archive` routes SHALL preserve authorization, session-derived workspaces, containment, bounded execution, response compatibility, and archive safeguards. Runtime, workflow, and context metadata MUST be additive, and removing former workflow integration MUST NOT weaken review or archive gates.
+The retained `changes`, `change`, and `specs` routes SHALL preserve authorization, session-derived
+workspaces, containment, bounded execution, and response compatibility. The former direct `archive`
+route and its CLI mutation are removed; the panel SHALL have no project-write route. Runtime,
+workflow, and context metadata MUST be additive, and removing former workflow integration MUST NOT
+weaken review or archive gates.
 
 #### Scenario: Existing panel client
 
@@ -1012,7 +1082,19 @@ The retained `changes`, `change`, `specs`, and `archive` routes SHALL preserve a
 #### Scenario: Unauthorized archive
 
 - **WHEN** an archive request lacks required authorization, completion, review, or safety conditions
-- **THEN** it is rejected before the archive command runs regardless of runtime availability
+- **THEN** no archive route is registered, no archive command runs, and no project data changes
+  regardless of runtime availability
+
+#### Scenario: Archive route is removed
+
+- **WHEN** a client requests the former Archive route
+- **THEN** the route is not registered, no archive CLI command runs, and no project data changes
+
+#### Scenario: Panel actions never mutate
+
+- **WHEN** any card or detail draft action is activated
+- **THEN** only the composer draft changes and no archive request or project-writing CLI call is
+  made
 
 #### Scenario: Workspace membership or containment fails
 
@@ -1114,7 +1196,11 @@ The panel SHALL distinguish failed background runtime updates and DSH child-envi
 
 ### Requirement: Preserved browsing and snapshot behavior
 
-The panel SHALL preserve segment browsing, artifact and task views, review presentation, history, provenance, live updates, visual language, and workspace-confirmed snapshots. Readers SHALL share current results per workspace, view, source version, and runtime generation; writes invalidate affected data; obsolete or unstored responses MUST NOT restore cleared or newer content.
+The panel SHALL preserve segment browsing, artifact and task views, review presentation, history,
+provenance, live updates, visual language, and workspace-confirmed snapshots. Readers SHALL share
+current results per workspace, view, source version, and runtime generation; obsolete or unstored
+responses MUST NOT restore cleared or newer content. The panel has no project-write operations;
+external archive and spec updates appear through fresh reads and observation.
 
 #### Scenario: Reopening with confirmed content
 
@@ -1135,12 +1221,220 @@ The panel SHALL preserve segment browsing, artifact and task views, review prese
 
 #### Scenario: Authorized Archive invalidates snapshots
 
-- **WHEN** an authorized archive operation succeeds
-- **THEN** affected Changes, Archive, Specs, and history data are invalidated across sessions of that workspace
-- **AND** a pre-archive response cannot restore the removed active row or overwrite the new archive state
+- **WHEN** an archive PR merge or spec sync changes files outside the panel and the affected view is reopened, focused, refreshed, or covered by live observation
+- **THEN** reads use the new workspace version and update Changes, Archive, Specs, and history data
+- **AND** a pre-change response cannot restore the removed active row or overwrite newer state
 
 #### Scenario: Root changes with a read in flight
 
 - **WHEN** the workspace root changes while an earlier read is pending
 - **THEN** prior content is cleared immediately
 - **AND** the late result cannot repopulate the display or authorize an old path
+
+### Requirement: Spec-review gate in change detail
+
+An active change detail SHALL show a spec-review gate using the canonical admission and session
+overlay: review steps, locked plan before PASS, findings when present, and on current PASS the
+readable artifact tabs and enabled Apply. Unavailable shows review not completed and a
+draft-discussion action; stale or findings never show PASS or ready-to-apply.
+
+#### Scenario: Gate is locked before PASS
+
+- **WHEN** an active change has no current spec-review PASS
+- **THEN** the detail shows the review steps, keeps artifact content locked, disables Apply, and states that independent review is required
+
+#### Scenario: Findings stay visible and locked
+
+- **WHEN** the review record verdict is FINDINGS
+- **THEN** the gate shows the findings and a repair/re-review action while plan content and Apply stay closed
+
+#### Scenario: PASS opens the plan
+
+- **WHEN** the review is current PASS
+- **THEN** the artifact tabs become readable, the gate shows PASS, and Apply is enabled for a non-complete change
+
+#### Scenario: Unavailable offers draft discussion
+
+- **WHEN** the requesting session overlay is unavailable
+- **THEN** the gate shows review not completed and offers draft discussion while Apply remains disabled and inert
+
+#### Scenario: Stale PASS relocks
+
+- **WHEN** a plan input changes after PASS
+- **THEN** the gate returns to a non-PASS state, locks artifact content and disables Apply
+
+#### Scenario: Archived change is not gated
+
+- **WHEN** an archived change has no recognized review record
+- **THEN** its detail remains readable read-only and shows no active-change review gate
+
+### Requirement: Milestone phase follows delivery record
+
+With `reviews/delivery.json`, the active change phase SHALL be `ready-to-apply` only with a valid
+record whose plan PR is merged and matches the current plan inputs, plus current spec-review PASS;
+`applying` only under the same admission while tasks progress. `complete` SHALL require a valid
+record with a merged implementation PR and every task checked and MUST NOT be revoked by later
+stale/findings spec or integration evidence. Invalid records, an open plan PR, a plan changed
+after its recorded merge or non-PASS review MUST not show ready or applying; a missing record
+keeps legacy derivation.
+
+#### Scenario: Plan PR open keeps planning
+
+- **WHEN** a change has tasks, canonical PASS and a valid record with `planPr` open
+- **THEN** its phase stays planning and its Apply action is disabled with the unmerged plan PR reason
+
+#### Scenario: Plan PR merged enables ready
+
+- **WHEN** a change has tasks, none done, canonical PASS and a valid record with `planPr` merged
+  whose merge commit matches the current plan inputs
+- **THEN** its phase is ready-to-apply and its Apply action can fill the draft
+
+#### Scenario: Applying after plan merge
+
+- **WHEN** a change has 4 of 12 tasks done, canonical PASS and a valid record whose merged plan PR
+  matches the current plan inputs
+- **THEN** its phase is applying
+
+#### Scenario: Plan changed after merge keeps planning
+
+- **WHEN** the plan inputs changed after the recorded plan PR merge and spec review has fresh PASS
+- **THEN** its phase is not ready or applying, Apply is disabled with the updated-plan-PR reason and
+  the Host denies managed implementation writes until an updated/new plan PR is merged and recorded
+
+#### Scenario: Invalid record stays out of ready and complete
+
+- **WHEN** a change has a valid task count and canonical PASS but its delivery record is invalid
+- **THEN** its phase stays planning, Apply and Archive are disabled with the record reason and the
+  Host archive route refuses
+
+#### Scenario: Stale review after plan merge
+
+- **WHEN** a valid record has `planPr` merged and spec review is stale, findings or not PASS
+- **THEN** its phase is not ready or applying and Apply is disabled with the spec-review reason
+
+#### Scenario: Complete requires merged implementation and checked tasks
+
+- **WHEN** every task is checked but `implementationPr` is `open`, versus merged with every task checked
+- **THEN** the first is not complete and Archive is disabled with the unmerged implementation PR
+  reason; the second is complete and Archive is available
+
+#### Scenario: Complete survives later technical warnings
+
+- **WHEN** the implementation PR is merged and every task is checked, and spec or integration review
+  later becomes stale or has findings
+- **THEN** the phase stays complete and Archive stays available, with the warning shown separately
+  in the life line; no milestone or Done-Done is revoked by the warning
+
+#### Scenario: Archived stays archived
+
+- **WHEN** the change is in the archive folder
+- **THEN** its phase is archived as before, regardless of the record
+
+#### Scenario: Missing record keeps legacy phase
+
+- **WHEN** a change has no delivery record
+- **THEN** the existing task and spec-review phase derivation applies
+
+### Requirement: Milestone Apply and Archive actions follow record
+
+In milestone mode Apply SHALL require a valid record, a merged plan PR whose merge commit matches
+the current plan inputs, an unmerged implementation PR, current canonical spec-review PASS and an
+incomplete change; otherwise it is disabled, inert and names the unmet reason. Archive SHALL
+require a valid record, a merged implementation PR and every task checked. The Host archive route
+MUST refuse invalid or unmerged-delivery records; a missing record keeps legacy archiving. Apply
+only fills the draft.
+
+#### Scenario: Apply disabled while plan PR open
+
+- **WHEN** the plan PR is open and the user activates Apply on the card or detail header
+- **THEN** no draft is filled, no message is sent, the control is disabled and its reason names the
+  unmerged plan PR
+
+#### Scenario: Apply disabled when the merged plan is outdated
+
+- **WHEN** the record has a merged plan PR but the plan changed after that merge and spec review is
+  fresh PASS
+- **THEN** Apply is disabled and inert with the updated-plan-PR reason and the Host denies managed
+  implementation writes
+
+#### Scenario: Apply disabled on invalid record
+
+- **WHEN** the delivery record is invalid and the user activates Apply
+- **THEN** the control is disabled with the record error as its reason and no draft or message is
+  produced
+
+#### Scenario: Apply disabled after implementation merge with tasks remaining
+
+- **WHEN** the implementation PR is merged and unchecked tasks remain
+- **THEN** Apply is disabled with a reason naming the remaining tasks and the merged implementation
+  PR, and no draft is filled
+
+#### Scenario: Apply enabled after plan merge
+
+- **WHEN** the record is valid with merged plan PR matching current plan inputs, implementation PR
+  not merged, canonical review PASS and the change is not complete
+- **THEN** activating Apply fills `/openspec-apply-change <name>` without sending a message
+
+#### Scenario: Apply disabled on stale review
+
+- **WHEN** the record is valid with merged plan PR and canonical review is stale, findings,
+  unavailable, draft or cancelled
+- **THEN** Apply is disabled and inert with the spec-review reason
+
+#### Scenario: Archive disabled while delivery is open
+
+- **WHEN** every task is checked but a valid record has `implementationPr` absent or open
+- **THEN** Archive is disabled with a reason naming the unmerged implementation PR, the Host archive
+  route refuses with 409 and the change stays active
+
+#### Scenario: Archive disabled on invalid record
+
+- **WHEN** the record is invalid and the user activates Archive
+- **THEN** the control is disabled with the record reason, the Host archive route refuses with 409
+  and the change stays active
+
+#### Scenario: Archive enabled on milestone complete
+
+- **WHEN** the record is valid with merged implementation PR, every task is checked and the change
+  is active, even if later technical warnings exist
+- **THEN** Archive is enabled and one click sends one archive request as before
+
+#### Scenario: Host archive keeps legacy without a record
+
+- **WHEN** the change has no delivery record and every task is checked
+- **THEN** the Host archive route uses the existing task-complete authorization
+
+#### Scenario: Detail header follows milestone actions
+
+- **WHEN** the detail view renders an active milestone change
+- **THEN** its single state-dependent action follows the same enabled and disabled reasons as the
+  card, keeping disabled controls inert and keyboard reachable
+
+#### Scenario: Disabled action announces its reason
+
+- **WHEN** a milestone action is disabled on a card or detail header
+- **THEN** its accessible name or description states the unmet reason and no click handler runs
+
+### Requirement: Three-PR lifecycle copy
+
+The OpenSpec life line SHALL describe archive completion as the command-driven third PR and MUST
+NOT present Archive as an available direct panel mutation. Its Done-Done status SHALL state
+confirmed schema-1 facts without asserting a specific PR count, so historical two-PR records remain
+truthful.
+
+#### Scenario: Done-Done wording names confirmed facts
+
+- **WHEN** the life line renders the Done-Done status
+- **THEN** the status states implementation merged, release confirmed, specs synced and archived
+  change, without claiming a specific number of PRs
+
+#### Scenario: Historical two-PR record stays truthful
+
+- **WHEN** an archived change with a schema-1 record from the previous two-PR cycle renders the
+  Done-Done status
+- **THEN** it shows the neutral confirmed-facts copy without a false three-PR claim
+
+#### Scenario: Archive guidance replaces panel mutation wording
+
+- **WHEN** the life line explains the remaining archive step for an active change
+- **THEN** it refers to the archive command and third PR, not to a direct panel Archive write
