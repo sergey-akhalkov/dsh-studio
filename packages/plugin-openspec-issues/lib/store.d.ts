@@ -63,6 +63,7 @@ export interface WorkItemRecord {
     issueNumber: number;
     issueUrl: string;
     sessionId: string;
+    sessionConfirmed?: boolean;
     workspaceId: string;
     agentPreset: string;
     phase?: Phase;

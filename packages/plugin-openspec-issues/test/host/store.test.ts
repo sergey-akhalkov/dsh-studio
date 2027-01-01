@@ -131,7 +131,11 @@ describe('openspec issues durable store', () => {
     for (const invalid of invalidItems) {
       const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-store-'))
       const file = join(dir, 'state.json')
-      writeFileSync(file, JSON.stringify({ version: 1, bindings: {}, items: { main_1: invalid } }), 'utf8')
+      writeFileSync(
+        file,
+        JSON.stringify({ version: 1, bindings: {}, items: { main_1: invalid } }),
+        'utf8',
+      )
       expect(() => new StateStore(file).read()).toThrow(/invalid state|state/i)
     }
 
@@ -139,7 +143,11 @@ describe('openspec issues durable store', () => {
     const file = join(dir, 'state.json')
     writeFileSync(
       file,
-      JSON.stringify({ version: 1, bindings: { main: { accessToken: 'bindings-secret' } }, items: {} }),
+      JSON.stringify({
+        version: 1,
+        bindings: { main: { accessToken: 'bindings-secret' } },
+        items: {},
+      }),
       'utf8',
     )
     expect(() => new StateStore(file).read()).toThrow(/forbidden|state/i)
@@ -156,9 +164,195 @@ describe('openspec issues durable store', () => {
     const before = readFileSync(join(dir, 'update.json'), 'utf8')
     expect(() =>
       store.update((state) => {
-        state.items.bad = { ...item('bad'), outbox: [{ id: 'x', kind: 'comment', state: 'bogus', marker: 'm' }] }
+        state.items.bad = {
+          ...item('bad'),
+          outbox: [{ id: 'x', kind: 'comment', state: 'bogus', marker: 'm' }],
+        }
       }),
     ).toThrow(/invalid state/)
     expect(readFileSync(join(dir, 'update.json'), 'utf8')).toBe(before)
+  })
+
+  it('rejects non-string enum values before membership checks', () => {
+    const cases: Array<[string, (record: Record<string, unknown>) => void]> = [
+      [
+        'item state',
+        (record) => {
+          record.state = ['working']
+        },
+      ],
+      [
+        'item phase',
+        (record) => {
+          record.phase = ['explore']
+        },
+      ],
+      [
+        'item intent',
+        (record) => {
+          record.intent = ['propose']
+        },
+      ],
+      [
+        'outbox kind',
+        (record) => {
+          record.outbox = [{ id: 'op', kind: ['comment'], state: 'pending', marker: 'm' }]
+        },
+      ],
+      [
+        'outbox state',
+        (record) => {
+          record.outbox = [{ id: 'op', kind: 'comment', state: ['pending'], marker: 'm' }]
+        },
+      ],
+      [
+        'outbox phase',
+        (record) => {
+          record.outbox = [
+            {
+              id: 'op',
+              kind: 'comment',
+              state: 'pending',
+              marker: 'm',
+              phase: ['propose'],
+            },
+          ]
+        },
+      ],
+      [
+        'pr state',
+        (record) => {
+          record.prs = [
+            {
+              phase: 'apply',
+              iteration: 0,
+              number: 1,
+              url: 'https://example.test/pr/1',
+              headBranch: 'head',
+              targetBranch: 'main',
+              state: ['open'],
+            },
+          ]
+        },
+      ],
+      [
+        'pr phase',
+        (record) => {
+          record.prs = [
+            {
+              phase: ['apply'],
+              iteration: 0,
+              number: 1,
+              url: 'https://example.test/pr/1',
+              headBranch: 'head',
+              targetBranch: 'main',
+              state: 'open',
+            },
+          ]
+        },
+      ],
+      [
+        'job state',
+        (record) => {
+          record.job = {
+            id: 'job-1',
+            requestId: 'req-1',
+            generation: 1,
+            phase: 'apply',
+            promptDigest: 'digest',
+            state: ['pending'],
+            createdAt: '2027-01-01T00:00:00.000Z',
+          }
+        },
+      ],
+      [
+        'job phase',
+        (record) => {
+          record.job = {
+            id: 'job-1',
+            requestId: 'req-1',
+            generation: 1,
+            phase: ['apply'],
+            promptDigest: 'digest',
+            state: 'pending',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          }
+        },
+      ],
+      [
+        'pending reason',
+        (record) => {
+          record.pending = {
+            key: 'pending-1',
+            phase: 'apply',
+            generation: 1,
+            reason: ['intent'],
+          }
+        },
+      ],
+      [
+        'pending phase',
+        (record) => {
+          record.pending = {
+            key: 'pending-1',
+            phase: ['apply'],
+            generation: 1,
+            reason: 'intent',
+          }
+        },
+      ],
+      [
+        'pending question phase',
+        (record) => {
+          record.pendingQuestion = {
+            id: 'question-1',
+            phase: ['explore'],
+            generation: 1,
+            target: 'issue',
+            publishedAt: '2027-01-01T00:00:00.000Z',
+            consumedAnswers: [],
+          }
+        },
+      ],
+    ]
+    for (const [, mutate] of cases) {
+      const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-store-'))
+      const file = join(dir, 'state.json')
+      const record: Record<string, unknown> = { ...item('id-1') }
+      mutate(record)
+      writeFileSync(
+        file,
+        JSON.stringify({ version: 1, bindings: {}, items: { main_1: record } }),
+        'utf8',
+      )
+      expect(() => new StateStore(file).read()).toThrow(/invalid state/)
+    }
+  })
+
+  it('never echoes arbitrary long binding or item keys in diagnostics', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-store-'))
+    const file = join(dir, 'state.json')
+    const marker = `long-state-key-${'k'.repeat(20_000)}`
+    const states = [
+      { version: 1, bindings: { [marker]: { cursor: 7 } }, items: {} },
+      {
+        version: 1,
+        bindings: {},
+        items: { [marker]: { ...item('id-1'), state: 'unknown' } },
+      },
+    ]
+    for (const state of states) {
+      writeFileSync(file, JSON.stringify(state), 'utf8')
+      let message = ''
+      try {
+        new StateStore(file).read()
+      } catch (error) {
+        message = String(error)
+      }
+      expect(message).toMatch(/invalid state/)
+      expect(message).not.toContain(marker)
+      expect(message).not.toContain('k'.repeat(64))
+      expect(message.length).toBeLessThan(200)
+    }
   })
 })

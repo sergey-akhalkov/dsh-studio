@@ -1,0 +1,27 @@
+export interface SessionEvent {
+    readonly seq: number;
+    readonly type: string;
+    readonly data?: unknown;
+}
+export interface SessionPromptResult {
+    readonly outcome: 'accepted' | 'refused' | 'unknown';
+    readonly cursor?: number;
+    readonly code?: string;
+}
+export interface SessionDriver {
+    ensure(input: {
+        readonly workspaceId: string;
+        readonly sessionId: string;
+        readonly agentPreset: string;
+    }): Promise<{
+        readonly sessionId: string;
+    }>;
+    exists(sessionId: string): Promise<boolean>;
+    prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult>;
+    events(sessionId: string, afterSeq: number): Promise<readonly SessionEvent[]>;
+}
+export declare function promptCompletion(events: readonly SessionEvent[], requestId: string, afterSeq: number): {
+    readonly found: boolean;
+    readonly completed: boolean;
+    readonly turn?: number;
+};

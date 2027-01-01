@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync as nodeRenameSync, rmdirSync, statSync, unlinkSync, writeFileSync, } from 'node:fs';
+import { mkdirSync, renameSync as nodeRenameSync, readFileSync, unlinkSync, writeFileSync, } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
+const require = createRequire(import.meta.url);
+const { lockSync } = require('proper-lockfile');
 export class OwnershipError extends Error {
     code;
     constructor(code, message) {
@@ -78,85 +81,31 @@ function readEpoch(epochPath) {
     }
     return epoch;
 }
-function readGuard(guardDir) {
-    try {
-        const value = JSON.parse(readFileSync(join(guardDir, 'guard.json'), 'utf8'));
-        if (typeof value.pid !== 'number' ||
-            !Number.isInteger(value.pid) ||
-            typeof value.token !== 'string' ||
-            typeof value.acquiredAt !== 'number') {
-            return undefined;
-        }
-        return { pid: value.pid, token: value.token, acquiredAt: value.acquiredAt };
-    }
-    catch {
-        return undefined;
-    }
-}
 /** Serialize the short ownership transition itself. The guard is never held across provider work. */
 function withOwnershipGuard(root, options, run) {
-    const guardDir = join(root, 'owner.guard');
-    const pid = options.pid ?? process.pid;
-    const isAlive = options.isAlive ?? defaultIsAlive;
-    const token = randomUUID();
+    const lockfilePath = join(root, 'owner.guard');
     const timeout = options.guardTimeoutMs ?? 5000;
     const staleMs = options.guardStaleMs ?? 30_000;
     const started = Date.now();
-    let acquired = false;
-    while (Date.now() - started <= timeout) {
+    let release;
+    while (release === undefined) {
         try {
-            mkdirSync(guardDir);
-            writeFileSync(join(guardDir, 'guard.json'), JSON.stringify({ pid, token, acquiredAt: Date.now() }), 'utf8');
-            acquired = true;
-            break;
+            release = lockSync(root, { lockfilePath, stale: staleMs });
         }
         catch (error) {
-            if (error.code !== 'EEXIST')
+            if (error.code !== 'ELOCKED')
                 throw error;
-            const guard = readGuard(guardDir);
-            const age = guard === undefined ? Date.now() - (statSync(guardDir).mtimeMs || Date.now()) : Date.now() - guard.acquiredAt;
-            if (guard !== undefined && !isAlive(guard.pid) && age > staleMs) {
-                try {
-                    const stale = join(root, `owner.guard.stale.${randomUUID()}`);
-                    nodeRenameSync(guardDir, stale);
-                    try {
-                        unlinkSync(join(stale, 'guard.json'));
-                    }
-                    catch {
-                        // A stale guard is already harmless once renamed out of the fixed path.
-                    }
-                    try {
-                        rmdirSync(stale);
-                    }
-                    catch {
-                        // Leave an unexpected foreign entry instead of deleting it.
-                    }
-                }
-                catch {
-                    // Another process moved it first; retry the atomic mkdir.
-                }
-                continue;
+            if (Date.now() - started >= timeout) {
+                throw new OwnershipError('coordinator-active', 'openspec-issues: ownership transition is busy');
             }
             sleepSync(5);
         }
-    }
-    if (!acquired) {
-        throw new OwnershipError('coordinator-active', 'openspec-issues: ownership transition is busy');
     }
     try {
         return run();
     }
     finally {
-        const guard = readGuard(guardDir);
-        if (guard?.token === token) {
-            try {
-                unlinkSync(join(guardDir, 'guard.json'));
-                rmdirSync(guardDir);
-            }
-            catch {
-                // Never remove a guard owned by another token.
-            }
-        }
+        release();
     }
 }
 function writeEpochAtomic(root, epochPath, epoch, rename) {
@@ -192,12 +141,26 @@ export function acquireOwner(root, options = {}) {
             if (isAlive(existing.pid)) {
                 throw new OwnershipError('coordinator-active', 'openspec-issues: another live coordinator owns this state directory');
             }
-            unlinkSync(lockPath);
+            try {
+                unlinkSync(lockPath);
+            }
+            catch (error) {
+                if (error.code !== 'ENOENT')
+                    throw error;
+            }
         }
         const next = Math.max(persisted, existing?.epoch ?? 0) + 1;
         writeEpochAtomic(root, epochPath, next, rename);
         const lock = { ownerId, pid, epoch: next, acquiredAt: now() };
-        writeFileSync(lockPath, `${JSON.stringify(lock)}\n`, { flag: 'wx', encoding: 'utf8' });
+        try {
+            writeFileSync(lockPath, `${JSON.stringify(lock)}\n`, { flag: 'wx', encoding: 'utf8' });
+        }
+        catch (error) {
+            if (error.code === 'EEXIST') {
+                throw new OwnershipError('coordinator-active', 'openspec-issues: another live coordinator owns this state directory');
+            }
+            throw error;
+        }
         return next;
     });
     let active = true;

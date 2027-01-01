@@ -5,6 +5,8 @@ export interface GitHubAdapterOptions {
     readonly transport: HttpTransport;
     readonly getToken: () => Promise<string>;
     readonly baseUrl?: string;
+    readonly now?: () => number;
+    readonly maxPages?: number;
 }
 export declare class GitHubAdapter implements ProviderAdapter {
     #private;

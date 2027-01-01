@@ -1,7 +1,23 @@
-import { DEFAULT_CAPABILITIES, hasMarker, isRateLimitStatus, markerFor, ProviderError, revisionOf, } from './provider-contract.js';
+import { DEFAULT_CAPABILITIES, hasMarker, isRateLimitStatus, markerFor, ProviderError, revisionOf, withMarker, } from './provider-contract.js';
 import { INTENT_LABELS } from './workflow-types.js';
 const API_VERSION = '2022-11-28';
 const PER_PAGE = 100;
+const MAX_PAGES = 100;
+const MAX_ETAG_ENTRIES = 128;
+const REVIEW_THREADS_QUERY = `query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          comments(first: 1) { nodes { databaseId } }
+        }
+      }
+    }
+  }
+}`;
 function labelsOf(value) {
     return (value ?? [])
         .map((label) => (typeof label === 'string' ? label : label.name))
@@ -10,29 +26,93 @@ function labelsOf(value) {
 function safeError(code, message, definite, status) {
     return new ProviderError(code, `github: ${message}`, definite, status);
 }
+function sameLogin(login, expected) {
+    return login !== undefined && login.toLowerCase() === expected.toLowerCase();
+}
+function matchesIssueUrl(binding, issueUrl, number) {
+    if (issueUrl === undefined)
+        return false;
+    let pathname;
+    try {
+        pathname = new URL(issueUrl).pathname.replace(/\/+$/u, '');
+    }
+    catch {
+        return false;
+    }
+    return pathname
+        .toLowerCase()
+        .endsWith(`/repos/${binding.scope}/issues/${String(number)}`.toLowerCase());
+}
+function normalizeLabelEvent(raw) {
+    const action = raw.event === 'labeled' ? 'added' : raw.event === 'unlabeled' ? 'removed' : undefined;
+    if (action === undefined)
+        return undefined;
+    const id = raw.id;
+    const label = raw.label?.name;
+    if ((typeof id !== 'number' && typeof id !== 'string') || id === '')
+        return undefined;
+    if (label === undefined || label === '')
+        return undefined;
+    return {
+        id: String(id),
+        action,
+        label,
+        actor: raw.actor?.login ?? '',
+        createdAt: raw.created_at ?? '',
+    };
+}
+function rootCommentId(raw, byId) {
+    let current = raw;
+    let parentId = raw.in_reply_to_id;
+    const seen = new Set();
+    while (parentId !== undefined && !seen.has(parentId)) {
+        seen.add(parentId);
+        const parent = byId.get(parentId);
+        if (parent === undefined)
+            return parentId;
+        current = parent;
+        parentId = parent.in_reply_to_id;
+    }
+    return current.id;
+}
 export class GitHubAdapter {
     kind = 'github';
     capabilities = { ...DEFAULT_CAPABILITIES };
     #transport;
     #getToken;
     #baseUrl;
+    #now;
+    #maxPages;
+    #etagCache = new Map();
     constructor(options) {
         this.#transport = options.transport;
         this.#getToken = options.getToken;
         this.#baseUrl = (options.baseUrl ?? 'https://api.github.com').replace(/\/$/u, '');
+        this.#now = options.now ?? Date.now;
+        this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? MAX_PAGES));
     }
-    async #request(method, path, body, absolute = false) {
-        const token = await this.#getToken();
-        if (token.trim() === '')
+    async #request(method, path, body) {
+        let token;
+        try {
+            token = await this.#getToken();
+        }
+        catch {
+            throw safeError('unauthorized', 'bot credential is unavailable', true);
+        }
+        if (typeof token !== 'string' || token.trim() === '') {
             throw safeError('unauthorized', 'bot token is empty', true);
+        }
+        const url = /^https?:\/\//u.test(path) ? path : `${this.#baseUrl}${path}`;
+        const cached = method === 'GET' ? this.#etagCache.get(url) : undefined;
         const request = {
             method,
-            url: absolute ? path : `${this.#baseUrl}${path}`,
+            url,
             headers: {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/vnd.github+json',
                 'X-GitHub-Api-Version': API_VERSION,
                 'User-Agent': 'dsh-openspec-issues',
+                ...(cached === undefined ? {} : { 'If-None-Match': cached.etag }),
                 ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
             },
             ...(body === undefined ? {} : { body }),
@@ -44,11 +124,29 @@ export class GitHubAdapter {
         catch {
             throw safeError('network', 'request outcome is unknown', false);
         }
-        if (response.status >= 200 && response.status < 300)
+        if (response.status === 304 && method === 'GET') {
+            const entry = cached ?? this.#etagCache.get(url);
+            if (entry === undefined) {
+                throw safeError('invalid-response', 'conditional response had no cached body', true, 304);
+            }
+            const headers = { ...entry.response.headers, ...response.headers };
+            entry.response = { ...entry.response, headers };
+            const etag = response.headers.etag;
+            if (typeof etag === 'string' && etag !== '')
+                entry.etag = etag;
+            return {
+                status: entry.response.status,
+                headers: entry.response.headers,
+                body: entry.response.body,
+            };
+        }
+        if (response.status >= 200 && response.status < 300) {
+            if (method === 'GET' && response.status === 200)
+                this.#rememberEtag(url, response);
             return response;
+        }
         if (isRateLimitStatus(response.status, response.headers)) {
-            const retry = Number(response.headers['retry-after']);
-            throw new ProviderError('rate-limited', 'github: rate limit exceeded', true, response.status, Number.isFinite(retry) && retry > 0 ? retry * 1000 : undefined);
+            throw new ProviderError('rate-limited', 'github: rate limit exceeded', true, response.status, this.#retryAfterMs(response.headers));
         }
         if (response.status === 401)
             throw safeError('unauthorized', 'authentication failed', true, response.status);
@@ -61,6 +159,38 @@ export class GitHubAdapter {
         if (response.status === 422)
             throw safeError('invalid-response', 'provider rejected the request', true, response.status);
         throw safeError('network', `provider returned status ${String(response.status)}`, false, response.status);
+    }
+    #rememberEtag(url, response) {
+        const etag = response.headers.etag;
+        if (typeof etag !== 'string' || etag === '')
+            return;
+        this.#etagCache.delete(url);
+        this.#etagCache.set(url, { etag, response });
+        while (this.#etagCache.size > MAX_ETAG_ENTRIES) {
+            const oldest = this.#etagCache.keys().next().value;
+            if (oldest === undefined)
+                break;
+            this.#etagCache.delete(oldest);
+        }
+    }
+    #retryAfterMs(headers) {
+        const retryAfter = headers['retry-after']?.trim();
+        if (retryAfter !== undefined && retryAfter !== '') {
+            const seconds = Number(retryAfter);
+            if (Number.isFinite(seconds))
+                return Math.max(0, Math.ceil(seconds * 1000));
+            const timestamp = Date.parse(retryAfter);
+            if (Number.isFinite(timestamp))
+                return Math.max(0, timestamp - this.#now());
+        }
+        const reset = headers['x-ratelimit-reset']?.trim();
+        if (reset !== undefined && reset !== '') {
+            const epochSeconds = Number(reset);
+            if (Number.isFinite(epochSeconds)) {
+                return Math.max(0, epochSeconds * 1000 - this.#now());
+            }
+        }
+        return undefined;
     }
     async getActor() {
         const response = await this.#request('GET', '/user');
@@ -86,7 +216,10 @@ export class GitHubAdapter {
     }
     async #pages(path, query = {}) {
         const entries = [];
-        for (let page = 1; page <= 1000; page += 1) {
+        for (let page = 1;; page += 1) {
+            if (page > this.#maxPages) {
+                throw safeError('invalid-response', 'pagination limit exceeded', false);
+            }
             const params = new URLSearchParams();
             for (const [key, value] of Object.entries({ ...query, per_page: PER_PAGE, page })) {
                 if (value !== undefined)
@@ -99,7 +232,6 @@ export class GitHubAdapter {
             if (response.body.length < PER_PAGE)
                 return entries;
         }
-        throw safeError('invalid-response', 'pagination limit exceeded', true);
     }
     #issue(binding, raw) {
         const number = raw.number;
@@ -114,13 +246,22 @@ export class GitHubAdapter {
             updatedAt: raw.updated_at ?? '',
         };
     }
-    #comment(raw, kind) {
+    #comment(raw, kind, context = {}) {
         const id = String(raw.id);
         const body = raw.body ?? '';
-        const updatedAt = raw.updated_at ?? raw.created_at ?? '';
+        const updatedAt = raw.updated_at ?? raw.submitted_at ?? raw.created_at ?? '';
+        const reviewState = kind === 'review' ? (raw.state ?? context.reviewState) : context.reviewState;
+        const replyToId = raw.in_reply_to_id === undefined ? context.replyToId : String(raw.in_reply_to_id);
+        const revisionContext = JSON.stringify([
+            kind,
+            reviewState ?? '',
+            context.threadId ?? '',
+            replyToId ?? '',
+            context.resolved ?? null,
+        ]);
         return {
             id,
-            revision: revisionOf(id, body, updatedAt),
+            revision: revisionOf(id, body, updatedAt, revisionContext),
             author: raw.user?.login ?? '',
             body,
             createdAt: raw.created_at ?? raw.submitted_at ?? '',
@@ -128,10 +269,16 @@ export class GitHubAdapter {
             kind,
             ...(raw.path === undefined ? {} : { path: raw.path }),
             ...(typeof raw.line === 'number' ? { line: raw.line } : {}),
-            ...(kind === 'review' && raw.state !== undefined ? { reviewState: raw.state } : {}),
+            ...(reviewState === undefined ? {} : { reviewState }),
+            ...(context.threadId === undefined ? {} : { threadId: context.threadId }),
+            ...(replyToId === undefined ? {} : { replyToId }),
+            ...(context.resolved === undefined ? {} : { resolved: context.resolved }),
         };
     }
     #pull(binding, raw) {
+        if (raw === null || raw === undefined || typeof raw.number !== 'number') {
+            throw safeError('invalid-response', 'pull request is missing a number', true);
+        }
         const number = raw.number;
         const state = raw.merged === true || (raw.merged_at !== null && raw.merged_at !== undefined)
             ? 'merged'
@@ -169,14 +316,64 @@ export class GitHubAdapter {
         }
         return { issues, ...(cursor === '' ? {} : { cursor }) };
     }
+    async #labelEvents(binding, number) {
+        const raw = await this.#pages(`/repos/${binding.scope}/issues/${String(number)}/events`);
+        const events = [];
+        for (const event of raw) {
+            const normalized = normalizeLabelEvent(event);
+            if (normalized !== undefined)
+                events.push(normalized);
+        }
+        return events;
+    }
     async observeIssue(binding, number) {
         const response = await this.#request('GET', `/repos/${binding.scope}/issues/${String(number)}`);
         const raw = response.body;
         const comments = await this.#pages(`/repos/${binding.scope}/issues/${String(number)}/comments`);
+        const labelEvents = await this.#labelEvents(binding, number);
         return {
             issue: this.#issue(binding, raw),
             comments: comments.map((comment) => this.#comment(comment, 'issue-comment')),
+            labelEvents,
         };
+    }
+    async #reviewThreads(binding, number) {
+        const [owner, name] = binding.scope.split('/');
+        if (owner === undefined || name === undefined || owner === '' || name === '') {
+            throw safeError('invalid-response', 'binding scope is invalid', true);
+        }
+        const threads = new Map();
+        let after = null;
+        for (let page = 1; page <= this.#maxPages; page += 1) {
+            const response = await this.#request('POST', '/graphql', {
+                query: REVIEW_THREADS_QUERY,
+                variables: { owner, name, number, after },
+            });
+            const body = response.body;
+            if (body === undefined || (body.errors !== undefined && body.errors !== null)) {
+                throw safeError('invalid-response', 'review thread query failed', true);
+            }
+            const connection = body.data?.repository?.pullRequest?.reviewThreads;
+            if (connection === undefined) {
+                throw safeError('invalid-response', 'review threads are missing', true);
+            }
+            for (const node of connection.nodes ?? []) {
+                const rootId = node.comments?.nodes?.[0]?.databaseId;
+                if (typeof node.id === 'string' &&
+                    typeof node.isResolved === 'boolean' &&
+                    typeof rootId === 'number') {
+                    threads.set(rootId, { id: node.id, resolved: node.isResolved });
+                }
+            }
+            if (connection.pageInfo?.hasNextPage !== true)
+                return threads;
+            const cursor = connection.pageInfo.endCursor;
+            if (typeof cursor !== 'string' || cursor === '') {
+                throw safeError('invalid-response', 'review thread cursor is missing', true);
+            }
+            after = cursor;
+        }
+        throw safeError('invalid-response', 'pagination limit exceeded', false);
     }
     async observePullRequest(binding, number) {
         const response = await this.#request('GET', `/repos/${binding.scope}/pulls/${String(number)}`);
@@ -184,88 +381,181 @@ export class GitHubAdapter {
         const general = await this.#pages(`/repos/${binding.scope}/issues/${String(number)}/comments`);
         const inline = await this.#pages(`/repos/${binding.scope}/pulls/${String(number)}/comments`);
         const reviews = await this.#pages(`/repos/${binding.scope}/pulls/${String(number)}/reviews`);
+        const labelEvents = await this.#labelEvents(binding, number);
+        const threads = inline.length === 0
+            ? new Map()
+            : await this.#reviewThreads(binding, number);
+        const reviewsById = new Map();
+        for (const review of reviews)
+            reviewsById.set(review.id, review);
+        const inlineById = new Map();
+        for (const comment of inline)
+            inlineById.set(comment.id, comment);
+        const inlineComments = inline.map((raw) => {
+            const rootId = rootCommentId(raw, inlineById);
+            const thread = threads.get(rootId);
+            const review = raw.pull_request_review_id === undefined
+                ? undefined
+                : reviewsById.get(raw.pull_request_review_id);
+            const replyToId = raw.in_reply_to_id === undefined ? undefined : String(raw.in_reply_to_id);
+            return this.#comment(raw, 'review-comment', {
+                ...(thread === undefined
+                    ? { threadId: `review-thread:${String(rootId)}` }
+                    : { threadId: thread.id, resolved: thread.resolved }),
+                ...(replyToId === undefined ? {} : { replyToId }),
+                ...(review?.state === undefined ? {} : { reviewState: review.state }),
+            });
+        });
         return {
             pullRequest,
             comments: [
                 ...general.map((comment) => this.#comment(comment, 'issue-comment')),
-                ...inline.map((comment) => this.#comment(comment, 'review-comment')),
+                ...inlineComments,
                 ...reviews
                     .filter((review) => (review.body ?? '') !== '' ||
                     ['CHANGES_REQUESTED', 'APPROVED'].includes(review.state ?? ''))
                     .map((review) => this.#comment(review, 'review')),
             ],
+            labelEvents,
         };
     }
-    async findPullRequest(binding, headBranch, baseBranch, marker) {
+    #ownsPull(pull, bot, input) {
+        return (sameLogin(pull.author, bot) &&
+            pull.headBranch === input.headBranch &&
+            pull.baseBranch === input.baseBranch &&
+            hasMarker(pull.body, input.marker));
+    }
+    async #findPullRequest(binding, headBranch, baseBranch, marker, bot) {
         const owner = binding.scope.split('/')[0] ?? '';
-        const query = new URLSearchParams({
+        const raw = await this.#pages(`/repos/${binding.scope}/pulls`, {
             state: 'all',
             head: `${owner}:${headBranch}`,
             base: baseBranch,
-            per_page: String(PER_PAGE),
         });
-        const response = await this.#request('GET', `/repos/${binding.scope}/pulls?${query.toString()}`);
-        if (!Array.isArray(response.body))
-            throw safeError('invalid-response', 'expected a list response', true);
-        const match = response.body.find((pull) => marker === undefined || (pull.body ?? '').includes(marker));
+        const match = raw.find((pull) => sameLogin(pull.user?.login, bot) &&
+            pull.head?.ref === headBranch &&
+            pull.base?.ref === baseBranch &&
+            (marker === undefined || hasMarker(pull.body ?? '', marker)));
         return match === undefined ? undefined : this.#pull(binding, match);
+    }
+    async findPullRequest(binding, headBranch, baseBranch, marker) {
+        const bot = await this.getActor();
+        return await this.#findPullRequest(binding, headBranch, baseBranch, marker, bot);
     }
     async #issueComments(binding, number) {
         return await this.#pages(`/repos/${binding.scope}/issues/${String(number)}/comments`);
     }
+    async #readOwnedComment(binding, existingId, input, bot) {
+        let response;
+        try {
+            response = await this.#request('GET', `/repos/${binding.scope}/issues/comments/${encodeURIComponent(existingId)}`);
+        }
+        catch (error) {
+            if (error instanceof ProviderError && error.code === 'not-found')
+                return undefined;
+            throw error;
+        }
+        const raw = response.body;
+        if (raw === undefined || typeof raw.id !== 'number') {
+            throw safeError('invalid-response', 'comment is missing an id', true);
+        }
+        if (String(raw.id) !== existingId)
+            return undefined;
+        if (!sameLogin(raw.user?.login, bot))
+            return undefined;
+        if (!matchesIssueUrl(binding, raw.issue_url, input.number))
+            return undefined;
+        return raw;
+    }
+    async #updateComment(binding, id, body) {
+        const updated = await this.#request('PATCH', `/repos/${binding.scope}/issues/comments/${String(id)}`, { body });
+        const raw = updated.body;
+        if (raw === undefined || typeof raw.id !== 'number') {
+            throw safeError('invalid-response', 'updated comment is missing an id', true);
+        }
+        return {
+            id: String(raw.id),
+            ...(raw.html_url === undefined ? {} : { url: raw.html_url }),
+        };
+    }
     async upsertComment(binding, input) {
-        const body = `${input.body.trimEnd()}\n\n${input.marker}`;
+        const body = withMarker(input.body.trimEnd(), input.marker);
+        const bot = await this.getActor();
         if (input.existingId !== undefined) {
-            try {
-                const updated = await this.#request('PATCH', `/repos/${binding.scope}/issues/comments/${input.existingId}`, { body });
-                const raw = updated.body;
-                return {
-                    id: String(raw.id ?? input.existingId),
-                    ...(raw.html_url === undefined ? {} : { url: raw.html_url }),
-                };
-            }
-            catch (error) {
-                if (!(error instanceof ProviderError) || error.code !== 'not-found')
-                    throw error;
+            const existing = await this.#readOwnedComment(binding, input.existingId, input, bot);
+            if (existing !== undefined) {
+                try {
+                    return await this.#updateComment(binding, existing.id, body);
+                }
+                catch (error) {
+                    if (!(error instanceof ProviderError) || error.code !== 'not-found')
+                        throw error;
+                }
             }
         }
-        const existing = (await this.#issueComments(binding, input.number)).find((comment) => hasMarker(comment.body ?? '', input.marker));
-        if (existing !== undefined) {
-            const updated = await this.#request('PATCH', `/repos/${binding.scope}/issues/comments/${String(existing.id)}`, { body });
-            const raw = updated.body;
-            return {
-                id: String(raw.id ?? existing.id),
-                ...(raw.html_url === undefined ? {} : { url: raw.html_url }),
-            };
-        }
+        const existing = (await this.#issueComments(binding, input.number)).find((comment) => sameLogin(comment.user?.login, bot) && hasMarker(comment.body ?? '', input.marker));
+        if (existing !== undefined)
+            return await this.#updateComment(binding, existing.id, body);
         const created = await this.#request('POST', `/repos/${binding.scope}/issues/${String(input.number)}/comments`, { body });
         const raw = created.body;
-        if (typeof raw.id !== 'number')
+        if (raw === undefined || typeof raw.id !== 'number')
             throw safeError('invalid-response', 'created comment id is missing', true);
         return { id: String(raw.id), ...(raw.html_url === undefined ? {} : { url: raw.html_url }) };
     }
+    async #updatePull(binding, existing, title, body) {
+        try {
+            const response = await this.#request('PATCH', `/repos/${binding.scope}/pulls/${String(existing.number)}`, { title, body });
+            return this.#pull(binding, response.body);
+        }
+        catch (error) {
+            if (!(error instanceof ProviderError) || error.definite)
+                throw error;
+            let current;
+            try {
+                const response = await this.#request('GET', `/repos/${binding.scope}/pulls/${String(existing.number)}`);
+                current = this.#pull(binding, response.body);
+            }
+            catch {
+                throw error;
+            }
+            if (current.title === title && current.body === body)
+                return current;
+            throw error;
+        }
+    }
     async ensurePullRequest(binding, input) {
+        const desiredBody = withMarker(input.body, input.marker);
+        const bot = await this.getActor();
+        let existing;
         if (input.number !== undefined) {
             try {
                 const response = await this.#request('GET', `/repos/${binding.scope}/pulls/${String(input.number)}`);
-                return this.#pull(binding, response.body);
+                const candidate = this.#pull(binding, response.body);
+                if (this.#ownsPull(candidate, bot, input))
+                    existing = candidate;
             }
             catch (error) {
                 if (!(error instanceof ProviderError) || error.code !== 'not-found')
                     throw error;
             }
         }
-        const found = await this.findPullRequest(binding, input.headBranch, input.baseBranch, input.marker);
-        if (found !== undefined)
-            return found;
-        const body = `${input.body.trimEnd()}\n\n${input.marker}`;
-        const created = await this.#request('POST', `/repos/${binding.scope}/pulls`, {
-            title: input.title,
-            body,
-            head: input.headBranch,
-            base: input.baseBranch,
-        });
-        return this.#pull(binding, created.body);
+        if (existing === undefined) {
+            existing = await this.#findPullRequest(binding, input.headBranch, input.baseBranch, input.marker, bot);
+        }
+        if (existing === undefined) {
+            const created = await this.#request('POST', `/repos/${binding.scope}/pulls`, {
+                title: input.title,
+                body: desiredBody,
+                head: input.headBranch,
+                base: input.baseBranch,
+            });
+            return this.#pull(binding, created.body);
+        }
+        if (existing.state !== 'open')
+            return existing;
+        if (existing.title === input.title && existing.body === desiredBody)
+            return existing;
+        return await this.#updatePull(binding, existing, input.title, desiredBody);
     }
     async setLabel(binding, target, label, present) {
         const number = String(target.number);

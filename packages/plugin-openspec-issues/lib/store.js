@@ -61,6 +61,7 @@ function optionalInteger(value, key, label) {
 }
 const PHASES = new Set(['explore', 'propose', 'apply', 'archive']);
 const ITEM_STATES = new Set(['idle', 'working', 'waiting-owner', 'review', 'done', 'attention']);
+const PR_STATES = new Set(['open', 'closed', 'merged']);
 const OUTBOX_KINDS = new Set(['comment', 'artifact', 'pr', 'label', 'question']);
 const OUTBOX_STATES = new Set(['pending', 'sent', 'done', 'unknown', 'parked']);
 const JOB_STATES = new Set([
@@ -82,6 +83,10 @@ function phaseOf(value, label) {
     if (typeof value !== 'string' || !PHASES.has(value))
         invalid(`${label} is not a phase`);
 }
+function oneOf(value, allowed, label) {
+    if (typeof value !== 'string' || !allowed.has(value))
+        invalid(label);
+}
 function validateOutbox(value, label) {
     const record = object(value, label);
     onlyKeys(record, [
@@ -100,10 +105,8 @@ function validateOutbox(value, label) {
     ], label);
     requiredString(record, 'id', label);
     requiredString(record, 'marker', label);
-    if (typeof record.kind !== 'string' || !OUTBOX_KINDS.has(record.kind))
-        invalid(`${label}.kind`);
-    if (typeof record.state !== 'string' || !OUTBOX_STATES.has(record.state))
-        invalid(`${label}.state`);
+    oneOf(record.kind, OUTBOX_KINDS, `${label}.kind`);
+    oneOf(record.state, OUTBOX_STATES, `${label}.state`);
     optionalInteger(record, 'generation', label);
     optionalInteger(record, 'attempts', label);
     if (record.phase !== undefined)
@@ -120,8 +123,7 @@ function validatePr(value, label) {
     requiredString(record, 'url', label);
     requiredString(record, 'headBranch', label);
     requiredString(record, 'targetBranch', label);
-    if (!['open', 'closed', 'merged'].includes(String(record.state)))
-        invalid(`${label}.state`);
+    oneOf(record.state, PR_STATES, `${label}.state`);
     optionalString(record, 'mergeCommit', label);
 }
 function validateQuestion(value, label) {
@@ -157,8 +159,7 @@ function validateJob(value, label) {
     phaseOf(record.phase, `${label}.phase`);
     requiredString(record, 'promptDigest', label);
     requiredString(record, 'createdAt', label);
-    if (!JOB_STATES.has(String(record.state)))
-        invalid(`${label}.state`);
+    oneOf(record.state, JOB_STATES, `${label}.state`);
     optionalInteger(record, 'cursor', label);
     optionalString(record, 'prompt', label);
 }
@@ -168,8 +169,7 @@ function validatePending(value, label) {
     requiredString(record, 'key', label);
     phaseOf(record.phase, `${label}.phase`);
     nonNegativeInteger(record, 'generation', label);
-    if (!OBSERVATION_REASONS.has(String(record.reason)))
-        invalid(`${label}.reason`);
+    oneOf(record.reason, OBSERVATION_REASONS, `${label}.reason`);
 }
 function validateBindingState(value, label) {
     const record = object(value, label);
@@ -187,6 +187,7 @@ function validateItem(value, label) {
         'issueNumber',
         'issueUrl',
         'sessionId',
+        'sessionConfirmed',
         'workspaceId',
         'agentPreset',
         'phase',
@@ -211,6 +212,9 @@ function validateItem(value, label) {
     requiredString(record, 'bindingId', label);
     requiredString(record, 'issueUrl', label);
     requiredString(record, 'sessionId', label);
+    if (record.sessionConfirmed !== undefined && typeof record.sessionConfirmed !== 'boolean') {
+        invalid(`${label}.sessionConfirmed`);
+    }
     requiredString(record, 'workspaceId', label);
     requiredString(record, 'agentPreset', label);
     nonNegativeInteger(record, 'issueNumber', label);
@@ -222,8 +226,7 @@ function validateItem(value, label) {
         phaseOf(record.phase, `${label}.phase`);
     if (record.intent !== undefined)
         phaseOf(record.intent, `${label}.intent`);
-    if (!ITEM_STATES.has(String(record.state)))
-        invalid(`${label}.state`);
+    oneOf(record.state, ITEM_STATES, `${label}.state`);
     for (const key of ['changeName', 'lastCompletedJob', 'attentionReason'])
         optionalString(record, key, label);
     if (record.managedLabels !== undefined) {
@@ -277,14 +280,12 @@ function assertState(value) {
     for (const [key, entry] of Object.entries(bindings)) {
         if (key === '')
             invalid('binding key is empty');
-        validateBindingState(entry, `bindings.${key}`);
+        validateBindingState(entry, 'bindings entry');
     }
     for (const [key, entry] of Object.entries(items)) {
         if (key === '')
             invalid('item key is empty');
-        validateItem(entry, `items.${key}`);
-        if (entry.workItemId === undefined)
-            invalid(`items.${key}`);
+        validateItem(entry, 'items entry');
     }
 }
 const LOCKS_KEY = Symbol.for('dsh-studio.openspec-issues.store-locks.v1');

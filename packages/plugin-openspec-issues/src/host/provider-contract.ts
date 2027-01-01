@@ -88,14 +88,24 @@ export interface NormalizedPullRequest {
   readonly author?: string
 }
 
+export interface NormalizedLabelEvent {
+  readonly id: string
+  readonly action: 'added' | 'removed'
+  readonly label: string
+  readonly actor: string
+  readonly createdAt: string
+}
+
 export interface IssueObservation {
   readonly issue: NormalizedIssue
   readonly comments: readonly NormalizedComment[]
+  readonly labelEvents?: readonly NormalizedLabelEvent[]
 }
 
 export interface PullObservation {
   readonly pullRequest: NormalizedPullRequest
   readonly comments: readonly NormalizedComment[]
+  readonly labelEvents?: readonly NormalizedLabelEvent[]
 }
 
 export interface ProviderScan {
@@ -186,14 +196,15 @@ export function withMarker(body: string, marker: string): string {
   return body.includes(marker) ? body : `${body.trimEnd()}\n\n${marker}`
 }
 
-export function revisionOf(id: string, body: string, updatedAt: string): string {
-  return createHash('sha256')
+export function revisionOf(id: string, body: string, updatedAt: string, context?: string): string {
+  const hash = createHash('sha256')
     .update(id)
     .update('\0')
     .update(updatedAt)
     .update('\0')
     .update(body)
-    .digest('hex')
+  if (context !== undefined && context !== '') hash.update('\0').update(context)
+  return hash.digest('hex')
 }
 
 export function isRateLimitStatus(

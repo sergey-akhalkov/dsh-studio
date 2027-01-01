@@ -1,5 +1,12 @@
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -66,7 +73,12 @@ describe('openspec issues local coordinator ownership', () => {
     const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
     const old = acquireOwner(dir, { ownerId: 'old' })
     const lock = join(dir, 'owner.lock')
-    const replacement = { ownerId: 'new', pid: process.pid, epoch: 9, acquiredAt: '2027-01-01T00:00:00.000Z' }
+    const replacement = {
+      ownerId: 'new',
+      pid: process.pid,
+      epoch: 9,
+      acquiredAt: '2027-01-01T00:00:00.000Z',
+    }
     writeFileSync(lock, `${JSON.stringify(replacement)}\n`, 'utf8')
     writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":9}\n', 'utf8')
     old.release()
@@ -99,7 +111,12 @@ describe('openspec issues local coordinator ownership', () => {
     const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-race-'))
     writeFileSync(
       join(dir, 'owner.lock'),
-      JSON.stringify({ ownerId: 'dead', pid: 424242, epoch: 4, acquiredAt: '2027-01-01T00:00:00.000Z' }),
+      JSON.stringify({
+        ownerId: 'dead',
+        pid: 424242,
+        epoch: 4,
+        acquiredAt: '2027-01-01T00:00:00.000Z',
+      }),
       'utf8',
     )
     writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":4}\n', 'utf8')
@@ -107,7 +124,84 @@ describe('openspec issues local coordinator ownership', () => {
     const script = [
       `import { acquireOwner } from ${JSON.stringify(moduleUrl)}`,
       'const [dir, ownerId] = process.argv.slice(1)',
-      "const lease = acquireOwner(dir, { ownerId, pid: process.pid, isAlive: (pid) => pid !== 424242 })",
+      'const lease = acquireOwner(dir, { ownerId, pid: process.pid, isAlive: (pid) => pid !== 424242 })',
+      "console.log('WIN:' + lease.epoch)",
+      'await new Promise((resolve) => setTimeout(resolve, 150))',
+      'lease.release()',
+    ].join('; ')
+    const children = ['alpha', 'beta'].map(
+      (name) =>
+        new Promise<{ code: number | null; output: string }>((resolve) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir, name], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+          let output = ''
+          child.stdout.on('data', (chunk: Buffer) => {
+            output += chunk.toString()
+          })
+          child.stderr.on('data', (chunk: Buffer) => {
+            output += chunk.toString()
+          })
+          child.on('close', (code) => resolve({ code, output }))
+        }),
+    )
+    const results = await Promise.all(children)
+    expect(results.filter((entry) => entry.code === 0)).toHaveLength(1)
+    expect(results.map((entry) => entry.output).join(' ')).toMatch(/WIN:5/)
+    expect(
+      results
+        .filter((entry) => entry.code !== 0)
+        .map((entry) => entry.output)
+        .join(' '),
+    ).toMatch(/coordinator/i)
+  })
+
+  it('recovers a stale incomplete guard and keeps a fresh one busy until stale', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-'))
+    const guard = join(dir, 'owner.guard')
+    mkdirSync(guard)
+    expect(() =>
+      acquireOwner(dir, { ownerId: 'blocked', guardTimeoutMs: 25, guardStaleMs: 2000 }),
+    ).toThrow(/busy|coordinator/i)
+    expect(existsSync(join(dir, 'owner.lock'))).toBe(false)
+    expect(existsSync(join(dir, 'owner.epoch.json'))).toBe(false)
+    expect(existsSync(`${dir}.lock`)).toBe(false)
+
+    const stale = new Date(Date.now() - 60_000)
+    utimesSync(guard, stale, stale)
+    const lease = acquireOwner(dir, {
+      ownerId: 'recovered',
+      guardTimeoutMs: 500,
+      guardStaleMs: 2000,
+    })
+    expect(lease.epoch).toBe(1)
+    lease.assertCurrent()
+    lease.release()
+    expect(existsSync(guard)).toBe(false)
+  })
+
+  it('allows exactly one winner when two processes race to recover a stale guard', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-stale-race-'))
+    const guard = join(dir, 'owner.guard')
+    mkdirSync(guard)
+    const stale = new Date(Date.now() - 60_000)
+    utimesSync(guard, stale, stale)
+    writeFileSync(
+      join(dir, 'owner.lock'),
+      JSON.stringify({
+        ownerId: 'dead',
+        pid: 424242,
+        epoch: 4,
+        acquiredAt: '2027-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":4}\n', 'utf8')
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, '../../lib/ownership.js')).href
+    const script = [
+      `import { acquireOwner } from ${JSON.stringify(moduleUrl)}`,
+      'const [dir, ownerId] = process.argv.slice(1)',
+      'const lease = acquireOwner(dir, { ownerId, pid: process.pid, isAlive: (pid) => pid !== 424242, guardTimeoutMs: 3000 })',
       "console.log('WIN:' + lease.epoch)",
       'await new Promise((resolve) => setTimeout(resolve, 150))',
       'lease.release()',

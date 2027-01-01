@@ -3,6 +3,7 @@ export interface HttpRequest {
   readonly url: string
   readonly headers?: Readonly<Record<string, string>>
   readonly body?: unknown
+  readonly signal?: AbortSignal
 }
 
 export interface HttpResponse {
@@ -13,6 +14,13 @@ export interface HttpResponse {
 
 export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>
 
+export interface FetchTransportOptions {
+  readonly timeoutMs?: number
+  readonly fetch?: typeof fetch
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000
+
 function headerRecord(headers: Headers): Record<string, string> {
   const result: Record<string, string> = {}
   headers.forEach((value, key) => {
@@ -22,22 +30,39 @@ function headerRecord(headers: Headers): Record<string, string> {
 }
 
 /** Production transport. Tests inject their own transport and never reach this. */
-export function fetchTransport(): HttpTransport {
+export function fetchTransport(options: FetchTransportOptions = {}): HttpTransport {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const doFetch =
+    options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
   return async (request) => {
-    const response = await fetch(request.url, {
-      method: request.method,
-      headers: request.headers,
-      ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
-    })
-    const text = await response.text()
-    let body: unknown
-    if (text !== '') {
-      try {
-        body = JSON.parse(text)
-      } catch {
-        body = text
-      }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('request timed out')), timeoutMs)
+    const external = request.signal
+    const abort = () => controller.abort(external?.reason)
+    if (external !== undefined) {
+      if (external.aborted) abort()
+      else external.addEventListener('abort', abort, { once: true })
     }
-    return { status: response.status, headers: headerRecord(response.headers), body }
+    try {
+      const response = await doFetch(request.url, {
+        method: request.method,
+        headers: request.headers,
+        ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+        signal: controller.signal,
+      })
+      const text = await response.text()
+      let body: unknown
+      if (text !== '') {
+        try {
+          body = JSON.parse(text)
+        } catch {
+          body = text
+        }
+      }
+      return { status: response.status, headers: headerRecord(response.headers), body }
+    } finally {
+      clearTimeout(timer)
+      external?.removeEventListener('abort', abort)
+    }
   }
 }

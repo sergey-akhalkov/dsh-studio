@@ -56,13 +56,22 @@ export interface NormalizedPullRequest {
     readonly body: string;
     readonly author?: string;
 }
+export interface NormalizedLabelEvent {
+    readonly id: string;
+    readonly action: 'added' | 'removed';
+    readonly label: string;
+    readonly actor: string;
+    readonly createdAt: string;
+}
 export interface IssueObservation {
     readonly issue: NormalizedIssue;
     readonly comments: readonly NormalizedComment[];
+    readonly labelEvents?: readonly NormalizedLabelEvent[];
 }
 export interface PullObservation {
     readonly pullRequest: NormalizedPullRequest;
     readonly comments: readonly NormalizedComment[];
+    readonly labelEvents?: readonly NormalizedLabelEvent[];
 }
 export interface ProviderScan {
     readonly issues: readonly NormalizedIssue[];
@@ -109,5 +118,5 @@ export declare function markerFor(id: string): string;
 export declare function markerOf(text: string): string | undefined;
 export declare function hasMarker(text: string, marker: string): boolean;
 export declare function withMarker(body: string, marker: string): string;
-export declare function revisionOf(id: string, body: string, updatedAt: string): string;
+export declare function revisionOf(id: string, body: string, updatedAt: string, context?: string): string;
 export declare function isRateLimitStatus(status: number, headers: Record<string, string | undefined>): boolean;

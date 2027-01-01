@@ -46,14 +46,16 @@ export function hasMarker(text, marker) {
 export function withMarker(body, marker) {
     return body.includes(marker) ? body : `${body.trimEnd()}\n\n${marker}`;
 }
-export function revisionOf(id, body, updatedAt) {
-    return createHash('sha256')
+export function revisionOf(id, body, updatedAt, context) {
+    const hash = createHash('sha256')
         .update(id)
         .update('\0')
         .update(updatedAt)
         .update('\0')
-        .update(body)
-        .digest('hex');
+        .update(body);
+    if (context !== undefined && context !== '')
+        hash.update('\0').update(context);
+    return hash.digest('hex');
 }
 export function isRateLimitStatus(status, headers) {
     return (status === 429 ||
