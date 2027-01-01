@@ -44,10 +44,11 @@ describe('release workflow', () => {
     expect(push?.tags).toBeUndefined()
   })
 
-  it('validates once, then gates and publishes in the same run', () => {
-    expect(jobs.versions).toBeDefined()
-    expect(jobs.validate?.needs).toBe('versions')
-    expect(jobs.gate?.needs).toBe('validate')
+  it('prepares the route once, then validates, gates, and publishes in the same run', () => {
+    expect(jobs.prepare).toBeDefined()
+    expect(jobs.versions).toBeUndefined()
+    expect(jobs.validate?.needs).toBe('prepare')
+    expect(jobs.gate?.needs).toEqual(['prepare', 'validate'])
     expect(jobs.publish?.needs).toBe('gate')
     expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
@@ -150,10 +151,10 @@ describe('release workflow', () => {
     }
   })
 
-  it('checks out the same dispatch SHA for versions, validate, and gate and binds later jobs to the verified SHA', () => {
+  it('checks out the same dispatch SHA for prepare, validate, and gate and binds later jobs to the verified SHA', () => {
     const resolved =
       "${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}"
-    for (const job of ['versions', 'validate', 'gate']) {
+    for (const job of ['prepare', 'validate', 'gate']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe(resolved)
     }
@@ -161,10 +162,8 @@ describe('release workflow', () => {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
-    const versionsCheckout = jobs.versions?.steps?.find(
-      (step) => step.uses === 'actions/checkout@v7',
-    )
-    expect(versionsCheckout?.with?.['fetch-depth']).toBe(0)
+    const prepareCheckout = jobs.prepare?.steps?.find((step) => step.uses === 'actions/checkout@v7')
+    expect(prepareCheckout?.with?.['fetch-depth']).toBe(0)
     expect(runOf('gate', 'git fetch --tags')).toMatch(/origin\s+main/u)
   })
 
@@ -319,11 +318,16 @@ describe('release workflow', () => {
     expect(jobs.release?.permissions).toEqual({ contents: 'write' })
   })
 
-  it('runs affected-module tests only outside an alpha release and gates setup validators by affected input', () => {
-    const versions = jobs.versions
-    expect(versions?.outputs?.skip_tests).toBe('${{ steps.policy.outputs.skip_tests }}')
-    const policy = versions?.steps?.find((step) => step.id === 'policy')
-    expect(policy?.run).toContain('scripts/release-test-policy.ts')
+  it('classifies the validation mode before resolving the DSH matrix and skips the whole validate job', () => {
+    const prepare = jobs.prepare
+    expect(prepare?.outputs?.validation_mode).toBe('${{ steps.policy.outputs.validation_mode }}')
+    expect(prepare?.outputs?.versions).toBe('${{ steps.read.outputs.versions }}')
+    const policyIndex = prepare?.steps?.findIndex((step) => step.id === 'policy') ?? -1
+    const readIndex = prepare?.steps?.findIndex((step) => step.id === 'read') ?? -1
+    expect(policyIndex).toBeGreaterThanOrEqual(0)
+    expect(readIndex).toBeGreaterThan(policyIndex)
+    const policy = prepare?.steps?.[policyIndex]
+    expect(policy?.run).toContain('scripts/release-ci-policy.ts')
     expect(policy?.run).toContain('--event "$EVENT_NAME"')
     expect(policy?.run).toContain('--ref "$REF_NAME"')
     expect(policy?.run).toContain('--resume-sha "$RESUME_SHA"')
@@ -333,22 +337,51 @@ describe('release workflow', () => {
       REF_NAME: '${{ github.ref }}',
       RESUME_SHA: '${{ inputs.resume_sha }}',
     })
+    const matrix = prepare?.steps?.[readIndex]
+    expect(matrix?.if).toBe("steps.policy.outputs.validation_mode != 'skip'")
+    expect(matrix?.run).toContain('scripts/ci-versions.ts')
+    expect(jobs.validate?.if).toBe("needs.prepare.outputs.validation_mode != 'skip'")
+  })
+
+  it('permits the gate only for successful prepare and the exact mode/result pairs', () => {
+    const gateIf = (jobs.gate?.if ?? '').replace(/\s+/gu, ' ').trim()
+    expect(gateIf).toBe(
+      "always() && !cancelled() && ( (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '') ) && needs.prepare.result == 'success' && ( (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') || ( (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') && needs.validate.result == 'success' ) )",
+    )
+    expect(gateIf).not.toContain("validation_mode != 'skip'")
+  })
+
+  it('keeps Hindsight in the release gate on every route', () => {
+    const hindsight = jobs.gate?.steps?.find(
+      (step) => step.name === 'Require Hindsight acceptance pass before release',
+    )
+    expect(hindsight?.if).toBeUndefined()
+    expect(hindsight?.run).toContain('scripts/check-hindsight-acceptance.ts')
+    expect(jobs.publish?.needs).toBe('gate')
+    expect(jobs.publish?.if).toBe("needs.gate.outputs.publish == 'true'")
+  })
+
+  it('runs the whole suite and installation exercises for stable, and affected tests for affected mode', () => {
     const detect = jobs.validate?.steps?.find((step) => step.id === 'affected')
+    expect(detect?.if).toBe("needs.prepare.outputs.validation_mode == 'affected'")
     expect(detect?.run).toContain('scripts/affected-tests.ts')
     expect(detect?.run).toContain('--github-output')
-    const unit = jobs.validate?.steps?.find((step) => step.name === 'Unit tests (affected modules)')
-    expect(unit?.run).toContain('scripts/affected-tests.ts')
-    expect(unit?.run).not.toContain('pnpm test')
-    expect(unit?.if).toBe("needs.versions.outputs.skip_tests != 'true'")
-    expect(jobs.validate?.if).toBeUndefined()
+    const affected = jobs.validate?.steps?.find(
+      (step) => step.name === 'Unit tests (affected modules)',
+    )
+    expect(affected?.if).toBe("needs.prepare.outputs.validation_mode == 'affected'")
+    expect(affected?.run).toContain('scripts/affected-tests.ts')
+    const full = jobs.validate?.steps?.find((step) => step.name === 'Unit tests (full suite)')
+    expect(full?.if).toBe("needs.prepare.outputs.validation_mode == 'full'")
+    expect(full?.run?.trim()).toBe('pnpm test')
     for (const name of [
       'Validate the composed profile with the published DSH CLI',
       'Exercise the one-command installer on a throwaway profile',
     ]) {
       const step = jobs.validate?.steps?.find((entry) => entry.name === name)
-      expect(step?.if).toContain("steps.affected.outputs.setup == 'true'")
-      expect(step?.if).toContain("steps.affected.outputs.full == 'true'")
-      expect(step?.if).not.toContain('skip_tests')
+      expect(step?.if).toBe(
+        "needs.prepare.outputs.validation_mode == 'full' || steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'",
+      )
     }
     expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-validate')
     expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-tests')

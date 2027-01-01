@@ -24,11 +24,11 @@ permissions:
   contents: read
 
 jobs:
-  versions:
+  prepare:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.read.outputs.versions }}
-      skip_tests: ${{ steps.policy.outputs.skip_tests }}
+      validation_mode: ${{ steps.policy.outputs.validation_mode }}
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -50,21 +50,22 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # Decide before validate: only an alpha release commit (or a dispatch
-      # naming one) skips the affected-module Vitest step.
-      - name: Classify the alpha release test policy
+      # Decide before validate: a main-branch alpha/RC version change uses release-only CI.
+      - name: Classify the CI validation route
         id: policy
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
           RESUME_SHA: ${{ inputs.resume_sha }}
         run: |
-          node scripts/release-test-policy.ts --event "$EVENT_NAME" --ref "$REF_NAME" --resume-sha "$RESUME_SHA" >> "$GITHUB_OUTPUT"
+          node scripts/release-ci-policy.ts --event "$EVENT_NAME" --ref "$REF_NAME" --resume-sha "$RESUME_SHA" >> "$GITHUB_OUTPUT"
 
-      # The matrix follows dsh.json -> enginesDsh at run time: only the newest
+      # Release-only CI skips validation and does not need the published DSH version.
+      # Otherwise the matrix follows dsh.json -> enginesDsh at run time: only the newest
       # published DSH stable or rc version inside the range; other prereleases never enter.
       - name: Resolve the DSH matrix from the engines range
         id: read
+        if: steps.policy.outputs.validation_mode != 'skip'
         run: |
           versions=$(node scripts/ci-versions.ts)
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
@@ -72,12 +73,13 @@ jobs:
   # The only full gate. It validates the pushed commit, and the same run
   # publishes when the setup version in that commit has no tag yet.
   validate:
-    needs: versions
+    needs: prepare
+    if: needs.prepare.outputs.validation_mode != 'skip'
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        dsh: ${{ fromJSON(needs.versions.outputs.versions) }}
+        dsh: ${{ fromJSON(needs.prepare.outputs.versions) }}
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -103,6 +105,7 @@ jobs:
 
       - name: Detect affected modules
         id: affected
+        if: needs.prepare.outputs.validation_mode == 'affected'
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event_name == 'push' && github.event.before || github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
@@ -137,21 +140,25 @@ jobs:
         run: pnpm lint
 
       - name: Unit tests (affected modules)
-        if: needs.versions.outputs.skip_tests != 'true'
+        if: needs.prepare.outputs.validation_mode == 'affected'
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event_name == 'push' && github.event.before || github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: node scripts/affected-tests.ts --base "$env:BASE_SHA" --head "${{ github.sha }}"
 
+      - name: Unit tests (full suite)
+        if: needs.prepare.outputs.validation_mode == 'full'
+        run: pnpm test
+
       - name: Validate repository manifests and scans
         run: pnpm validate:repo
 
       - name: Validate the composed profile with the published DSH CLI
-        if: steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'
+        if: needs.prepare.outputs.validation_mode == 'full' || steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'
         run: pnpm validate:composition
 
       - name: Exercise the one-command installer on a throwaway profile
-        if: steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'
+        if: needs.prepare.outputs.validation_mode == 'full' || steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: pnpm validate:installer
@@ -160,9 +167,23 @@ jobs:
   # The version bump in the pushed commit is the owner's release request; an
   # automated release commit carries its three trailers and tracked notes. A
   # dispatch resumes only a verified recovery stage for the original release SHA.
+  # Release-only prereleases skip validate; every other route needs its success.
   gate:
-    needs: validate
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '')
+    needs: [prepare, validate]
+    if: |
+      always() && !cancelled() &&
+      (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '')
+      ) &&
+      needs.prepare.result == 'success' &&
+      (
+        (needs.prepare.outputs.validation_mode == 'skip' && needs.validate.result == 'skipped') ||
+        (
+          (needs.prepare.outputs.validation_mode == 'full' || needs.prepare.outputs.validation_mode == 'affected') &&
+          needs.validate.result == 'success'
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
       actions: read
