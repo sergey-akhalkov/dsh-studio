@@ -38,7 +38,7 @@
     "dsh-studio-observability": false,
     "dsh-studio-onedev-cli": true,
     "dsh-studio-openspec": true,
-    "dsh-studio-openspec-issues": false,
+    "dsh-studio-openspec-issues": true,
     "dsh-studio-ponytail": true,
     "dsh-studio-question-timeout": true,
     "dsh-studio-refactoring": false,
