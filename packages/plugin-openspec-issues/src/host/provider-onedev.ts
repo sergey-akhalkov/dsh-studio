@@ -7,6 +7,7 @@ import {
   type IssueObservation,
   isRateLimitStatus,
   type LabelTarget,
+  markerOf,
   type NormalizedComment,
   type NormalizedIssue,
   type NormalizedPullRequest,
@@ -74,7 +75,6 @@ export interface OneDevPullRequest {
  */
 export interface OneDevBackend {
   readonly capabilities: ProviderCapabilities
-  supportsHtmlArtifact?(): boolean
   getActor(): Promise<{ readonly id: string; readonly name: string }>
   isMaintainer(binding: BindingConfig, actor: string): Promise<boolean>
   listIssues(
@@ -177,13 +177,11 @@ export class OneDevAdapter implements ProviderAdapter {
       typeof backend.attachArtifact === 'function' &&
       typeof backend.readArtifact === 'function' &&
       typeof backend.findArtifact === 'function'
-    const htmlChecked =
-      typeof backend.supportsHtmlArtifact === 'function' && backend.supportsHtmlArtifact() === true
     this.capabilities = {
       ...backend.capabilities,
       threadedReplies: false,
       artifacts,
-      htmlArtifacts: artifacts && backend.capabilities.htmlArtifacts === true && htmlChecked,
+      htmlArtifacts: artifacts && backend.capabilities.htmlArtifacts === true,
     }
   }
 
@@ -778,16 +776,12 @@ export class OneDevHttpBackend implements OneDevBackend {
     this.#server = options.server
     this.#now = options.now ?? Date.now
     this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_MAX_PAGES))
-    const artifacts = options.artifacts !== false
+    const artifacts = options.artifacts === true
     this.capabilities = {
       ...DEFAULT_CAPABILITIES,
       artifacts,
-      htmlArtifacts: artifacts && options.htmlArtifacts !== false,
+      htmlArtifacts: artifacts && options.htmlArtifacts === true,
     }
-  }
-
-  supportsHtmlArtifact(): boolean {
-    return this.capabilities.htmlArtifacts === true
   }
 
   #baseUrl(binding: BindingConfig): string {
@@ -1396,14 +1390,7 @@ export class OneDevHttpBackend implements OneDevBackend {
     if (id === undefined) {
       throw onedevError('invalid-response', 'onedev: created comment id is missing', true)
     }
-    return {
-      id: String(id),
-      ...(stringOf(row.link) === undefined ? {} : { url: stringOf(row.link) as string }),
-      author: (await this.getActor()).id,
-      body,
-      createdAt: new Date(this.#now()).toISOString(),
-      target,
-    }
+    return await this.#verifyWrittenComment(binding, target, String(id), body)
   }
 
   async updateComment(
@@ -1428,14 +1415,38 @@ export class OneDevHttpBackend implements OneDevBackend {
     if (resultId === undefined || resultId !== id) {
       throw onedevError('invalid-response', 'onedev: updated comment id did not match', true)
     }
-    return {
-      id,
-      ...(stringOf(row.link) === undefined ? {} : { url: stringOf(row.link) as string }),
-      author: (await this.getActor()).id,
-      body,
-      createdAt: new Date(this.#now()).toISOString(),
-      target,
+    return await this.#verifyWrittenComment(binding, target, id, body)
+  }
+
+  async #verifyWrittenComment(
+    binding: BindingConfig,
+    target: OneDevCommentTarget,
+    id: string,
+    expectedBody: string,
+  ): Promise<OneDevComment> {
+    const comments =
+      target.target === 'issue'
+        ? await this.getIssueComments(binding, target.number)
+        : (await this.getPullComments(binding, target.number)).general
+    const stored = comments.find((comment) => comment.id === id)
+    if (stored === undefined) {
+      throw onedevError('invalid-response', 'onedev: written comment is missing', true)
     }
+    const actor = await this.getActor()
+    if (
+      stored.id !== id ||
+      !sameActor(stored.author, actor.id) ||
+      stored.target === undefined ||
+      stored.target.target !== target.target ||
+      stored.target.number !== target.number
+    ) {
+      throw onedevError('invalid-response', 'onedev: written comment identity did not match', true)
+    }
+    const marker = markerOf(expectedBody)
+    if (stored.body !== expectedBody || (marker !== undefined && !hasMarker(stored.body, marker))) {
+      throw onedevError('invalid-response', 'onedev: stored comment content did not match', true)
+    }
+    return stored
   }
 
   async createPullRequest(
@@ -1695,14 +1706,32 @@ export class OneDevHttpBackend implements OneDevBackend {
     } catch {
       throw onedevError('invalid-response', 'onedev: uploaded artifact URL is invalid', true)
     }
-    if (absolute.origin !== baseUrl.origin) {
+    if (
+      (absolute.protocol !== 'http:' && absolute.protocol !== 'https:') ||
+      absolute.origin !== baseUrl.origin
+    ) {
       throw onedevError('invalid-response', 'onedev: uploaded artifact URL is foreign', true)
     }
+    const match = /\/~downloads\/projects\/(\d+)\/attachments\/([^/]+)\/([^/]+)$/u.exec(
+      absolute.pathname,
+    )
+    if (match === null) {
+      throw onedevError('invalid-response', 'onedev: uploaded artifact URL is invalid', true)
+    }
+    const projectId = Number(match[1])
+    let uuid: string
     let returnedName: string
     try {
-      returnedName = decodeURIComponent(absolute.pathname.split('/').pop() ?? '')
+      uuid = decodeURIComponent(match[2] ?? '')
+      returnedName = decodeURIComponent(match[3] ?? '')
     } catch {
       throw onedevError('invalid-response', 'onedev: uploaded artifact URL is invalid', true)
+    }
+    if (!Number.isSafeInteger(projectId) || projectId !== resolved.projectId) {
+      throw onedevError('invalid-response', 'onedev: uploaded artifact project did not match', true)
+    }
+    if (uuid !== resolved.uuid) {
+      throw onedevError('invalid-response', 'onedev: uploaded artifact target did not match', true)
     }
     if (returnedName !== fileName) {
       throw onedevError('invalid-response', 'onedev: uploaded artifact name did not match', true)
@@ -1776,10 +1805,10 @@ export class OneDevHttpBackend implements OneDevBackend {
       throw onedevError('invalid-response', 'onedev: artifact body is missing', true)
     }
     const header = response.headers['content-type']
-    const mediaType =
-      header !== undefined && normalizeMediaType(header) !== ''
-        ? normalizeMediaType(header)
-        : decoded.mediaType
+    const mediaType = header === undefined ? '' : normalizeMediaType(header)
+    if (mediaType === '') {
+      throw onedevError('invalid-response', 'onedev: artifact content type is missing', true)
+    }
     return { name: decoded.name, mediaType, bytes }
   }
 }

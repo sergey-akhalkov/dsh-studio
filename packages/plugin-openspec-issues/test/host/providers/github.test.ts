@@ -35,12 +35,12 @@ function jsonResponse(
 
 function adapter(
   transport: HttpTransport,
-  extra: Partial<{ now: () => number; maxPages: number }> = {},
+  extra: Partial<{ now: () => number; maxPages: number; overlapMs: number }> = {},
 ): GitHubAdapter {
   return new GitHubAdapter({ transport, getToken: async () => 'test-token', ...extra })
 }
 
-function issue(number: number, title: string) {
+function issue(number: number, title: string, overrides: Record<string, unknown> = {}) {
   return {
     number,
     html_url: `https://github.com/owner/repo/issues/${number}`,
@@ -49,6 +49,7 @@ function issue(number: number, title: string) {
     labels: [],
     user: { login: 'owner' },
     updated_at: '2027-01-01T00:00:00Z',
+    ...overrides,
   }
 }
 
@@ -547,6 +548,79 @@ describe('GitHub adapter reads', () => {
     const rootMoved = fourth.comments.find((comment) => comment.id === '20')
     expect(rootMoved?.threadId).toBe('PRRT_2')
     expect(rootMoved?.revision).not.toBe(rootApproved?.revision)
+  })
+})
+
+describe('GitHub adapter cursor scans', () => {
+  function issueFeed(items: Array<Record<string, unknown>>) {
+    const sinceValues: Array<string | null> = []
+    const transport: HttpTransport = async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname !== '/repos/owner/repo/issues') return jsonResponse({}, 404)
+      const since = url.searchParams.get('since')
+      sinceValues.push(since)
+      return jsonResponse(
+        since === null
+          ? items
+          : items.filter((item) => Date.parse(String(item.updated_at)) >= Date.parse(since)),
+      )
+    }
+    return { transport, sinceValues }
+  }
+
+  it('finds a late issue inside the overlap window without moving the cursor back', async () => {
+    const feed = issueFeed([
+      issue(1, 'Late', {
+        labels: [{ name: 'openspec-propose' }],
+        updated_at: '2027-01-01T00:07:00Z',
+      }),
+    ])
+    const github = adapter(feed.transport)
+    const scan = await github.listCandidateIssues(binding, '2027-01-01T00:10:00Z')
+    expect(feed.sinceValues).toEqual(['2027-01-01T00:05:00.000Z'])
+    expect(scan.issues.map((entry) => entry.number)).toEqual([1])
+    expect(scan.cursor).toBe('2027-01-01T00:10:00Z')
+  })
+
+  it('advances the cursor from observed issue timestamps and subtracts overlap once per query', async () => {
+    const feed = issueFeed([
+      issue(1, 'Late', {
+        labels: [{ name: 'openspec-propose' }],
+        updated_at: '2027-01-01T00:07:00Z',
+      }),
+      issue(2, 'New', {
+        labels: [{ name: 'openspec-explore' }],
+        updated_at: '2027-01-01T00:12:00Z',
+      }),
+    ])
+    const github = adapter(feed.transport)
+    const first = await github.listCandidateIssues(binding, '2027-01-01T00:10:00Z')
+    expect(first.cursor).toBe('2027-01-01T00:12:00Z')
+    const second = await github.listCandidateIssues(binding, first.cursor)
+    expect(second.cursor).toBe('2027-01-01T00:12:00Z')
+    expect(second.issues.map((entry) => entry.number)).toEqual([1, 2])
+    expect(feed.sinceValues).toEqual(['2027-01-01T00:05:00.000Z', '2027-01-01T00:07:00.000Z'])
+  })
+
+  it('supports a full sweep without since', async () => {
+    const feed = issueFeed([
+      issue(1, 'Old', {
+        labels: [{ name: 'openspec-apply' }],
+        updated_at: '2026-12-20T00:00:00Z',
+      }),
+    ])
+    const github = adapter(feed.transport)
+    const scan = await github.listCandidateIssues(binding)
+    expect(feed.sinceValues).toEqual([null])
+    expect(scan.issues.map((entry) => entry.number)).toEqual([1])
+    expect(scan.cursor).toBe('2026-12-20T00:00:00Z')
+  })
+
+  it('honors an injected overlap window', async () => {
+    const feed = issueFeed([])
+    const github = adapter(feed.transport, { overlapMs: 30_000 })
+    await github.listCandidateIssues(binding, '2027-01-01T00:10:00Z')
+    expect(feed.sinceValues).toEqual(['2027-01-01T00:09:30.000Z'])
   })
 })
 

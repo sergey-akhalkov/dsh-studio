@@ -119,7 +119,6 @@ function prComment(overrides: Partial<OneDevComment> = {}): OneDevComment {
 function backend(overrides: Partial<OneDevBackend> = {}): OneDevBackend {
   const base: OneDevBackend = {
     capabilities: { ...DEFAULT_CAPABILITIES },
-    supportsHtmlArtifact: () => true,
     getActor: async () => ({ id: 'bot', name: 'Bot' }),
     isMaintainer: async (_binding, actor) => actor === 'owner',
     listIssues: async () => ({
@@ -746,10 +745,9 @@ describe('OneDev adapter labels, capabilities and artifacts', () => {
     )
     expect(noLookup.capabilities.artifacts).toBe(false)
 
-    const noHtmlCheck = new OneDevAdapter(
+    const noHtml = new OneDevAdapter(
       backend({
-        capabilities: { ...DEFAULT_CAPABILITIES, artifacts: true, htmlArtifacts: true },
-        supportsHtmlArtifact: () => false,
+        capabilities: { ...DEFAULT_CAPABILITIES, artifacts: true, htmlArtifacts: false },
         findArtifact: async () => undefined,
         attachArtifact: async () => ({ id: 'a' }),
         readArtifact: async () => ({
@@ -759,10 +757,10 @@ describe('OneDev adapter labels, capabilities and artifacts', () => {
         }),
       }),
     )
-    expect(noHtmlCheck.capabilities.artifacts).toBe(true)
-    expect(noHtmlCheck.capabilities.htmlArtifacts).toBe(false)
+    expect(noHtml.capabilities.artifacts).toBe(true)
+    expect(noHtml.capabilities.htmlArtifacts).toBe(false)
     await expect(
-      noHtmlCheck.publishArtifact(
+      noHtml.publishArtifact(
         binding,
         { target: 'issue', number: 5 },
         'a.html',
@@ -771,6 +769,51 @@ describe('OneDev adapter labels, capabilities and artifacts', () => {
         'm',
       ),
     ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+  })
+
+  it('declares HTTP artifacts and HTML off unless explicitly enabled and keeps Markdown comments', async () => {
+    const comments: Array<{ id: number; user: string; date: string; content: string }> = []
+    const transport: HttpTransport = async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname === '/~api/users/me') return jsonResponse({ name: 'bot' })
+      if (url.pathname === '/~api/tod/get-issue-comments') return jsonResponse(comments)
+      if (url.pathname === '/~api/tod/add-issue-comment') {
+        const id = 501
+        const content = String(request.body)
+        comments.push({ id, user: 'bot', date: '2027-01-01T00:00:00Z', content })
+        return jsonResponse({ id })
+      }
+      return jsonResponse({}, 404)
+    }
+    const defaults = concrete(transport).adapter
+    expect(defaults.capabilities.artifacts).toBe(false)
+    expect(defaults.capabilities.htmlArtifacts).toBe(false)
+    await expect(
+      defaults.publishArtifact(
+        binding,
+        { target: 'issue', number: 5 },
+        'report.html',
+        'text/html',
+        Uint8Array.from([1]),
+        'm',
+      ),
+    ).rejects.toMatchObject({ code: 'unsupported', definite: true })
+    const marker = markerFor('markdown:default')
+    const ref = await defaults.upsertComment(binding, {
+      target: 'issue',
+      number: 5,
+      body: 'markdown report',
+      marker,
+    })
+    expect(ref.id).toBe('501')
+    expect(comments[0]?.content).toBe(`markdown report\n\n${marker}`)
+
+    const htmlOnly = concrete(transport, { htmlArtifacts: true }).adapter
+    expect(htmlOnly.capabilities.artifacts).toBe(false)
+    expect(htmlOnly.capabilities.htmlArtifacts).toBe(false)
+    const enabled = concrete(transport, { artifacts: true, htmlArtifacts: true }).adapter
+    expect(enabled.capabilities.artifacts).toBe(true)
+    expect(enabled.capabilities.htmlArtifacts).toBe(true)
   })
 
   it('adopts a marked artifact before upload and verifies read-back exactly', async () => {
@@ -914,6 +957,88 @@ describe('OneDev HTTP backend identity and reads', () => {
     expect(sentBody).toBe(upload)
     expect(sentType).toBe('application/octet-stream')
     expect(response.body).toEqual(Uint8Array.from([9, 8, 7]))
+  })
+
+  it('sends string bodies as-is and objects as JSON through fetchTransport', async () => {
+    const bodies: Array<{ body: unknown; type: string | null }> = []
+    const transport = fetchTransport({
+      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        bodies.push({
+          body: init?.body,
+          type: new Headers(init?.headers).get('content-type'),
+        })
+        return new Response('{"ok":true}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }) as typeof fetch,
+    })
+    await transport({
+      method: 'POST',
+      url: 'https://dev.example.test/~api/tod/add-issue-comment?reference=PROJ%2Frepo%235',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: 'plain comment',
+    })
+    await transport({
+      method: 'POST',
+      url: 'https://dev.example.test/~api/issues/77/fields',
+      headers: { 'Content-Type': 'application/json' },
+      body: { Labels: ['bug'] },
+    })
+    expect(bodies).toEqual([
+      { body: 'plain comment', type: 'text/plain; charset=utf-8' },
+      { body: '{"Labels":["bug"]}', type: 'application/json' },
+    ])
+  })
+
+  it('publishes comments through OneDevHttpBackend and fetchTransport as raw text', async () => {
+    const marker = markerFor('fetch:comment')
+    let comments: Array<{ id: number; user: string; date: string; content: string }> = []
+    let nextId = 500
+    const posts: Array<{ body: unknown; type: string | null }> = []
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const headers = new Headers(init?.headers)
+      if (url.pathname === '/~api/users/me') {
+        return new Response(JSON.stringify({ name: 'bot' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.pathname === '/~api/tod/get-issue-comments') {
+        return new Response(JSON.stringify(comments), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.pathname === '/~api/tod/add-issue-comment') {
+        const id = nextId
+        nextId += 1
+        const content = String(init?.body)
+        posts.push({ body: init?.body, type: headers.get('content-type') })
+        comments = [...comments, { id, user: 'bot', date: '2027-01-01T00:00:00Z', content }]
+        return new Response(JSON.stringify({ id }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+    const backend = new OneDevHttpBackend({
+      transport: fetchTransport({ fetch: mockFetch }),
+      getToken: async () => 'bot-token',
+      server: SERVER,
+    })
+    const adapter = new OneDevAdapter(backend)
+    const ref = await adapter.upsertComment(binding, {
+      target: 'issue',
+      number: 5,
+      body: 'analysis',
+      marker,
+    })
+    expect(ref.id).toBe('500')
+    expect(posts).toEqual([{ body: `analysis\n\n${marker}`, type: 'text/plain; charset=utf-8' }])
+    expect(comments[0]?.content).toBe(`analysis\n\n${marker}`)
   })
 
   it('verifies the bot actor with its own token provider and checks maintainer permission', async () => {
@@ -1362,15 +1487,123 @@ describe('OneDev HTTP backend writes', () => {
     expect(edits).toBe(2)
   })
 
+  it('rejects written comments whose stored author, marker, or text differs on read-back', async () => {
+    const marker = markerFor('comment:readback')
+    const expected = `analysis\n\n${marker}`
+    const scenarios: Array<{
+      name: string
+      create: boolean
+      user: string
+      storedBody: string | ((body: string) => string)
+      store: boolean
+    }> = [
+      {
+        name: 'corrupted create text',
+        create: true,
+        user: 'bot',
+        storedBody: 'tampered',
+        store: true,
+      },
+      {
+        name: 'stripped create marker',
+        create: true,
+        user: 'bot',
+        storedBody: (body) => body.replace(marker, ''),
+        store: true,
+      },
+      {
+        name: 'wrong create author',
+        create: true,
+        user: 'owner',
+        storedBody: (body) => body,
+        store: true,
+      },
+      {
+        name: 'missing create read-back',
+        create: true,
+        user: 'bot',
+        storedBody: (body) => body,
+        store: false,
+      },
+      {
+        name: 'corrupted update text',
+        create: false,
+        user: 'bot',
+        storedBody: 'tampered',
+        store: true,
+      },
+    ]
+    for (const scenario of scenarios) {
+      let comments: Array<{ id: number; user: string; date: string; content: string }> =
+        scenario.create
+          ? []
+          : [{ id: 50, user: 'bot', date: '2027-01-01T00:00:00Z', content: expected }]
+      let nextId = 100
+      const transport: HttpTransport = async (request) => {
+        const url = new URL(request.url)
+        if (url.pathname === '/~api/users/me') return jsonResponse({ name: 'bot' })
+        if (url.pathname === '/~api/tod/get-issue-comments') return jsonResponse(comments)
+        if (url.pathname === '/~api/tod/add-issue-comment') {
+          const id = nextId
+          nextId += 1
+          const content = String(request.body)
+          if (scenario.store) {
+            const stored =
+              typeof scenario.storedBody === 'function'
+                ? scenario.storedBody(content)
+                : scenario.storedBody
+            comments = [
+              ...comments,
+              { id, user: scenario.user, date: '2027-01-01T00:00:00Z', content: stored },
+            ]
+          }
+          return jsonResponse({ id })
+        }
+        if (url.pathname === '/~api/tod/edit-issue-comment') {
+          const id = Number(url.searchParams.get('commentId'))
+          const content = String(request.body)
+          if (scenario.store) {
+            const stored =
+              typeof scenario.storedBody === 'function'
+                ? scenario.storedBody(content)
+                : scenario.storedBody
+            comments = comments.map((comment) =>
+              comment.id === id ? { ...comment, user: scenario.user, content: stored } : comment,
+            )
+          }
+          return jsonResponse({ id })
+        }
+        return jsonResponse({}, 404)
+      }
+      const { adapter } = concrete(transport)
+      await expect(
+        adapter.upsertComment(binding, {
+          target: 'issue',
+          number: 5,
+          body: 'analysis',
+          marker,
+        }),
+        scenario.name,
+      ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
+    }
+  })
+
   it('creates PR comments on the PR discussion endpoint', async () => {
     const calls: string[] = []
+    const comments: Array<{ id: number; user: string; date: string; content: string }> = []
     const transport: HttpTransport = async (request) => {
       const url = new URL(request.url)
       calls.push(`${request.method} ${url.pathname}`)
       if (url.pathname === '/~api/users/me') return jsonResponse({ name: 'bot' })
-      if (url.pathname === '/~api/tod/get-pull-request-comments') return jsonResponse([])
+      if (url.pathname === '/~api/tod/get-pull-request-comments') return jsonResponse(comments)
       if (url.pathname === '/~api/tod/get-pull-request-code-comments') return jsonResponse([])
       if (url.pathname === '/~api/tod/add-pull-request-comment') {
+        comments.push({
+          id: 12,
+          user: 'bot',
+          date: '2027-01-01T00:00:00Z',
+          content: String(request.body),
+        })
         return jsonResponse({ id: 12, link: 'https://dev.example.test/c/12' })
       }
       return jsonResponse({}, 404)
@@ -1383,6 +1616,7 @@ describe('OneDev HTTP backend writes', () => {
       marker: markerFor('answer:pr'),
     })
     expect(ref.id).toBe('12')
+    expect(comments[0]?.content).toBe(`answer\n\n${markerFor('answer:pr')}`)
     expect(calls).toContain('POST /~api/tod/add-pull-request-comment')
   })
 
@@ -1738,13 +1972,15 @@ describe('OneDev HTTP backend writes', () => {
         const fileName = decodeURIComponent(url.pathname.split('/').pop() ?? '')
         const entry = files.get(fileName)
         if (entry === undefined) return jsonResponse({}, 404)
-        return response(200, overrideBytes ?? entry.bytes, {
-          'content-type': overrideType ?? entry.type,
-        })
+        return response(
+          200,
+          overrideBytes ?? entry.bytes,
+          overrideType === 'missing' ? {} : { 'content-type': overrideType ?? entry.type },
+        )
       }
       return jsonResponse({}, 404)
     }
-    const { adapter, backend } = concrete(transport)
+    const { adapter, backend } = concrete(transport, { artifacts: true, htmlArtifacts: true })
     expect(adapter.capabilities.artifacts).toBe(true)
     expect(adapter.capabilities.htmlArtifacts).toBe(true)
     const bytes = Uint8Array.from([60, 104, 116, 109, 108, 62])
@@ -1819,6 +2055,17 @@ describe('OneDev HTTP backend writes', () => {
         marker3,
       ),
     ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
+    overrideType = 'missing'
+    await expect(
+      adapter.publishArtifact(
+        binding,
+        { target: 'issue', number: 5 },
+        'report.html',
+        'text/html',
+        Uint8Array.from([5, 6]),
+        markerFor('artifact:no-content-type'),
+      ),
+    ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
     overrideType = undefined
     overrideBytes = Uint8Array.from([9, 9])
     const marker4 = markerFor('artifact:4')
@@ -1833,7 +2080,7 @@ describe('OneDev HTTP backend writes', () => {
       ),
     ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
 
-    const noHtml = concrete(transport, { htmlArtifacts: false })
+    const noHtml = concrete(transport, { artifacts: true, htmlArtifacts: false })
     expect(noHtml.adapter.capabilities.artifacts).toBe(true)
     expect(noHtml.adapter.capabilities.htmlArtifacts).toBe(false)
     const uploadsBefore = uploads
@@ -1853,20 +2100,23 @@ describe('OneDev HTTP backend writes', () => {
     expect(noArtifacts.adapter.capabilities.artifacts).toBe(false)
     expect(noArtifacts.adapter.capabilities.htmlArtifacts).toBe(false)
 
-    const renamed = concrete(async (request) => {
-      const url = new URL(request.url)
-      if (url.pathname === '/~api/tod/get-project') {
-        return jsonResponse({ id: 42, path: 'PROJ/repo' })
-      }
-      if (url.pathname === '/~api/issues') {
-        return jsonResponse([{ id: 77, number: 5, uuid: 'issue-uuid', projectId: 42 }])
-      }
-      if (url.pathname.startsWith('/~downloads/')) return jsonResponse({}, 404)
-      if (url.pathname.startsWith('/~api/issues/77/attachments/')) {
-        return jsonResponse('/~downloads/projects/42/attachments/issue-uuid/other.html')
-      }
-      return jsonResponse({}, 404)
-    })
+    const renamed = concrete(
+      async (request) => {
+        const url = new URL(request.url)
+        if (url.pathname === '/~api/tod/get-project') {
+          return jsonResponse({ id: 42, path: 'PROJ/repo' })
+        }
+        if (url.pathname === '/~api/issues') {
+          return jsonResponse([{ id: 77, number: 5, uuid: 'issue-uuid', projectId: 42 }])
+        }
+        if (url.pathname.startsWith('/~downloads/')) return jsonResponse({}, 404)
+        if (url.pathname.startsWith('/~api/issues/77/attachments/')) {
+          return jsonResponse('/~downloads/projects/42/attachments/issue-uuid/other.html')
+        }
+        return jsonResponse({}, 404)
+      },
+      { artifacts: true, htmlArtifacts: true },
+    )
     await expect(
       renamed.adapter.publishArtifact(
         binding,
@@ -1880,5 +2130,68 @@ describe('OneDev HTTP backend writes', () => {
       code: 'invalid-response',
       message: 'onedev: uploaded artifact name did not match',
     })
+  })
+
+  it('rejects uploaded artifact URLs for another project or target in the same project', async () => {
+    const scenarios: Array<{
+      target: 'issue' | 'pr'
+      url: (fileName: string) => string
+    }> = [
+      {
+        target: 'issue',
+        url: (fileName) => `/~downloads/projects/42/attachments/other-issue-uuid/${fileName}`,
+      },
+      {
+        target: 'pr',
+        url: (fileName) => `/~downloads/projects/42/attachments/other-pr-uuid/${fileName}`,
+      },
+      {
+        target: 'issue',
+        url: (fileName) => `/~downloads/projects/43/attachments/issue-uuid/${fileName}`,
+      },
+      {
+        target: 'issue',
+        url: (fileName) => `/~downloads/projects/42/attachments/issue-uuid/extra/${fileName}`,
+      },
+    ]
+    for (const scenario of scenarios) {
+      const transport: HttpTransport = async (request) => {
+        const url = new URL(request.url)
+        if (url.pathname === '/~api/tod/get-project') {
+          return jsonResponse({ id: 42, path: 'PROJ/repo' })
+        }
+        if (url.pathname === '/~api/issues') {
+          return jsonResponse([{ id: 77, number: 5, uuid: 'issue-uuid', projectId: 42 }])
+        }
+        if (url.pathname === '/~api/pulls') {
+          return jsonResponse([
+            { id: 88, number: 3, uuid: 'pr-uuid', targetProjectId: 42, sourceProjectId: 42 },
+          ])
+        }
+        if (
+          url.pathname.startsWith('/~api/issues/77/attachments/') ||
+          url.pathname.startsWith('/~api/pulls/88/attachments/')
+        ) {
+          const fileName = decodeURIComponent(url.pathname.split('/').pop() ?? '')
+          return jsonResponse(scenario.url(fileName))
+        }
+        return jsonResponse({}, 404)
+      }
+      const { adapter } = concrete(transport, { artifacts: true, htmlArtifacts: true })
+      const target =
+        scenario.target === 'issue'
+          ? ({ target: 'issue', number: 5 } as const)
+          : ({ target: 'pr', number: 3 } as const)
+      await expect(
+        adapter.publishArtifact(
+          binding,
+          target,
+          'report.html',
+          'text/html',
+          Uint8Array.from([1]),
+          markerFor('artifact:path'),
+        ),
+      ).rejects.toMatchObject({ code: 'invalid-response', definite: true })
+    }
   })
 })

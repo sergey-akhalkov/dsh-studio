@@ -55,10 +55,13 @@ export class HostSessionDriver implements SessionDriver {
     const actual =
       typeof created === 'string'
         ? created
-        : typeof created === 'object' && created !== null && typeof (created as { sessionId?: unknown }).sessionId === 'string'
+        : typeof created === 'object' &&
+            created !== null &&
+            typeof (created as { sessionId?: unknown }).sessionId === 'string'
           ? (created as { sessionId: string }).sessionId
           : undefined
-    if (actual !== input.sessionId) throw new Error('session controller did not adopt the reserved session id')
+    if (actual !== input.sessionId)
+      throw new Error('session controller did not adopt the reserved session id')
     return { sessionId: actual }
   }
 
@@ -76,7 +79,8 @@ export class HostSessionDriver implements SessionDriver {
   }
 
   async prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult> {
-    if (this.#controller?.prompt === undefined) return { outcome: 'refused', code: 'session-service-unavailable' }
+    if (this.#controller?.prompt === undefined)
+      return { outcome: 'refused', code: 'session-service-unavailable' }
     const before = await this.events(sessionId)
     const cursor = before.reduce((max, event) => Math.max(max, event.seq), 0)
     try {

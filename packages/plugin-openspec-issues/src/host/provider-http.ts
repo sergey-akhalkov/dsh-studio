@@ -46,12 +46,16 @@ export function fetchTransport(options: FetchTransportOptions = {}): HttpTranspo
     }
     try {
       const binary = request.body instanceof Uint8Array || request.body instanceof ArrayBuffer
+      const requestBody =
+        request.body === undefined
+          ? undefined
+          : binary || typeof request.body === 'string'
+            ? (request.body as BodyInit)
+            : JSON.stringify(request.body)
       const response = await doFetch(request.url, {
         method: request.method,
         headers: request.headers,
-        ...(request.body === undefined
-          ? {}
-          : { body: binary ? (request.body as BodyInit) : JSON.stringify(request.body) }),
+        ...(requestBody === undefined ? {} : { body: requestBody }),
         signal: controller.signal,
       })
       if (request.responseType === 'bytes') {

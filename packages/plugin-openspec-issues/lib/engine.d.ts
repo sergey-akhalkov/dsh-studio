@@ -13,6 +13,8 @@ export interface EngineOptions {
     readonly sessions: SessionDriver;
     readonly coordinatorId?: string;
     readonly now?: () => string;
+    readonly assertCurrent?: () => void;
+    readonly assertOwnerCurrent?: () => void;
 }
 export declare function itemKey(binding: BindingConfig, issueNumber: number): string;
 export declare function sessionIdFor(coordinatorId: string, workItemId: string): string;

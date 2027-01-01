@@ -4,6 +4,7 @@ const API_VERSION = '2022-11-28';
 const PER_PAGE = 100;
 const MAX_PAGES = 100;
 const MAX_ETAG_ENTRIES = 128;
+const DEFAULT_OVERLAP_MS = 5 * 60 * 1000;
 const REVIEW_THREADS_QUERY = `query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -28,6 +29,14 @@ function safeError(code, message, definite, status) {
 }
 function sameLogin(login, expected) {
     return login !== undefined && login.toLowerCase() === expected.toLowerCase();
+}
+function subtractOverlap(since, overlapMs) {
+    if (overlapMs === 0)
+        return since;
+    const timestamp = Date.parse(since);
+    if (!Number.isFinite(timestamp))
+        return since;
+    return new Date(timestamp - overlapMs).toISOString();
 }
 function matchesIssueUrl(binding, issueUrl, number) {
     if (issueUrl === undefined)
@@ -83,6 +92,7 @@ export class GitHubAdapter {
     #baseUrl;
     #now;
     #maxPages;
+    #overlapMs;
     #etagCache = new Map();
     constructor(options) {
         this.#transport = options.transport;
@@ -90,6 +100,7 @@ export class GitHubAdapter {
         this.#baseUrl = (options.baseUrl ?? 'https://api.github.com').replace(/\/$/u, '');
         this.#now = options.now ?? Date.now;
         this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? MAX_PAGES));
+        this.#overlapMs = Math.max(0, options.overlapMs ?? DEFAULT_OVERLAP_MS);
     }
     async #request(method, path, body) {
         let token;
@@ -301,9 +312,10 @@ export class GitHubAdapter {
     }
     async listCandidateIssues(binding, since) {
         const intent = new Set(Object.values(INTENT_LABELS));
+        const querySince = since === undefined ? undefined : subtractOverlap(since, this.#overlapMs);
         const raw = await this.#pages(`/repos/${binding.scope}/issues`, {
             state: 'open',
-            ...(since === undefined ? {} : { since }),
+            ...(querySince === undefined ? {} : { since: querySince }),
         });
         const issues = raw
             .filter((issue) => issue.pull_request === undefined)

@@ -81,8 +81,15 @@ export function apply(ctx, rawConfig = {}) {
         bindings: config.bindings,
         sessions,
         coordinatorId: config.coordinatorId ?? 'openspec-issues',
+        assertOwnerCurrent: () => lease.assertCurrent(),
     });
-    const reconciler = new Reconciler({ config, adapters, engine, store });
+    const reconciler = new Reconciler({
+        config,
+        adapters,
+        engine,
+        store,
+        assertOwnerCurrent: () => lease.assertCurrent(),
+    });
     const dispose = [];
     const tools = get('tools');
     if (tools !== undefined) {
@@ -92,7 +99,10 @@ export function apply(ctx, rawConfig = {}) {
             parameters: {
                 type: 'object',
                 properties: {
-                    op: { type: 'string', enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park'] },
+                    op: {
+                        type: 'string',
+                        enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park', 'artifact'],
+                    },
                     body: { type: 'string' },
                     title: { type: 'string' },
                     question: { type: 'string' },
@@ -100,6 +110,9 @@ export function apply(ctx, rawConfig = {}) {
                     targetType: { type: 'string', enum: ['issue', 'pr'] },
                     number: { type: 'number' },
                     reason: { type: 'string' },
+                    name: { type: 'string' },
+                    mediaType: { type: 'string' },
+                    contentBase64: { type: 'string' },
                 },
                 required: ['op'],
                 additionalProperties: false,
@@ -139,7 +152,10 @@ export function apply(ctx, rawConfig = {}) {
                         await engine.rebind(first, second);
                         return { kind: 'success', text: 'work item rebound to the existing session' };
                     }
-                    return { kind: 'success', text: 'usage: /openspec-issues status | reconcile [binding] | retry <item> | rebind <item> <session>' };
+                    return {
+                        kind: 'success',
+                        text: 'usage: /openspec-issues status | reconcile [binding] | retry <item> | rebind <item> <session>',
+                    };
                 }
                 catch (error) {
                     return {

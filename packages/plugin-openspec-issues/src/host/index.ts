@@ -1,17 +1,17 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { ProviderKind } from './config.js'
 import { resolveConfig } from './config.js'
 import { OpenspecIssuesEngine } from './engine.js'
 import { HostSessionDriver } from './host-sessions.js'
 import { acquireOwner } from './ownership.js'
+import type { ProviderAdapter } from './provider-contract.js'
 import { GitHubAdapter } from './provider-github.js'
 import { fetchTransport } from './provider-http.js'
 import { OneDevAdapter, OneDevHttpBackend } from './provider-onedev.js'
-import type { ProviderAdapter } from './provider-contract.js'
 import { Reconciler } from './reconciler.js'
 import { StateStore } from './store.js'
-import type { ProviderKind } from './config.js'
 
 export { Config } from './config.js'
 
@@ -42,7 +42,7 @@ function log(message: string): void {
 }
 
 export function apply(ctx: Context, rawConfig: unknown = {}): void {
-  let config
+  let config: ReturnType<typeof resolveConfig>
   try {
     config = resolveConfig(rawConfig)
   } catch (error) {
@@ -51,8 +51,9 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
   }
   if (config.bindings.length === 0) return
 
-  const root = config.stateDir ?? join(homedir(), '.dsh', 'openspec-issues', config.coordinatorId ?? 'default')
-  let lease
+  const root =
+    config.stateDir ?? join(homedir(), '.dsh', 'openspec-issues', config.coordinatorId ?? 'default')
+  let lease: ReturnType<typeof acquireOwner>
   try {
     lease = acquireOwner(root, { ownerId: config.coordinatorId ?? 'openspec-issues' })
   } catch (error) {
@@ -106,8 +107,15 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
     bindings: config.bindings,
     sessions,
     coordinatorId: config.coordinatorId ?? 'openspec-issues',
+    assertOwnerCurrent: () => lease.assertCurrent(),
   })
-  const reconciler = new Reconciler({ config, adapters, engine, store })
+  const reconciler = new Reconciler({
+    config,
+    adapters,
+    engine,
+    store,
+    assertOwnerCurrent: () => lease.assertCurrent(),
+  })
   const dispose: Array<() => void> = []
 
   const tools = get('tools') as ToolRegistryLike | undefined
@@ -120,7 +128,10 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
         parameters: {
           type: 'object',
           properties: {
-            op: { type: 'string', enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park'] },
+            op: {
+              type: 'string',
+              enum: ['summary', 'answer', 'ask', 'ensurePr', 'reportPublished', 'park', 'artifact'],
+            },
             body: { type: 'string' },
             title: { type: 'string' },
             question: { type: 'string' },
@@ -128,6 +139,9 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
             targetType: { type: 'string', enum: ['issue', 'pr'] },
             number: { type: 'number' },
             reason: { type: 'string' },
+            name: { type: 'string' },
+            mediaType: { type: 'string' },
+            contentBase64: { type: 'string' },
           },
           required: ['op'],
           additionalProperties: false,
@@ -169,7 +183,10 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
               await engine.rebind(first, second)
               return { kind: 'success', text: 'work item rebound to the existing session' }
             }
-            return { kind: 'success', text: 'usage: /openspec-issues status | reconcile [binding] | retry <item> | rebind <item> <session>' }
+            return {
+              kind: 'success',
+              text: 'usage: /openspec-issues status | reconcile [binding] | retry <item> | rebind <item> <session>',
+            }
           } catch (error) {
             return {
               kind: 'success',
@@ -181,20 +198,28 @@ export function apply(ctx: Context, rawConfig: unknown = {}): void {
     )
   }
 
-  const on = (ctx as unknown as {
-    on?: (event: string, listener: (session: { id?: string }, event: unknown) => void) => () => void
-  }).on
+  const on = (
+    ctx as unknown as {
+      on?: (
+        event: string,
+        listener: (session: { id?: string }, event: unknown) => void,
+      ) => () => void
+    }
+  ).on
   const off = on?.call(ctx, 'session/event', (session) => {
     if (typeof session.id === 'string') void engine.syncSession(session.id)
   })
   if (off !== undefined) dispose.push(off)
 
-  ;(ctx as unknown as { provide?: (service: string, value: unknown) => void }).provide?.('openspecIssues', {
-    status: () => engine.status(),
-    reconcile: (bindingId?: string) => reconciler.trigger(bindingId),
-    retry: (key: string) => engine.retry(key),
-    rebind: (key: string, sessionId: string) => engine.rebind(key, sessionId),
-  })
+  ;(ctx as unknown as { provide?: (service: string, value: unknown) => void }).provide?.(
+    'openspecIssues',
+    {
+      status: () => engine.status(),
+      reconcile: (bindingId?: string) => reconciler.trigger(bindingId),
+      retry: (key: string) => engine.retry(key),
+      rebind: (key: string, sessionId: string) => engine.rebind(key, sessionId),
+    },
+  )
 
   ctx.effect(() => {
     reconciler.start()

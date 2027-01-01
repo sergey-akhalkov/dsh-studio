@@ -48,7 +48,6 @@ export interface OneDevPullRequest {
  */
 export interface OneDevBackend {
     readonly capabilities: ProviderCapabilities;
-    supportsHtmlArtifact?(): boolean;
     getActor(): Promise<{
         readonly id: string;
         readonly name: string;
@@ -115,7 +114,6 @@ export declare class OneDevHttpBackend implements OneDevBackend {
     #private;
     readonly capabilities: ProviderCapabilities;
     constructor(options: OneDevBackendOptions);
-    supportsHtmlArtifact(): boolean;
     getActor(): Promise<{
         readonly id: string;
         readonly name: string;

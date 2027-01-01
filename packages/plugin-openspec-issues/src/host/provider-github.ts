@@ -30,6 +30,7 @@ export interface GitHubAdapterOptions {
   readonly baseUrl?: string
   readonly now?: () => number
   readonly maxPages?: number
+  readonly overlapMs?: number
 }
 
 interface GitHubIssue {
@@ -117,6 +118,7 @@ const API_VERSION = '2022-11-28'
 const PER_PAGE = 100
 const MAX_PAGES = 100
 const MAX_ETAG_ENTRIES = 128
+const DEFAULT_OVERLAP_MS = 5 * 60 * 1000
 const REVIEW_THREADS_QUERY = `query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -149,6 +151,13 @@ function safeError(
 
 function sameLogin(login: string | undefined, expected: string): boolean {
   return login !== undefined && login.toLowerCase() === expected.toLowerCase()
+}
+
+function subtractOverlap(since: string, overlapMs: number): string {
+  if (overlapMs === 0) return since
+  const timestamp = Date.parse(since)
+  if (!Number.isFinite(timestamp)) return since
+  return new Date(timestamp - overlapMs).toISOString()
 }
 
 function matchesIssueUrl(
@@ -207,6 +216,7 @@ export class GitHubAdapter implements ProviderAdapter {
   readonly #baseUrl: string
   readonly #now: () => number
   readonly #maxPages: number
+  readonly #overlapMs: number
   readonly #etagCache = new Map<string, { etag: string; response: HttpResponse }>()
 
   constructor(options: GitHubAdapterOptions) {
@@ -215,6 +225,7 @@ export class GitHubAdapter implements ProviderAdapter {
     this.#baseUrl = (options.baseUrl ?? 'https://api.github.com').replace(/\/$/u, '')
     this.#now = options.now ?? Date.now
     this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? MAX_PAGES))
+    this.#overlapMs = Math.max(0, options.overlapMs ?? DEFAULT_OVERLAP_MS)
   }
 
   async #request(method: string, path: string, body?: unknown): Promise<HttpResponse> {
@@ -449,9 +460,10 @@ export class GitHubAdapter implements ProviderAdapter {
 
   async listCandidateIssues(binding: BindingConfig, since?: string): Promise<ProviderScan> {
     const intent = new Set(Object.values(INTENT_LABELS))
+    const querySince = since === undefined ? undefined : subtractOverlap(since, this.#overlapMs)
     const raw = await this.#pages<GitHubIssue>(`/repos/${binding.scope}/issues`, {
       state: 'open',
-      ...(since === undefined ? {} : { since }),
+      ...(querySince === undefined ? {} : { since: querySince }),
     })
     const issues = raw
       .filter((issue) => issue.pull_request === undefined)

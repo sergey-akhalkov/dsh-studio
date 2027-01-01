@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BindingConfig, ProviderKind } from './config.js'
-import { beginOutbox, finishOutbox } from './outbox.js'
+import {
+  finishOutbox,
+  isSupersededOutbox,
+  isUnresolvedOutbox,
+  labelFromOutboxId,
+  outboxTarget,
+  prFromOutboxId,
+  SUPERSEDED_REASON,
+} from './outbox.js'
 import { phasePrompt, summaryBody } from './phases.js'
 import {
   type IssueObservation,
@@ -10,6 +18,7 @@ import {
   type ProviderAdapter,
   ProviderError,
   type PullObservation,
+  type RemoteRef,
 } from './provider-contract.js'
 import { promptCompletion, type SessionDriver, type SessionEvent } from './sessions.js'
 import type { OutboxRecord, PhasePr, StateStore, WorkItemRecord } from './store.js'
@@ -39,6 +48,8 @@ export interface EngineOptions {
   readonly sessions: SessionDriver
   readonly coordinatorId?: string
   readonly now?: () => string
+  readonly assertCurrent?: () => void
+  readonly assertOwnerCurrent?: () => void
 }
 
 export function itemKey(binding: BindingConfig, issueNumber: number): string {
@@ -63,12 +74,67 @@ function statusLabel(phase: Phase): string {
   return REVIEW_LABEL[phase]
 }
 
+const AUTO_RECONCILE_LIMIT = 3
+
+function digestText(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+function digestBytes(name: string, mediaType: string, bytes: Uint8Array): string {
+  const hash = createHash('sha256')
+  hash.update(name).update('\0').update(mediaType).update('\0').update(bytes)
+  return hash.digest('hex')
+}
+
+function sanitizeError(error: unknown): string {
+  if (error instanceof ProviderError) return `${error.code}: ${error.message}`.slice(0, 200)
+  return (error instanceof Error ? error.message : 'provider write failed').slice(0, 200)
+}
+
+function isPublicationAttention(reason: string | undefined): boolean {
+  if (reason === undefined) return false
+  return (
+    reason.startsWith('provider write outcome is unknown') ||
+    reason.startsWith('provider write was refused') ||
+    reason.startsWith('publication outcome is unknown') ||
+    reason.startsWith('publication outcome is unresolved')
+  )
+}
+
+function commentRef(record: OutboxRecord): RemoteRef {
+  return {
+    id: record.remoteId ?? '',
+    ...(record.url === undefined ? {} : { url: record.url }),
+  }
+}
+
+function prValue(
+  item: WorkItemRecord,
+  phase: Phase,
+  iteration: number,
+): NormalizedPullRequest | undefined {
+  const pr = item.prs.find((entry) => entry.phase === phase && entry.iteration === iteration)
+  if (pr === undefined) return undefined
+  return {
+    number: pr.number,
+    url: pr.url,
+    title: '',
+    state: pr.state,
+    headBranch: pr.headBranch,
+    baseBranch: pr.targetBranch,
+    ...(pr.mergeCommit === undefined ? {} : { mergeCommit: pr.mergeCommit }),
+    labels: [],
+    body: '',
+  }
+}
+
 export class OpenspecIssuesEngine {
   readonly #store: StateStore
   readonly #adapters: ReadonlyMap<ProviderKind, ProviderAdapter>
   readonly #sessions: SessionDriver
   readonly #coordinatorId: string
   readonly #now: () => string
+  readonly #assertCurrent: (() => void) | undefined
   readonly #actorCache = new Map<ProviderKind, Promise<string>>()
   readonly #bindings: ReadonlyMap<string, BindingConfig>
 
@@ -79,6 +145,11 @@ export class OpenspecIssuesEngine {
     this.#sessions = options.sessions
     this.#coordinatorId = options.coordinatorId ?? 'openspec-issues'
     this.#now = options.now ?? (() => new Date().toISOString())
+    this.#assertCurrent = options.assertCurrent ?? options.assertOwnerCurrent
+  }
+
+  #checkOwner(): void {
+    this.#assertCurrent?.()
   }
 
   #adapter(binding: BindingConfig): ProviderAdapter {
@@ -139,6 +210,7 @@ export class OpenspecIssuesEngine {
   }
 
   #commit(key: string, mutate: (item: WorkItemRecord) => void): WorkItemRecord {
+    this.#checkOwner()
     return this.#store.update((state) => {
       const item = state.items[key]
       if (item === undefined) throw new OrchestratorError('item-missing', 'work item is missing')
@@ -147,68 +219,199 @@ export class OpenspecIssuesEngine {
     })
   }
 
-  async #op<T>(
+  #notePublicationIssue(item: WorkItemRecord, message: string): void {
+    if (item.state === 'attention') {
+      if (item.attentionReason === undefined) item.attentionReason = message
+      return
+    }
+    item.attentionReason = `${message} (state: ${item.state})`
+  }
+
+  #clearPublicationAttention(item: WorkItemRecord): void {
+    const reason = item.attentionReason
+    if (!isPublicationAttention(reason)) return
+    if (item.outbox.some(isUnresolvedOutbox)) return
+    const match = /\(state: ([a-z-]+)\)$/u.exec(reason as string)
+    if (match !== null) {
+      const state = match[1]
+      if (
+        state === 'idle' ||
+        state === 'working' ||
+        state === 'waiting-owner' ||
+        state === 'review' ||
+        state === 'done' ||
+        state === 'attention'
+      ) {
+        item.state = state
+      }
+    }
+    item.attentionReason = undefined
+  }
+
+  async #attemptOutbox<T>(
     key: string,
     record: OutboxRecord,
-    run: () => Promise<T>,
-    adopt: (item: WorkItemRecord) => { remoteId?: string; url?: string } = () => ({}),
+    run: (existing: OutboxRecord | undefined) => Promise<T>,
+    adopt: (item: WorkItemRecord, result: T) => { remoteId?: string; url?: string },
+    options: {
+      readonly guard?: () => void
+      readonly whenDone?: (existing: OutboxRecord) => { readonly value: T } | undefined
+    } = {},
   ): Promise<T> {
+    options.guard?.()
+    this.#checkOwner()
+    const initial = this.#item(key)
+    if (initial === undefined) throw new OrchestratorError('item-missing', 'work item is missing')
+    const found = initial.outbox.find((entry) => entry.id === record.id)
+    if (found?.state === 'done') {
+      const done = options.whenDone?.(structuredClone(found))
+      if (done !== undefined) return done.value
+    }
+    options.guard?.()
+    this.#checkOwner()
+    let existing: OutboxRecord | undefined
     this.#commit(key, (item) => {
-      beginOutbox(item, record)
+      const current = item.outbox.find((entry) => entry.id === record.id)
+      if (current === undefined) {
+        item.outbox.push({ ...record, state: 'pending' })
+        existing = undefined
+        return
+      }
+      current.marker = record.marker
+      if (record.generation !== undefined) current.generation = record.generation
+      if (record.phase !== undefined) current.phase = record.phase
+      if (record.target !== undefined) current.target = record.target
+      if (record.payloadDigest !== undefined) current.payloadDigest = record.payloadDigest
+      if (current.state === 'done') current.state = 'pending'
+      existing = structuredClone(current)
     })
+    let result: T
     try {
-      const result = await run()
-      const remote = adopt(this.#item(key) as WorkItemRecord)
-      this.#commit(key, (item) => {
-        finishOutbox(item, record.id, {
-          state: 'done',
-          ...(remote.remoteId === undefined ? {} : { remoteId: remote.remoteId }),
-          ...(remote.url === undefined ? {} : { url: remote.url }),
-        })
-        item.attentionReason = item.attentionReason === undefined ? undefined : item.attentionReason
-      })
-      return result
+      options.guard?.()
+      this.#checkOwner()
+      result = await run(existing)
     } catch (error) {
+      if (error instanceof OrchestratorError) throw error
       const unknown = error instanceof ProviderError && !error.definite
-      this.#commit(key, (item) => {
-        finishOutbox(item, record.id, {
-          state: unknown ? 'unknown' : 'parked',
-          reason: unknown ? 'unknown provider outcome' : 'provider refused the operation',
+      const state = unknown ? 'unknown' : 'parked'
+      const reason = unknown ? 'unknown provider outcome' : sanitizeError(error)
+      try {
+        this.#checkOwner()
+        this.#commit(key, (item) => {
+          const current = item.outbox.find((entry) => entry.id === record.id)
+          if (current === undefined) return
+          finishOutbox(item, record.id, { state, reason })
+          this.#notePublicationIssue(
+            item,
+            unknown
+              ? 'provider write outcome is unknown; retry reconciles'
+              : 'provider write was refused; retry may reattempt',
+          )
         })
-      })
+      } catch {
+        // A superseded owner cannot commit; the durable pending intent is reconciled later.
+      }
       throw error
     }
+    options.guard?.()
+    this.#checkOwner()
+    this.#commit(key, (item) => {
+      const remote = adopt(item, result)
+      finishOutbox(item, record.id, {
+        state: 'done',
+        reason: undefined,
+        ...(remote.remoteId === undefined ? {} : { remoteId: remote.remoteId }),
+        ...(remote.url === undefined ? {} : { url: remote.url }),
+      })
+      this.#clearPublicationAttention(item)
+    })
+    return result
+  }
+
+  async #writeComment(
+    binding: BindingConfig,
+    key: string,
+    input: {
+      readonly id: string
+      readonly kind: 'comment' | 'question'
+      readonly target: { readonly target: 'issue' | 'pr'; readonly number: number }
+      readonly body: string
+      readonly marker: string
+      readonly generation: number
+      readonly phase?: Phase
+      readonly guard?: () => void
+    },
+  ): Promise<RemoteRef> {
+    const adapter = this.#adapter(binding)
+    const digest = digestText(
+      `${input.target.target}:${String(input.target.number)}\0${input.body}`,
+    )
+    const record: OutboxRecord = {
+      id: input.id,
+      kind: input.kind,
+      state: 'pending',
+      marker: input.marker,
+      target: `${input.target.target}:${String(input.target.number)}`,
+      generation: input.generation,
+      ...(input.phase === undefined ? {} : { phase: input.phase }),
+      payloadDigest: digest,
+    }
+    return await this.#attemptOutbox<RemoteRef>(
+      key,
+      record,
+      async (existing) => {
+        return await adapter.upsertComment(binding, {
+          target: input.target.target,
+          number: input.target.number,
+          body: input.body,
+          marker: input.marker,
+          ...(existing?.remoteId === undefined ? {} : { existingId: existing.remoteId }),
+        })
+      },
+      (_item, ref) => ({
+        remoteId: ref.id,
+        ...(ref.url === undefined ? {} : { url: ref.url }),
+      }),
+      {
+        ...(input.guard === undefined ? {} : { guard: input.guard }),
+        whenDone: (existing) =>
+          existing.payloadDigest === digest ? { value: commentRef(existing) } : undefined,
+      },
+    )
   }
 
   async #ensureSummary(
     binding: BindingConfig,
     key: string,
     observation?: IssueObservation,
+    bodyOverride?: string,
+    guard?: () => void,
   ): Promise<void> {
     const item = this.#item(key)
     if (item === undefined) return
-    const adapter = this.#adapter(binding)
-    const marker = markerFor(`item:${item.workItemId}`)
-    const record: OutboxRecord = {
-      id: `summary:${item.workItemId}:${String(item.generation)}`,
+    const recordId = `summary:${item.workItemId}`
+    const existing = item.outbox.find((entry) => entry.id === recordId)
+    if (bodyOverride === undefined && existing?.state === 'done') return
+    const body = bodyOverride ?? summaryBody(item, observation?.issue.title ?? '')
+    await this.#writeComment(binding, key, {
+      id: recordId,
       kind: 'comment',
-      state: 'pending',
-      marker,
-    }
-    await this.#op(key, record, async () => {
-      await adapter.upsertComment(binding, {
-        target: 'issue',
-        number: item.issueNumber,
-        body: summaryBody(item, observation?.issue.title ?? ''),
-        marker,
-      })
+      target: { target: 'issue', number: item.issueNumber },
+      body,
+      marker: markerFor(`item:${item.workItemId}`),
+      generation: item.generation,
+      ...(item.phase === undefined ? {} : { phase: item.phase }),
+      ...(guard === undefined ? {} : { guard }),
     })
   }
 
   async #ensureSession(binding: BindingConfig, key: string): Promise<WorkItemRecord> {
     const item = this.#item(key) as WorkItemRecord
+    this.#checkOwner()
     if (item.sessionConfirmed === true) {
-      if (!(await this.#sessions.exists(item.sessionId))) {
+      const exists = await this.#sessions.exists(item.sessionId)
+      this.#checkOwner()
+      if (!exists) {
         this.#commit(key, (current) => {
           current.state = 'attention'
           current.attentionReason = 'bound lead session is missing; explicit rebind is required'
@@ -219,25 +422,40 @@ export class OpenspecIssuesEngine {
       return item
     }
     await this.#ensureSummary(binding, key)
+    this.#checkOwner()
     try {
-      await this.#sessions.ensure({
+      const ensured = await this.#sessions.ensure({
         workspaceId: item.workspaceId,
         sessionId: item.sessionId,
         agentPreset: item.agentPreset,
       })
+      this.#checkOwner()
+      if (ensured.sessionId !== item.sessionId) throw new Error('session id mismatch')
     } catch (error) {
       if (error instanceof ProviderError && !error.definite) throw error
-      throw new OrchestratorError(
-        'session-unavailable',
-        'lead session could not be created or adopted',
-      )
+      let exists = false
+      try {
+        exists = await this.#sessions.exists(item.sessionId)
+      } catch {
+        exists = false
+      }
+      this.#checkOwner()
+      if (!exists) {
+        this.#commit(key, (current) => {
+          current.state = 'attention'
+          current.attentionReason = 'lead session could not be created or adopted'
+        })
+        await this.#attention(binding, key)
+        return this.#item(key) as WorkItemRecord
+      }
     }
+    this.#checkOwner()
     return this.#commit(key, (current) => {
       current.sessionConfirmed = true
     })
   }
 
-  async #attention(binding: BindingConfig, key: string): Promise<void> {
+  async #attention(binding: BindingConfig, key: string, guard?: () => void): Promise<void> {
     const item = this.#item(key)
     if (item === undefined) return
     await this.#label(
@@ -246,6 +464,7 @@ export class OpenspecIssuesEngine {
       { target: 'issue', number: item.issueNumber },
       ATTENTION_LABEL,
       true,
+      guard,
     )
   }
 
@@ -264,6 +483,7 @@ export class OpenspecIssuesEngine {
     target: { target: 'issue' | 'pr'; number: number },
     label: string,
     present: boolean,
+    guard?: () => void,
   ): Promise<void> {
     const adapter = this.#adapter(binding)
     const item = this.#item(key)
@@ -277,10 +497,21 @@ export class OpenspecIssuesEngine {
       state: 'pending',
       marker: markerFor(id),
       target: `${target.target}:${String(target.number)}`,
+      generation: item.generation,
+      ...(item.phase === undefined ? {} : { phase: item.phase }),
     }
-    await this.#op(key, record, async () => {
-      await adapter.setLabel(binding, target, label, present)
-    })
+    await this.#attemptOutbox<void>(
+      key,
+      record,
+      async () => {
+        await adapter.setLabel(binding, target, label, present)
+      },
+      () => ({}),
+      {
+        ...(guard === undefined ? {} : { guard }),
+        whenDone: () => ({ value: undefined }),
+      },
+    )
   }
 
   async #syncStartLabels(binding: BindingConfig, key: string): Promise<void> {
@@ -327,6 +558,41 @@ export class OpenspecIssuesEngine {
     )
   }
 
+  async #deliver(binding: BindingConfig, key: string, jobId: string): Promise<void> {
+    this.#checkOwner()
+    const item = this.#item(key)
+    if (item === undefined || item.job?.id !== jobId) return
+    const job = item.job
+    if (job.prompt === undefined) return
+    const result = await this.#sessions.prompt(item.sessionId, job.requestId, job.prompt)
+    this.#checkOwner()
+    if (this.#item(key)?.job?.id !== jobId) return
+    if (result.outcome === 'accepted') {
+      this.#commit(key, (current) => {
+        if (current.job?.id !== jobId) return
+        current.job.state = 'queued'
+        current.job.cursor = result.cursor ?? 0
+        current.job.prompt = undefined
+      })
+      return
+    }
+    if (result.outcome === 'unknown') {
+      this.#commit(key, (current) => {
+        if (current.job?.id === jobId) current.job.state = 'unknown'
+        current.state = 'attention'
+        current.attentionReason = 'prompt delivery outcome is unknown; reconcile before retry'
+      })
+      await this.#attention(binding, key)
+      return
+    }
+    this.#commit(key, (current) => {
+      if (current.job?.id === jobId) current.job.state = 'cancelled'
+      current.state = 'attention'
+      current.attentionReason = 'lead session refused the job prompt'
+    })
+    await this.#attention(binding, key)
+  }
+
   async #dispatch(binding: BindingConfig, key: string): Promise<void> {
     const initial = this.#item(key)
     if (
@@ -341,14 +607,22 @@ export class OpenspecIssuesEngine {
     }
     const session = await this.#ensureSession(binding, key)
     if (session.state === 'attention' || session.sessionConfirmed !== true) return
-    const current = this.#item(key) as WorkItemRecord
-    if (current.pending === undefined || current.phase === undefined || current.job !== undefined)
+    this.#checkOwner()
+    const current = this.#item(key)
+    if (
+      current === undefined ||
+      current.pending === undefined ||
+      current.phase === undefined ||
+      current.job !== undefined ||
+      current.pendingQuestion !== undefined ||
+      current.state === 'attention'
+    ) {
       return
+    }
     const pending = current.pending
-    const adapter = this.#adapter(binding)
     if (pending.phase !== current.phase || pending.generation !== current.generation) {
       this.#commit(key, (item) => {
-        item.pending = undefined
+        if (item.pending?.key === pending.key) item.pending = undefined
       })
       return
     }
@@ -370,47 +644,39 @@ export class OpenspecIssuesEngine {
         generation: item.generation,
         phase: pending.phase,
         promptDigest,
-        state: 'pending',
+        state: 'dispatching',
         prompt,
         createdAt,
       }
+      // The job is the durable record of the original observation; anything
+      // queued later in pending is a new follow-up.
+      item.pending = undefined
     })
-    this.#commit(key, (item) => {
-      if (item.job !== undefined) item.job.state = 'dispatching'
-    })
-    const result = await this.#sessions.prompt(current.sessionId, requestId, prompt)
-    if (result.outcome === 'accepted') {
-      this.#commit(key, (item) => {
-        if (item.job !== undefined) {
-          item.job.state = 'queued'
-          item.job.cursor = result.cursor ?? 0
-          item.job.prompt = undefined
-        }
-        item.pending = undefined
-      })
-      return
+    await this.#deliver(binding, key, jobId)
+  }
+
+  async #recoverWorkItemId(
+    observation: IssueObservation,
+    actor: string,
+  ): Promise<string | undefined> {
+    let recovered: string | undefined
+    for (const comment of observation.comments) {
+      if (comment.author !== actor || comment.kind !== 'issue-comment') continue
+      for (const match of comment.body.matchAll(/<!-- dsh-openspec-issues:(.*?) -->/gu)) {
+        const marker = match[1] ?? ''
+        if (!marker.startsWith('item:')) continue
+        const value = marker.slice('item:'.length)
+        if (value === '' || value.length > 128 || !/^[A-Za-z0-9_-]+$/u.test(value)) continue
+        recovered = value
+      }
     }
-    if (result.outcome === 'unknown') {
-      this.#commit(key, (item) => {
-        if (item.job !== undefined) item.job.state = 'unknown'
-        item.state = 'attention'
-        item.attentionReason = 'prompt delivery outcome is unknown; reconcile before retry'
-      })
-      await this.#attention(binding, key)
-      return
-    }
-    this.#commit(key, (item) => {
-      if (item.job !== undefined) item.job.state = 'cancelled'
-      item.state = 'attention'
-      item.attentionReason = 'lead session refused the job prompt'
-    })
-    await this.#attention(binding, key)
-    void adapter
+    return recovered
   }
 
   async processIssue(binding: BindingConfig, observation: IssueObservation): Promise<void> {
     const key = itemKey(binding, observation.issue.number)
     await this.#store.withItemLock(key, async () => {
+      this.#checkOwner()
       const adapter = this.#adapter(binding)
       let actor: string
       try {
@@ -418,14 +684,26 @@ export class OpenspecIssuesEngine {
       } catch {
         return
       }
+      this.#checkOwner()
       const actionable = this.#actionableLabels(binding, observation, actor)
       const intents = intentPhases(actionable)
       let item = this.#item(key)
+      if (item?.outbox.some(isUnresolvedOutbox) === true) {
+        await this.#reconcileOutbox(binding, key, observation, { automatic: true })
+        this.#checkOwner()
+        item = this.#item(key)
+      }
+      const isMaintainer = async (name: string): Promise<boolean> => {
+        if (name === actor) return false
+        if (!binding.maintainers.includes(name)) return false
+        return await adapter.isMaintainer(binding, name)
+      }
       if (item === undefined) {
         if (intents.length === 0) return
-        const workItemId = randomUUID()
+        const recovered = await this.#recoverWorkItemId(observation, actor)
+        const workItemId = recovered ?? randomUUID()
         const sessionId = sessionIdFor(this.#coordinatorId, workItemId)
-        item = {
+        const created: WorkItemRecord = {
           workItemId,
           bindingId: binding.id,
           issueNumber: observation.issue.number,
@@ -444,12 +722,13 @@ export class OpenspecIssuesEngine {
           prs: [],
           outbox: [],
         }
+        this.#checkOwner()
         this.#store.update((state) => {
-          state.items[key] = item as WorkItemRecord
+          state.items[key] = created
         })
         await this.#ensureSummary(binding, key, observation)
+        item = this.#item(key) as WorkItemRecord
       }
-      item = this.#item(key) as WorkItemRecord
       const decision = decideIntent(actionable, item)
       if (decision.kind === 'conflict') {
         this.#commit(key, (current) => {
@@ -507,16 +786,6 @@ export class OpenspecIssuesEngine {
         return
       }
       const current = this.#item(key) as WorkItemRecord
-      const maintainerCache = new Map<string, boolean>()
-      const isMaintainer = async (name: string): Promise<boolean> => {
-        if (name === actor) return false
-        if (!binding.maintainers.includes(name)) return false
-        const cached = maintainerCache.get(name)
-        if (cached !== undefined) return cached
-        const allowed = await adapter.isMaintainer(binding, name)
-        maintainerCache.set(name, allowed)
-        return allowed
-      }
       const fresh = (comment: NormalizedComment): boolean =>
         current.processedRevisions[comment.id] !== comment.revision
       if (current.pendingQuestion !== undefined) {
@@ -545,30 +814,51 @@ export class OpenspecIssuesEngine {
             }
           })
           await this.#dispatch(binding, key)
-          return
         }
+        return
       }
-      if (current.state === 'review' && current.pendingQuestion === undefined) {
+      if (current.state === 'working' || current.state === 'review') {
         const feedback: NormalizedComment[] = []
         for (const comment of observation.comments) {
           if (!fresh(comment) || !(await isMaintainer(comment.author))) continue
           feedback.push(comment)
         }
         if (feedback.length > 0) {
-          const batch = feedback.map((comment) => `${comment.id}:${comment.revision}`).join(',')
-          this.#commit(key, (entry) => {
-            for (const comment of feedback) entry.processedRevisions[comment.id] = comment.revision
-            entry.pending = {
-              key: `comments:${batch}`,
-              phase: entry.phase as Phase,
-              generation: entry.generation,
-              reason: 'comments',
-            }
-          })
+          this.#queueComments(key, feedback, 'comments:')
           await this.#dispatch(binding, key)
         }
       }
     })
+  }
+
+  #queueComments(key: string, comments: readonly NormalizedComment[], prefix: string): boolean {
+    let queued = false
+    this.#commit(key, (item) => {
+      const fresh = comments.filter(
+        (comment) => item.processedRevisions[comment.id] !== comment.revision,
+      )
+      if (fresh.length === 0 || item.phase === undefined) return
+      for (const comment of fresh) item.processedRevisions[comment.id] = comment.revision
+      const batch = fresh.map((comment) => `${comment.id}:${comment.revision}`).join(',')
+      const batchKey = `${prefix}${batch}`
+      const pending = item.pending
+      if (
+        pending !== undefined &&
+        pending.phase === item.phase &&
+        pending.generation === item.generation
+      ) {
+        pending.key = `${pending.key},${batchKey}`
+      } else {
+        item.pending = {
+          key: batchKey,
+          phase: item.phase,
+          generation: item.generation,
+          reason: 'comments',
+        }
+      }
+      queued = true
+    })
+    return queued
   }
 
   async processPull(binding: BindingConfig, observation: PullObservation): Promise<void> {
@@ -581,6 +871,7 @@ export class OpenspecIssuesEngine {
     if (found === undefined) return
     const [key] = found
     await this.#store.withItemLock(key, async () => {
+      this.#checkOwner()
       const adapter = this.#adapter(binding)
       let actor: string
       try {
@@ -605,13 +896,15 @@ export class OpenspecIssuesEngine {
         ) {
           const phase = item.phase as Phase
           await this.#completePhase(binding, key, pr, phase)
-          const pendingNext = item.intent
+          const before = this.#item(key) as WorkItemRecord
+          const pendingNext = before.intent
           let startNext: Phase | undefined
           this.#commit(key, (current) => {
             current.state = 'done'
             current.generation += 1
             current.pending = undefined
             current.job = undefined
+            current.attentionReason = undefined
             if (
               pendingNext !== undefined &&
               pendingNext !== phase &&
@@ -659,17 +952,7 @@ export class OpenspecIssuesEngine {
           feedback.push(comment)
         }
         if (feedback.length > 0) {
-          const batch = feedback.map((comment) => `${comment.id}:${comment.revision}`).join(',')
-          this.#commit(key, (current) => {
-            for (const comment of feedback)
-              current.processedRevisions[comment.id] = comment.revision
-            current.pending = {
-              key: `pr-comments:${batch}`,
-              phase: current.phase as Phase,
-              generation: current.generation,
-              reason: 'comments',
-            }
-          })
+          this.#queueComments(key, feedback, 'pr-comments:')
           await this.#dispatch(binding, key)
         }
       }
@@ -683,41 +966,56 @@ export class OpenspecIssuesEngine {
     )
     if (found === undefined) return
     const [key] = found
-    let completed = false
     await this.#store.withItemLock(key, async () => {
-      const item = this.#item(key) as WorkItemRecord
-      const job = item.job
-      if (job === undefined) return
+      this.#checkOwner()
+      const item = this.#item(key)
+      const job = item?.job
+      if (item === undefined || job === undefined) return
+      if (job.state === 'cancelled' || job.state === 'completed') return
       const eventPage =
         events === undefined ? await this.#sessions.events(sessionId, job.cursor ?? 0) : events
+      this.#checkOwner()
       const completion = promptCompletion(eventPage, job.requestId, job.cursor ?? 0)
       if (!completion.completed) {
-        if (completion.found && job.state === 'dispatching') {
+        if (completion.found && (job.state === 'dispatching' || job.state === 'unknown')) {
           this.#commit(key, (current) => {
-            if (current.job !== undefined) current.job.state = 'queued'
+            if (current.job?.id !== job.id) return
+            current.job.state = 'queued'
+            current.job.cursor = current.job.cursor ?? 0
+            if (
+              current.state === 'attention' &&
+              current.attentionReason?.startsWith('prompt delivery outcome') === true
+            ) {
+              current.state = 'working'
+              current.attentionReason = undefined
+            }
           })
         }
         return
       }
-      completed = true
       this.#commit(key, (current) => {
+        if (current.job?.id !== job.id) return
         current.lastCompletedJob = job.id
         current.job = undefined
         if (
           current.state === 'attention' &&
-          current.attentionReason?.startsWith('prompt delivery') === true
+          current.attentionReason?.startsWith('prompt delivery outcome') === true
         ) {
           current.state = 'working'
           current.attentionReason = undefined
         }
       })
-    })
-    if (!completed) return
-    const completedItem = this.#item(key)
-    if (completedItem !== undefined) {
+      const completedItem = this.#item(key)
+      if (completedItem === undefined) return
       const binding = this.#bindings.get(completedItem.bindingId)
-      if (binding !== undefined) await this.#dispatch(binding, key)
-    }
+      if (
+        binding !== undefined &&
+        completedItem.pending !== undefined &&
+        (completedItem.state === 'working' || completedItem.state === 'review')
+      ) {
+        await this.#dispatch(binding, key)
+      }
+    })
   }
 
   async syncActiveSessions(): Promise<void> {
@@ -737,10 +1035,326 @@ export class OpenspecIssuesEngine {
   async dispatchPending(binding: BindingConfig): Promise<void> {
     const state = this.#store.read()
     for (const [key, item] of Object.entries(state.items)) {
-      if (item.bindingId === binding.id && item.state === 'working' && item.pending !== undefined) {
-        await this.#dispatch(binding, key)
+      if (item.bindingId !== binding.id) continue
+      const hasWork =
+        (item.state === 'working' || item.state === 'review') && item.pending !== undefined
+      const hasOutbox = item.outbox.some(isUnresolvedOutbox)
+      if (!hasWork && !hasOutbox) continue
+      await this.#store.withItemLock(key, async () => {
+        this.#checkOwner()
+        const current = this.#item(key)
+        if (current === undefined) return
+        if (current.outbox.some(isUnresolvedOutbox)) {
+          await this.#reconcileOutbox(binding, key, undefined, { automatic: true })
+        }
+        const after = this.#item(key)
+        if (
+          after !== undefined &&
+          (after.state === 'working' || after.state === 'review') &&
+          after.pending !== undefined
+        ) {
+          await this.#dispatch(binding, key)
+        }
+      })
+    }
+  }
+
+  // ---------- outbox reconciliation ----------
+
+  async #reconcileOutbox(
+    binding: BindingConfig,
+    key: string,
+    observation: IssueObservation | undefined,
+    options: { readonly automatic?: boolean } = {},
+  ): Promise<number> {
+    let item = this.#item(key)
+    if (item === undefined) return 0
+    this.#checkOwner()
+    const adapter = this.#adapter(binding)
+    let actor: string
+    try {
+      actor = await this.#actor(binding, adapter)
+    } catch {
+      return item.outbox.filter(isUnresolvedOutbox).length
+    }
+    let unresolved = 0
+    for (const record of [...item.outbox]) {
+      if (record.state === 'done' || isSupersededOutbox(record)) continue
+      const current = this.#item(key)
+      if (current === undefined) return unresolved
+      if (
+        record.generation !== undefined &&
+        record.generation !== current.generation &&
+        !record.id.startsWith('summary:')
+      ) {
+        this.#commit(key, (entry) => {
+          const target = entry.outbox.find((candidate) => candidate.id === record.id)
+          if (target === undefined || target.state === 'done') return
+          target.state = 'parked'
+          target.reason = SUPERSEDED_REASON
+          target.attempts = (target.attempts ?? 0) + 1
+        })
+        continue
+      }
+      if (options.automatic === true && (record.attempts ?? 0) >= AUTO_RECONCILE_LIMIT) {
+        unresolved += 1
+        continue
+      }
+      let resolved = false
+      try {
+        if (record.kind === 'label') {
+          resolved = await this.#reconcileLabel(binding, key, record)
+        } else if (record.kind === 'pr') {
+          resolved = await this.#reconcilePullRequest(binding, key, record, adapter)
+        } else if (record.kind === 'comment') {
+          resolved = await this.#reconcileComment(binding, key, record, observation, actor, adapter)
+        } else if (record.kind === 'question') {
+          resolved = await this.#reconcileQuestion(
+            binding,
+            key,
+            record,
+            observation,
+            actor,
+            adapter,
+          )
+        } else {
+          resolved = false
+        }
+      } catch {
+        resolved = false
+      }
+      if (!resolved) {
+        const after = this.#item(key)?.outbox.find((entry) => entry.id === record.id)
+        if (after !== undefined && after.state !== 'done' && !isSupersededOutbox(after)) {
+          unresolved += 1
+        }
+      }
+      item = this.#item(key) as WorkItemRecord
+    }
+    const cleanup = this.#item(key)
+    if (cleanup !== undefined && isPublicationAttention(cleanup.attentionReason)) {
+      this.#commit(key, (current) => {
+        this.#clearPublicationAttention(current)
+      })
+    }
+    return unresolved
+  }
+
+  async #reconcileLabel(
+    binding: BindingConfig,
+    key: string,
+    record: OutboxRecord,
+  ): Promise<boolean> {
+    const parsed = labelFromOutboxId(record.id)
+    const target = outboxTarget(record)
+    if (parsed === undefined || target === undefined) return false
+    const adapter = this.#adapter(binding)
+    try {
+      await this.#attemptOutbox<void>(
+        key,
+        record,
+        async () => {
+          await adapter.setLabel(binding, target, parsed.label, parsed.present)
+        },
+        () => ({}),
+        { whenDone: () => ({ value: undefined }) },
+      )
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async #reconcilePullRequest(
+    binding: BindingConfig,
+    key: string,
+    record: OutboxRecord,
+    adapter: ProviderAdapter,
+  ): Promise<boolean> {
+    const spec = prFromOutboxId(record.id)
+    const item = this.#item(key)
+    if (spec === undefined || item === undefined) return false
+    const headBranch = `openspec/${String(item.issueNumber)}/${spec.phase}-${String(spec.iteration)}`
+    const pr = await adapter.findPullRequest(
+      binding,
+      headBranch,
+      binding.targetBranch,
+      record.marker,
+    )
+    this.#checkOwner()
+    if (pr === undefined) {
+      this.#commit(key, (current) => {
+        const found = current.outbox.find((entry) => entry.id === record.id)
+        if (found === undefined || found.state === 'done') return
+        found.state = 'parked'
+        found.reason = 'marked pull request was not found; session republish required'
+        found.attempts = (found.attempts ?? 0) + 1
+        this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles')
+      })
+      return false
+    }
+    this.#commit(key, (current) => {
+      const found = current.outbox.find((entry) => entry.id === record.id)
+      if (found === undefined || found.state === 'done') return
+      const existing = current.prs.find((entry) => entry.number === pr.number)
+      const phasePrRecord: PhasePr = {
+        phase: spec.phase,
+        iteration: spec.iteration,
+        number: pr.number,
+        url: pr.url,
+        headBranch: pr.headBranch || headBranch,
+        targetBranch: pr.baseBranch || binding.targetBranch,
+        state: pr.state,
+        ...(pr.mergeCommit === undefined ? {} : { mergeCommit: pr.mergeCommit }),
+      }
+      if (existing === undefined) current.prs.push(phasePrRecord)
+      else Object.assign(existing, phasePrRecord)
+      finishOutbox(current, record.id, {
+        state: 'done',
+        remoteId: String(pr.number),
+        url: pr.url,
+        reason: undefined,
+      })
+      this.#clearPublicationAttention(current)
+    })
+    return true
+  }
+
+  async #targetComments(
+    binding: BindingConfig,
+    target: { readonly target: 'issue' | 'pr'; readonly number: number },
+    observation: IssueObservation | undefined,
+    adapter: ProviderAdapter,
+  ): Promise<readonly NormalizedComment[]> {
+    if (target.target === 'issue') {
+      if (observation !== undefined && observation.issue.number === target.number) {
+        return observation.comments
+      }
+      return (await adapter.observeIssue(binding, target.number)).comments
+    }
+    return (await adapter.observePullRequest(binding, target.number)).comments
+  }
+
+  async #reconcileComment(
+    binding: BindingConfig,
+    key: string,
+    record: OutboxRecord,
+    observation: IssueObservation | undefined,
+    actor: string,
+    adapter: ProviderAdapter,
+  ): Promise<boolean> {
+    const item = this.#item(key)
+    if (item === undefined) return false
+    const target = outboxTarget(record) ?? { target: 'issue' as const, number: item.issueNumber }
+    if (record.id.startsWith('summary:')) {
+      let title = ''
+      if (observation !== undefined && observation.issue.number === item.issueNumber) {
+        title = observation.issue.title
+      } else {
+        title = (await adapter.observeIssue(binding, item.issueNumber)).issue.title
+      }
+      const body = summaryBody(item, title)
+      const summaryRecord: OutboxRecord = {
+        ...record,
+        target: `issue:${String(item.issueNumber)}`,
+        generation: item.generation,
+        ...(item.phase === undefined ? {} : { phase: item.phase }),
+      }
+      try {
+        await this.#attemptOutbox<RemoteRef>(
+          key,
+          summaryRecord,
+          async (existing) => {
+            return await adapter.upsertComment(binding, {
+              target: 'issue',
+              number: item.issueNumber,
+              body,
+              marker: record.marker,
+              ...(existing?.remoteId === undefined ? {} : { existingId: existing.remoteId }),
+            })
+          },
+          (_current, ref) => ({
+            remoteId: ref.id,
+            ...(ref.url === undefined ? {} : { url: ref.url }),
+          }),
+          { whenDone: (existing) => ({ value: commentRef(existing) }) },
+        )
+        return true
+      } catch {
+        return false
       }
     }
+    const comments = await this.#targetComments(binding, target, observation, adapter)
+    const found = comments.find(
+      (comment) => comment.author === actor && comment.body.trimEnd().endsWith(record.marker),
+    )
+    this.#checkOwner()
+    if (found === undefined) {
+      this.#commit(key, (current) => {
+        const entry = current.outbox.find((candidate) => candidate.id === record.id)
+        if (entry === undefined || entry.state === 'done') return
+        entry.state = 'parked'
+        entry.reason = 'marked comment was not found; session republish required'
+        entry.attempts = (entry.attempts ?? 0) + 1
+        this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles')
+      })
+      return false
+    }
+    this.#commit(key, (current) => {
+      const entry = current.outbox.find((candidate) => candidate.id === record.id)
+      if (entry === undefined || entry.state === 'done') return
+      finishOutbox(current, record.id, { state: 'done', remoteId: found.id, reason: undefined })
+      this.#clearPublicationAttention(current)
+    })
+    return true
+  }
+
+  async #reconcileQuestion(
+    binding: BindingConfig,
+    key: string,
+    record: OutboxRecord,
+    observation: IssueObservation | undefined,
+    actor: string,
+    adapter: ProviderAdapter,
+  ): Promise<boolean> {
+    const item = this.#item(key)
+    if (item === undefined) return false
+    const target = outboxTarget(record) ?? { target: 'issue' as const, number: item.issueNumber }
+    const comments = await this.#targetComments(binding, target, observation, adapter)
+    const found = comments.find(
+      (comment) => comment.author === actor && comment.body.trimEnd().endsWith(record.marker),
+    )
+    this.#checkOwner()
+    if (found === undefined) {
+      this.#commit(key, (current) => {
+        const entry = current.outbox.find((candidate) => candidate.id === record.id)
+        if (entry === undefined || entry.state === 'done') return
+        entry.state = 'parked'
+        entry.reason = 'marked question comment was not found; session republish required'
+        entry.attempts = (entry.attempts ?? 0) + 1
+        this.#notePublicationIssue(current, 'publication outcome is unresolved; retry reconciles')
+      })
+      return false
+    }
+    this.#commit(key, (current) => {
+      const entry = current.outbox.find((candidate) => candidate.id === record.id)
+      if (entry === undefined || entry.state === 'done') return
+      finishOutbox(current, record.id, { state: 'done', remoteId: found.id, reason: undefined })
+      this.#clearPublicationAttention(current)
+      if (current.pendingQuestion === undefined && current.phase !== undefined) {
+        current.pendingQuestion = {
+          id: record.id,
+          phase: record.phase ?? current.phase,
+          generation: record.generation ?? current.generation,
+          target: record.target ?? `issue:${String(current.issueNumber)}`,
+          commentId: found.id,
+          publishedAt: this.#now(),
+          consumedAnswers: [],
+        }
+        current.state = 'waiting-owner'
+      }
+    })
+    return true
   }
 
   // ---------- publication gateway ----------
@@ -752,7 +1366,7 @@ export class OpenspecIssuesEngine {
     if (found === undefined)
       throw new OrchestratorError('not-active-session', 'caller is not the active lead session')
     const [key, item] = found
-    if (item.job?.generation !== item.generation) {
+    if (item.job === undefined || item.job.generation !== item.generation) {
       throw new OrchestratorError('stale-generation', 'the job was superseded')
     }
     return [key, item]
@@ -765,222 +1379,534 @@ export class OpenspecIssuesEngine {
     return binding
   }
 
+  #publishGuard(
+    key: string,
+    sessionId: string,
+    jobId: string,
+    generation: number,
+    phase: Phase | undefined,
+  ): () => void {
+    return () => {
+      this.#checkOwner()
+      const current = this.#item(key)
+      if (
+        current === undefined ||
+        current.sessionId !== sessionId ||
+        current.job === undefined ||
+        current.job.id !== jobId ||
+        current.job.generation !== current.generation ||
+        current.generation !== generation ||
+        current.phase !== phase
+      ) {
+        throw new OrchestratorError('stale-generation', 'the job was superseded')
+      }
+    }
+  }
+
+  #targetFor(
+    item: WorkItemRecord,
+    input: Record<string, unknown>,
+    field: string,
+  ): { target: 'issue' | 'pr'; number: number } {
+    const target = input.targetType === 'pr' ? 'pr' : 'issue'
+    if (target === 'issue') {
+      if (input.number !== undefined && Number(input.number) !== item.issueNumber) {
+        throw new OrchestratorError('invalid-request', `${field} issue target is invalid`)
+      }
+      return { target, number: item.issueNumber }
+    }
+    const number = Number(input.number)
+    if (
+      !Number.isInteger(number) ||
+      number <= 0 ||
+      !item.prs.some((entry) => entry.number === number)
+    ) {
+      throw new OrchestratorError('invalid-request', `${field} pull request target is invalid`)
+    }
+    return { target, number }
+  }
+
   async publish(sessionId: string, args: unknown): Promise<Record<string, unknown>> {
     if (typeof args !== 'object' || args === null || Array.isArray(args)) {
       throw new OrchestratorError('invalid-request', 'publication arguments must be an object')
     }
     const input = args as Record<string, unknown>
     const op = input.op
-    const [key, item] = this.#activeItemForSession(sessionId)
-    const binding = this.#bindingOf(item)
-    const adapter = this.#adapter(binding)
-    if (op === 'summary') {
-      const body = typeof input.body === 'string' ? input.body : ''
-      if (body.trim() === '')
-        throw new OrchestratorError('invalid-request', 'summary body is required')
-      const marker = markerFor(`item:${item.workItemId}`)
-      await adapter.upsertComment(binding, {
-        target: 'issue',
-        number: item.issueNumber,
-        body,
-        marker,
-      })
-      return { ok: true, op }
-    }
-    if (op === 'answer') {
-      const body = typeof input.body === 'string' ? input.body : ''
-      const operationId = typeof input.operationId === 'string' ? input.operationId : ''
-      if (body.trim() === '' || operationId.trim() === '') {
-        throw new OrchestratorError('invalid-request', 'answer body and operationId are required')
+    const [locatedKey] = this.#activeItemForSession(sessionId)
+    return await this.#store.withItemLock(locatedKey, async () => {
+      this.#checkOwner()
+      const [key, item] = this.#activeItemForSession(sessionId)
+      const binding = this.#bindingOf(item)
+      const adapter = this.#adapter(binding)
+      const job = item.job
+      if (job === undefined)
+        throw new OrchestratorError('not-active-session', 'caller is not the active lead session')
+      const guard = this.#publishGuard(key, sessionId, job.id, item.generation, item.phase)
+      guard()
+      if (op === 'summary') {
+        const body = typeof input.body === 'string' ? input.body : ''
+        if (body.trim() === '')
+          throw new OrchestratorError('invalid-request', 'summary body is required')
+        await this.#ensureSummary(binding, key, undefined, body, guard)
+        guard()
+        return { ok: true, op }
       }
-      const targetType = input.targetType === 'pr' ? 'pr' : 'issue'
-      const number = targetType === 'pr' ? Number(input.number) : item.issueNumber
-      if (!Number.isInteger(number) || number <= 0)
-        throw new OrchestratorError('invalid-request', 'target number is invalid')
-      const marker = markerFor(`answer:${item.workItemId}:${operationId}`)
-      await adapter.upsertComment(binding, { target: targetType, number, body, marker })
-      return { ok: true, op }
-    }
-    if (op === 'ask') {
-      const question = typeof input.question === 'string' ? input.question.trim() : ''
-      const operationId = typeof input.operationId === 'string' ? input.operationId : ''
-      if (question === '' || operationId === '')
-        throw new OrchestratorError('invalid-request', 'question and operationId are required')
-      if (item.pendingQuestion !== undefined)
-        throw new OrchestratorError('question-pending', 'an owner question is already open')
-      const questionId = `question:${item.workItemId}:${operationId}`
-      const marker = markerFor(questionId)
-      const ref = await adapter.upsertComment(binding, {
-        target: 'issue',
-        number: item.issueNumber,
-        body: question,
-        marker,
-      })
-      this.#commit(key, (current) => {
-        current.pendingQuestion = {
-          id: questionId,
-          phase: current.phase as Phase,
-          generation: current.generation,
-          target: `issue:${String(current.issueNumber)}`,
-          commentId: ref.id,
-          publishedAt: this.#now(),
-          consumedAnswers: [],
+      if (op === 'answer') {
+        const body = typeof input.body === 'string' ? input.body : ''
+        const operationId = typeof input.operationId === 'string' ? input.operationId : ''
+        if (body.trim() === '' || operationId.trim() === '') {
+          throw new OrchestratorError('invalid-request', 'answer body and operationId are required')
         }
-        current.state = 'waiting-owner'
-      })
-      return { ok: true, op, questionId }
-    }
-    if (op === 'ensurePr') {
-      const phase = item.phase
-      if (phase === undefined || phase === 'explore')
-        throw new OrchestratorError('invalid-phase', 'pull request is not applicable')
-      const title = typeof input.title === 'string' ? input.title : ''
-      const body = typeof input.body === 'string' ? input.body : ''
-      if (title.trim() === '' || body.trim() === '')
-        throw new OrchestratorError('invalid-request', 'PR title and body are required')
-      const iteration = phase === 'propose' ? Math.max(1, item.planIteration) : 1
-      const marker = markerFor(`pr:${item.workItemId}:${phase}:${String(iteration)}`)
-      const recordId = `pr:${phase}:${String(iteration)}`
-      const headBranch = `openspec/${String(item.issueNumber)}/${phase}-${String(iteration)}`
-      const pr = await this.#op<NormalizedPullRequest>(
-        key,
-        {
-          id: recordId,
-          kind: 'pr',
-          state: 'pending',
+        const target = this.#targetFor(item, input, 'answer')
+        const marker = markerFor(`answer:${item.workItemId}:${operationId}`)
+        await this.#writeComment(binding, key, {
+          id: `answer:${item.workItemId}:${operationId}`,
+          kind: 'comment',
+          target,
+          body,
           marker,
-          phase,
           generation: item.generation,
-        },
-        async () => {
-          return await adapter.ensurePullRequest(binding, {
-            headBranch,
-            baseBranch: binding.targetBranch,
-            title,
-            body,
-            marker,
-          })
-        },
-        () => ({}),
-      )
-      this.#commit(key, (current) => {
-        const existing = current.prs.find((entry) => entry.number === pr.number)
-        const phasePrRecord: PhasePr = {
-          phase,
-          iteration,
-          number: pr.number,
-          url: pr.url,
-          headBranch: pr.headBranch || headBranch,
-          targetBranch: pr.baseBranch || binding.targetBranch,
-          state: pr.state,
-          ...(pr.mergeCommit === undefined ? {} : { mergeCommit: pr.mergeCommit }),
-        }
-        if (existing === undefined) current.prs.push(phasePrRecord)
-        else Object.assign(existing, phasePrRecord)
-      })
-      return { ok: true, op, number: pr.number, url: pr.url, state: pr.state }
-    }
-    if (op === 'reportPublished') {
-      const phase = item.phase
-      if (phase === undefined || item.state === 'attention')
-        throw new OrchestratorError('invalid-phase', 'no active phase')
-      if (item.generation !== item.job?.generation)
-        throw new OrchestratorError('stale-generation', 'job is stale')
-      let prNumber: number | undefined
-      if (phase !== 'explore') {
-        const pr = phasePr(item, phase, phase === 'propose' ? item.planIteration : 1)
-        if (pr === undefined || pr.state !== 'open' || pr.targetBranch !== binding.targetBranch) {
-          throw new OrchestratorError(
-            'pr-required',
-            'the phase pull request is not open for the configured target',
-          )
-        }
-        prNumber = pr.number
+          ...(item.phase === undefined ? {} : { phase: item.phase }),
+          guard,
+        })
+        guard()
+        return { ok: true, op }
       }
-      await this.#label(
-        binding,
-        key,
-        { target: 'issue', number: item.issueNumber },
-        INTENT_LABELS[phase],
-        false,
-      )
-      await this.#label(
-        binding,
-        key,
-        { target: 'issue', number: item.issueNumber },
-        statusLabel(phase),
-        true,
-      )
-      if (prNumber !== undefined) {
+      if (op === 'ask') {
+        const question = typeof input.question === 'string' ? input.question.trim() : ''
+        const operationId = typeof input.operationId === 'string' ? input.operationId : ''
+        if (question === '' || operationId === '')
+          throw new OrchestratorError('invalid-request', 'question and operationId are required')
+        if (item.phase === undefined)
+          throw new OrchestratorError('invalid-phase', 'no active phase')
+        const questionId = `question:${item.workItemId}:${operationId}`
+        if (item.pendingQuestion !== undefined) {
+          if (item.pendingQuestion.id === questionId) return { ok: true, op, questionId }
+          throw new OrchestratorError('question-pending', 'an owner question is already open')
+        }
+        const marker = markerFor(questionId)
+        const ref = await this.#writeComment(binding, key, {
+          id: questionId,
+          kind: 'question',
+          target: { target: 'issue', number: item.issueNumber },
+          body: question,
+          marker,
+          generation: item.generation,
+          phase: item.phase,
+          guard,
+        })
+        guard()
+        this.#commit(key, (current) => {
+          if (current.pendingQuestion !== undefined) return
+          current.pendingQuestion = {
+            id: questionId,
+            phase: current.phase as Phase,
+            generation: current.generation,
+            target: `issue:${String(current.issueNumber)}`,
+            commentId: ref.id,
+            publishedAt: this.#now(),
+            consumedAnswers: [],
+          }
+          current.state = 'waiting-owner'
+        })
+        return { ok: true, op, questionId }
+      }
+      if (op === 'artifact') {
+        const name = typeof input.name === 'string' ? input.name.trim() : ''
+        const mediaType = typeof input.mediaType === 'string' ? input.mediaType.trim() : ''
+        const contentBase64 = typeof input.contentBase64 === 'string' ? input.contentBase64 : ''
+        if (name === '' || name.includes('/') || name.includes('\\') || name.includes('..')) {
+          throw new OrchestratorError('invalid-request', 'artifact name is invalid')
+        }
+        if (mediaType === '')
+          throw new OrchestratorError('invalid-request', 'artifact mediaType is required')
+        if (
+          contentBase64 === '' ||
+          contentBase64.length % 4 !== 0 ||
+          !/^[A-Za-z0-9+/]*={0,2}$/u.test(contentBase64)
+        ) {
+          throw new OrchestratorError('invalid-request', 'artifact contentBase64 is invalid')
+        }
+        const bytes = Buffer.from(contentBase64, 'base64')
+        if (bytes.length === 0)
+          throw new OrchestratorError('invalid-request', 'artifact content is empty')
+        const target = this.#targetFor(item, input, 'artifact')
+        const digest = digestBytes(name, mediaType, bytes)
+        const recordId = `artifact:${item.workItemId}:${target.target}:${String(target.number)}:${digest.slice(0, 24)}`
+        const marker = markerFor(recordId)
+        const publishArtifact = adapter.publishArtifact
+        const ref = await this.#attemptOutbox<RemoteRef>(
+          key,
+          {
+            id: recordId,
+            kind: 'artifact',
+            state: 'pending',
+            marker,
+            target: `${target.target}:${String(target.number)}`,
+            generation: item.generation,
+            ...(item.phase === undefined ? {} : { phase: item.phase }),
+            payloadDigest: digest,
+          },
+          async () => {
+            if (!adapter.capabilities.artifacts || publishArtifact === undefined) {
+              throw new ProviderError('unsupported', 'artifact publication is unavailable', true)
+            }
+            return await publishArtifact.call(
+              adapter,
+              binding,
+              target,
+              name,
+              mediaType,
+              bytes,
+              marker,
+            )
+          },
+          (_current, remote) => ({
+            remoteId: remote.id,
+            ...(remote.url === undefined ? {} : { url: remote.url }),
+          }),
+          {
+            guard,
+            whenDone: (existing) =>
+              existing.payloadDigest === digest ? { value: commentRef(existing) } : undefined,
+          },
+        )
+        guard()
+        return {
+          ok: true,
+          op,
+          id: ref.id,
+          ...(ref.url === undefined ? {} : { url: ref.url }),
+        }
+      }
+      if (op === 'ensurePr') {
+        const phase = item.phase
+        if (phase === undefined || phase === 'explore')
+          throw new OrchestratorError('invalid-phase', 'pull request is not applicable')
+        const title = typeof input.title === 'string' ? input.title : ''
+        const body = typeof input.body === 'string' ? input.body : ''
+        if (title.trim() === '' || body.trim() === '')
+          throw new OrchestratorError('invalid-request', 'PR title and body are required')
+        const iteration = phase === 'propose' ? Math.max(1, item.planIteration) : 1
+        const marker = markerFor(`pr:${item.workItemId}:${phase}:${String(iteration)}`)
+        const recordId = `pr:${phase}:${String(iteration)}`
+        const headBranch = `openspec/${String(item.issueNumber)}/${phase}-${String(iteration)}`
+        const digest = digestText(`${headBranch}\0${binding.targetBranch}\0${title}\0${body}`)
+        const pr = await this.#attemptOutbox<NormalizedPullRequest>(
+          key,
+          {
+            id: recordId,
+            kind: 'pr',
+            state: 'pending',
+            marker,
+            target: `pr:${phase}:${String(iteration)}`,
+            phase,
+            generation: item.generation,
+            payloadDigest: digest,
+          },
+          async (existing) => {
+            const remoteNumber =
+              existing?.remoteId === undefined ? undefined : Number(existing.remoteId)
+            return await adapter.ensurePullRequest(binding, {
+              headBranch,
+              baseBranch: binding.targetBranch,
+              title,
+              body,
+              marker,
+              ...(remoteNumber !== undefined && Number.isInteger(remoteNumber) && remoteNumber > 0
+                ? { number: remoteNumber }
+                : {}),
+            })
+          },
+          (current, result) => {
+            const existing = current.prs.find((entry) => entry.number === result.number)
+            const phasePrRecord: PhasePr = {
+              phase,
+              iteration,
+              number: result.number,
+              url: result.url,
+              headBranch: result.headBranch || headBranch,
+              targetBranch: result.baseBranch || binding.targetBranch,
+              state: result.state,
+              ...(result.mergeCommit === undefined ? {} : { mergeCommit: result.mergeCommit }),
+            }
+            if (existing === undefined) current.prs.push(phasePrRecord)
+            else Object.assign(existing, phasePrRecord)
+            return { remoteId: String(result.number), url: result.url }
+          },
+          {
+            guard,
+            whenDone: (existing) => {
+              if (existing.payloadDigest !== digest) return undefined
+              const stored = prValue(this.#item(key) as WorkItemRecord, phase, iteration)
+              return stored === undefined ? undefined : { value: stored }
+            },
+          },
+        )
+        guard()
+        return { ok: true, op, number: pr.number, url: pr.url, state: pr.state }
+      }
+      if (op === 'reportPublished') {
+        const phase = item.phase
+        if (phase === undefined || item.state === 'attention')
+          throw new OrchestratorError('invalid-phase', 'no active phase')
+        let prNumber: number | undefined
+        if (phase !== 'explore') {
+          const pr = phasePr(item, phase, phase === 'propose' ? item.planIteration : 1)
+          if (pr === undefined || pr.state !== 'open' || pr.targetBranch !== binding.targetBranch) {
+            throw new OrchestratorError(
+              'pr-required',
+              'the phase pull request is not open for the configured target',
+            )
+          }
+          prNumber = pr.number
+        }
         await this.#label(
           binding,
           key,
-          { target: 'pr', number: prNumber },
+          { target: 'issue', number: item.issueNumber },
+          INTENT_LABELS[phase],
+          false,
+          guard,
+        )
+        await this.#label(
+          binding,
+          key,
+          { target: 'issue', number: item.issueNumber },
           statusLabel(phase),
           true,
+          guard,
         )
+        if (prNumber !== undefined) {
+          await this.#label(
+            binding,
+            key,
+            { target: 'pr', number: prNumber },
+            statusLabel(phase),
+            true,
+            guard,
+          )
+        }
+        await this.#label(
+          binding,
+          key,
+          { target: 'issue', number: item.issueNumber },
+          ATTENTION_LABEL,
+          false,
+          guard,
+        )
+        guard()
+        this.#commit(key, (current) => {
+          current.state = 'review'
+          current.intent = undefined
+          current.attentionReason = undefined
+          if (current.pending !== undefined && current.pending.reason !== 'comments') {
+            current.pending = undefined
+          }
+        })
+        return { ok: true, op, state: 'review' }
       }
-      await this.#label(
-        binding,
-        key,
-        { target: 'issue', number: item.issueNumber },
-        ATTENTION_LABEL,
-        false,
-      )
-      this.#commit(key, (current) => {
-        current.state = 'review'
-        current.intent = undefined
-        current.pending = undefined
-      })
-      return { ok: true, op, state: 'review' }
-    }
-    if (op === 'park') {
-      const reason =
-        typeof input.reason === 'string' && input.reason.trim() !== ''
-          ? input.reason.trim()
-          : 'owner attention required'
-      this.#commit(key, (current) => {
-        current.state = 'attention'
-        current.attentionReason = reason.slice(0, 300)
-      })
-      await this.#attention(binding, key)
-      return { ok: true, op, state: 'attention' }
-    }
-    throw new OrchestratorError('operation-not-allowed', 'publication operation is not allowed')
+      if (op === 'park') {
+        const reason =
+          typeof input.reason === 'string' && input.reason.trim() !== ''
+            ? input.reason.trim()
+            : 'owner attention required'
+        guard()
+        this.#commit(key, (current) => {
+          current.state = 'attention'
+          current.attentionReason = reason.slice(0, 300)
+        })
+        await this.#attention(binding, key, guard)
+        return { ok: true, op, state: 'attention' }
+      }
+      throw new OrchestratorError('operation-not-allowed', 'publication operation is not allowed')
+    })
   }
 
   async rebind(itemKeyValue: string, sessionId: string): Promise<void> {
-    if (!(await this.#sessions.exists(sessionId)))
-      throw new OrchestratorError('session-not-found', 'the named session does not exist')
-    this.#commit(itemKeyValue, (item) => {
-      item.sessionHistory = [...(item.sessionHistory ?? []), item.sessionId]
-      item.sessionId = sessionId
-      item.sessionConfirmed = true
-      item.state = 'working'
-      item.attentionReason = undefined
+    this.#checkOwner()
+    await this.#store.withItemLock(itemKeyValue, async () => {
+      this.#checkOwner()
+      const item = this.#item(itemKeyValue)
+      if (item === undefined) throw new OrchestratorError('item-missing', 'work item is not known')
+      const exists = await this.#sessions.exists(sessionId)
+      this.#checkOwner()
+      if (!exists)
+        throw new OrchestratorError('session-not-found', 'the named session does not exist')
+      const priorJob = item.job
+      const priorPending = item.pending
+      let pending = priorPending
+      if (priorJob !== undefined && priorJob.state !== 'completed' && item.phase !== undefined) {
+        const keyValue =
+          priorPending === undefined
+            ? `rebind:${priorJob.id}`
+            : `${priorPending.key},rebind:${priorJob.id}`
+        pending = {
+          key: keyValue,
+          phase: item.phase,
+          generation: item.generation,
+          reason: priorPending?.reason ?? 'reconcile',
+        }
+      }
+      this.#commit(itemKeyValue, (current) => {
+        current.sessionHistory = [...(current.sessionHistory ?? []), current.sessionId]
+        current.sessionId = sessionId
+        current.sessionConfirmed = true
+        current.job = undefined
+        current.attentionReason = undefined
+        if (current.pendingQuestion !== undefined) {
+          current.pending = pending
+          current.state = 'waiting-owner'
+          return
+        }
+        current.pending = pending
+        current.state = current.phase === undefined ? 'idle' : 'working'
+      })
+      const binding = this.#bindings.get(item.bindingId)
+      const updated = this.#item(itemKeyValue)
+      if (
+        binding !== undefined &&
+        updated !== undefined &&
+        updated.state === 'working' &&
+        updated.pending !== undefined &&
+        updated.pendingQuestion === undefined
+      ) {
+        await this.#dispatch(binding, itemKeyValue)
+      }
     })
   }
 
   async retry(itemKeyValue: string): Promise<void> {
-    const item = this.#item(itemKeyValue)
-    if (item === undefined) throw new OrchestratorError('item-missing', 'work item is not known')
-    if (item.sessionConfirmed !== true)
-      throw new OrchestratorError('session-not-confirmed', 'retry cannot create a session')
-    this.#commit(itemKeyValue, (current) => {
-      current.state =
-        current.phase === undefined
-          ? 'idle'
-          : current.state === 'attention'
-            ? 'working'
-            : current.state
-      current.attentionReason = undefined
-      if (current.phase !== undefined) {
-        current.pending = {
-          key: `retry:${this.#now()}`,
-          phase: current.phase,
-          generation: current.generation,
-          reason: 'reconcile',
+    this.#checkOwner()
+    await this.#store.withItemLock(itemKeyValue, async () => {
+      this.#checkOwner()
+      let item = this.#item(itemKeyValue)
+      if (item === undefined) throw new OrchestratorError('item-missing', 'work item is not known')
+      if (item.sessionConfirmed !== true)
+        throw new OrchestratorError('session-not-confirmed', 'retry cannot create a session')
+      const binding = this.#bindingOf(item)
+      const unresolved = await this.#reconcileOutbox(binding, itemKeyValue, undefined, {
+        automatic: false,
+      })
+      item = this.#item(itemKeyValue) as WorkItemRecord
+      if (unresolved > 0) {
+        this.#checkOwner()
+        this.#commit(itemKeyValue, (current) => {
+          const prior = /\(state: ([a-z-]+)\)$/u.exec(current.attentionReason ?? '')?.[1]
+          const priorState =
+            prior === undefined || prior === 'attention'
+              ? current.phase === undefined
+                ? 'idle'
+                : 'working'
+              : prior
+          current.attentionReason = `publication outcome is unresolved; retry reconciles (state: ${priorState})`
+          current.state = 'attention'
+        })
+        await this.#attention(binding, itemKeyValue)
+        return
+      }
+      this.#checkOwner()
+      this.#commit(itemKeyValue, (current) => {
+        this.#clearPublicationAttention(current)
+      })
+      item = this.#item(itemKeyValue) as WorkItemRecord
+      if (item.pendingQuestion !== undefined) return
+      const job = item.job
+      if (job !== undefined) {
+        if (job.state === 'completed' || job.state === 'cancelled') {
+          this.#commit(itemKeyValue, (current) => {
+            if (current.job?.id !== job.id) return
+            if (current.job.state === 'completed') current.lastCompletedJob = current.job.id
+            current.job = undefined
+          })
+        } else if (job.state === 'unknown' || job.state === 'dispatching') {
+          const events = await this.#sessions.events(item.sessionId, job.cursor ?? 0)
+          this.#checkOwner()
+          const completion = promptCompletion(events, job.requestId, job.cursor ?? 0)
+          if (completion.completed) {
+            this.#commit(itemKeyValue, (current) => {
+              if (current.job?.id !== job.id) return
+              current.job = undefined
+              current.lastCompletedJob = job.id
+              if (
+                current.state === 'attention' &&
+                current.attentionReason?.startsWith('prompt delivery outcome') === true
+              ) {
+                current.state = 'working'
+                current.attentionReason = undefined
+              }
+            })
+          } else if (completion.found) {
+            this.#commit(itemKeyValue, (current) => {
+              if (current.job?.id !== job.id) return
+              current.job.state = 'queued'
+              current.job.cursor = current.job.cursor ?? 0
+              if (
+                current.state === 'attention' &&
+                current.attentionReason?.startsWith('prompt delivery outcome') === true
+              ) {
+                current.state = 'working'
+                current.attentionReason = undefined
+              }
+            })
+          } else if (job.prompt !== undefined) {
+            this.#commit(itemKeyValue, (current) => {
+              if (current.job?.id !== job.id) return
+              current.job.state = 'dispatching'
+              current.state = 'working'
+              current.attentionReason = undefined
+            })
+            await this.#deliver(binding, itemKeyValue, job.id)
+            return
+          } else {
+            return
+          }
+        } else {
+          // A queued job is already accepted by the lead session; keep observing it.
+          if (
+            item.state === 'attention' &&
+            item.attentionReason?.startsWith('prompt delivery outcome') === true
+          ) {
+            this.#commit(itemKeyValue, (current) => {
+              current.state = 'working'
+              current.attentionReason = undefined
+            })
+          }
+          return
         }
+      }
+      item = this.#item(itemKeyValue) as WorkItemRecord
+      if (item.job !== undefined) return
+      this.#commit(itemKeyValue, (current) => {
+        if (current.phase === undefined) {
+          current.state = 'idle'
+          current.attentionReason = undefined
+          return
+        }
+        current.state = 'working'
+        current.attentionReason = undefined
+        if (current.pendingQuestion !== undefined) return
+        if (
+          current.pending === undefined ||
+          current.pending.phase !== current.phase ||
+          current.pending.generation !== current.generation
+        ) {
+          current.pending = {
+            key: `retry:${this.#now()}`,
+            phase: current.phase,
+            generation: current.generation,
+            reason: 'reconcile',
+          }
+        }
+      })
+      const updated = this.#item(itemKeyValue)
+      if (
+        updated !== undefined &&
+        updated.state === 'working' &&
+        updated.pending !== undefined &&
+        updated.pendingQuestion === undefined
+      ) {
+        await this.#dispatch(binding, itemKeyValue)
       }
     })
   }

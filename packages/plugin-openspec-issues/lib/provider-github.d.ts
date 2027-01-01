@@ -7,6 +7,7 @@ export interface GitHubAdapterOptions {
     readonly baseUrl?: string;
     readonly now?: () => number;
     readonly maxPages?: number;
+    readonly overlapMs?: number;
 }
 export declare class GitHubAdapter implements ProviderAdapter {
     #private;

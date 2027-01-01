@@ -14,6 +14,7 @@ export interface ReconcilerOptions {
     readonly timers?: TimerApi;
     readonly now?: () => number;
     readonly random?: () => number;
+    readonly assertOwnerCurrent?: () => void;
 }
 export declare class Reconciler {
     #private;
