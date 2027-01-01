@@ -930,7 +930,10 @@ export class OpenspecIssuesEngine {
                             entry.pendingQuestion?.consumedAnswers.push(comment.revision);
                         }
                         entry.pendingQuestion = undefined;
-                        entry.answeredQuestionIds = [...(entry.answeredQuestionIds ?? []).filter((id) => id !== question.id), question.id];
+                        entry.answeredQuestionIds = [
+                            ...(entry.answeredQuestionIds ?? []).filter((id) => id !== question.id),
+                            question.id,
+                        ];
                         entry.state = reviewed ? 'review' : 'working';
                         entry.pending = {
                             key: `answer:${answerKey}`,

@@ -3,7 +3,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  rmdirSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
@@ -231,5 +234,88 @@ describe('openspec issues local coordinator ownership', () => {
         .map((entry) => entry.output)
         .join(' '),
     ).toMatch(/coordinator/i)
+  })
+
+  it('yields exactly one lease when two contenders recover a stale guard and dead lock', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-stale-hook-'))
+    const guard = join(dir, 'owner.guard')
+    mkdirSync(guard)
+    writeFileSync(join(guard, 'token'), 'old-token', 'utf8')
+    const stale = new Date(Date.now() - 60_000)
+    utimesSync(guard, stale, stale)
+    writeFileSync(
+      join(dir, 'owner.lock'),
+      JSON.stringify({
+        ownerId: 'dead',
+        pid: 424242,
+        epoch: 4,
+        acquiredAt: '2027-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    writeFileSync(join(dir, 'owner.epoch.json'), '{"epoch":4}\n', 'utf8')
+
+    let winner: ReturnType<typeof acquireOwner> | undefined
+    let interleaved = false
+    expect(() =>
+      acquireOwner(dir, {
+        ownerId: 'late',
+        pid: 102,
+        isAlive: (pid) => pid !== 424242,
+        guardTimeoutMs: 100,
+        guardStaleMs: 2000,
+        onGuardStale: () => {
+          if (interleaved) return
+          interleaved = true
+          winner = acquireOwner(dir, {
+            ownerId: 'winner',
+            pid: 101,
+            isAlive: (pid) => pid !== 424242,
+            guardTimeoutMs: 500,
+          })
+        },
+      }),
+    ).toThrow(/another live coordinator/i)
+
+    if (winner === undefined) throw new Error('missing interleaved winner')
+    expect(winner.epoch).toBe(5)
+    winner.assertCurrent()
+    const lock = join(dir, 'owner.lock')
+    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ ownerId: 'winner', epoch: 5 })
+    expect(JSON.parse(readFileSync(join(dir, 'owner.epoch.json'), 'utf8'))).toEqual({ epoch: 5 })
+    winner.release()
+    expect(existsSync(guard)).toBe(false)
+  })
+
+  it('does not let a late recovery claim for an old token remove a fresh guard', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openspec-issues-owner-late-'))
+    const guard = join(dir, 'owner.guard')
+    mkdirSync(guard)
+    writeFileSync(join(guard, 'token'), 'old-token', 'utf8')
+    const stale = new Date(Date.now() - 60_000)
+    utimesSync(guard, stale, stale)
+
+    let replaced = false
+    expect(() =>
+      acquireOwner(dir, {
+        ownerId: 'late',
+        pid: 102,
+        guardTimeoutMs: 40,
+        guardStaleMs: 2000,
+        onGuardStale: () => {
+          if (replaced) return
+          replaced = true
+          unlinkSync(join(guard, 'token'))
+          rmdirSync(guard)
+          mkdirSync(guard)
+          writeFileSync(join(guard, 'token'), 'fresh-token', 'utf8')
+        },
+      }),
+    ).toThrow(/busy|coordinator/i)
+
+    expect(readFileSync(join(guard, 'token'), 'utf8')).toBe('fresh-token')
+    expect(existsSync(join(dir, 'owner.lock'))).toBe(false)
+    expect(existsSync(join(dir, 'owner.epoch.json'))).toBe(false)
+    expect(readdirSync(dir).sort()).toEqual(['owner.guard'])
   })
 })

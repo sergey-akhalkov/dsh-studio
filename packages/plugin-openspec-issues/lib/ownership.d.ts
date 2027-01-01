@@ -18,6 +18,11 @@ export interface AcquireOwnerOptions {
     renameSync?: (from: string, to: string) => void;
     guardTimeoutMs?: number;
     guardStaleMs?: number;
+    /** Test seam: runs after observing a stale guard and before creating its recovery claim. */
+    onGuardStale?: (guard: {
+        identity: string;
+        token?: string;
+    }) => void;
 }
 /** Acquire the one local writer lock and fence later work by a monotonic epoch. */
 export declare function acquireOwner(root: string, options?: AcquireOwnerOptions): OwnerLease;
