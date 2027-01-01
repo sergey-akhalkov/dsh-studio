@@ -1262,9 +1262,108 @@ function edgeExecutable(): string | undefined {
   )
 }
 
+let ownerBrowserProfile: string | undefined
+let ownerBrowserStarted = false
+
+async function navigateOwnerBrowser(url: string): Promise<void> {
+  const profile = ownerBrowserProfile
+  if (profile === undefined) throw new Error('owner browser was not started')
+  const portFile = join(profile, 'DevToolsActivePort')
+  let page: { readonly webSocketDebuggerUrl?: string } | undefined
+  let port = 0
+  for (let attempt = 0; attempt < 60 && page === undefined; attempt += 1) {
+    if (port === 0 && existsSync(portFile)) {
+      const first = readFileSync(portFile, 'utf8').split(/\r?\n/u)[0] ?? ''
+      const parsed = Number(first)
+      if (Number.isInteger(parsed) && parsed > 0) port = parsed
+    }
+    if (port > 0) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${String(port)}/json/list`)
+        const targets = (await response.json()) as Array<{
+          type?: string
+          webSocketDebuggerUrl?: string
+        }>
+        page = targets.find(
+          (target) => target.type === 'page' && typeof target.webSocketDebuggerUrl === 'string',
+        )
+      } catch {
+        // The debugging endpoint may not be listening yet.
+      }
+    }
+    if (page === undefined) await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
+  }
+  if (page?.webSocketDebuggerUrl === undefined) {
+    throw new Error('owner browser page is unavailable')
+  }
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const socket = new WebSocket(page.webSocketDebuggerUrl ?? '')
+    let nextId = 0
+    let done = false
+    const pending = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
+    const timer = setTimeout(() => {
+      settle(new Error('owner browser navigation timed out'))
+    }, 10_000)
+    const settle = (error?: Error): void => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      for (const waiter of pending.values()) {
+        if (error === undefined) waiter.resolve()
+        else waiter.reject(error)
+      }
+      pending.clear()
+      try {
+        socket.close()
+      } catch {
+        // The browser socket may already be closed.
+      }
+      if (error === undefined) resolvePromise()
+      else rejectPromise(error)
+    }
+    const send = (method: string, params: Record<string, unknown> = {}): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const id = ++nextId
+        pending.set(id, { resolve, reject })
+        socket.send(JSON.stringify({ id, method, params }))
+      })
+    socket.onopen = () => {
+      void (async () => {
+        try {
+          await send('Page.bringToFront')
+          await send('Page.navigate', { url })
+          settle()
+        } catch (error) {
+          settle(error instanceof Error ? error : new Error(String(error)))
+        }
+      })()
+    }
+    socket.onerror = () => settle(new Error('owner browser connection failed'))
+    socket.onclose = () => {
+      if (pending.size > 0) settle(new Error('owner browser connection closed'))
+    }
+    socket.onmessage = (event: MessageEvent) => {
+      try {
+        const body = JSON.parse(String(event.data)) as {
+          id?: number
+          error?: { message?: string }
+        }
+        if (typeof body.id !== 'number') return
+        const waiter = pending.get(body.id)
+        if (waiter === undefined) return
+        pending.delete(body.id)
+        if (body.error !== undefined) waiter.reject(new Error(body.error.message ?? 'CDP error'))
+        else waiter.resolve()
+      } catch {
+        // Ignore events that are not JSON-RPC responses.
+      }
+    }
+  })
+}
+
 /**
  * Interactive owner ceremonies cannot be synthesized: print the one-time URL,
- * open Microsoft Edge when available, and let the owner complete WebAuthn.
+ * open Microsoft Edge once, and reuse its tab for every subsequent WebAuthn prompt.
  */
 function openOwnerCeremonyPage(url: string, prompt: string): void {
   process.stdout.write(
@@ -1278,13 +1377,38 @@ function openOwnerCeremonyPage(url: string, prompt: string): void {
     return
   }
   try {
-    const child = spawn(edge, [url], { detached: true, stdio: 'ignore', windowsHide: false })
-    child.once('error', () => {
-      process.stdout.write(
-        'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
+    if (!ownerBrowserStarted) {
+      ownerBrowserStarted = true
+      ownerBrowserProfile = mkdtempSync(join(tmpdir(), 'dsh-acceptance-owner-edge-'))
+      const child = spawn(
+        edge,
+        [
+          '--remote-debugging-port=0',
+          `--user-data-dir=${ownerBrowserProfile}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--new-window',
+          url,
+        ],
+        { detached: true, stdio: 'ignore', windowsHide: false },
       )
+      child.once('error', () => {
+        process.stdout.write(
+          'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
+        )
+      })
+      child.unref()
+      return
+    }
+    void navigateOwnerBrowser(url).catch(() => {
+      try {
+        const child = spawn(edge, [url], { detached: true, stdio: 'ignore', windowsHide: false })
+        child.once('error', () => undefined)
+        child.unref()
+      } catch {
+        // The printed URL remains available for manual navigation.
+      }
     })
-    child.unref()
   } catch {
     process.stdout.write(
       'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
@@ -2487,10 +2611,15 @@ async function runClusterPipeline(
   let expectedHistoryArtifact: OperationHistoryArtifact | undefined
   let currentWebhookId = ''
   let writerRepo = ''
+  let mainRuntimeSupervisor: InstanceType<PluginLib['HindsightSupervisor']> | undefined
 
   const startClusterRuntime = async (
     root: string,
-  ): Promise<{ client: HindsightClient; port: number }> => {
+  ): Promise<{
+    client: HindsightClient
+    port: number
+    supervisor: InstanceType<PluginLib['HindsightSupervisor']>
+  }> => {
     runtimeRoots.push(root)
     const port = await freePort()
     const supervisor = new plugin.HindsightSupervisor({
@@ -2508,13 +2637,14 @@ async function runClusterPipeline(
     if (status.state !== 'ready') {
       throw new Error(`Hindsight runtime did not start: ${status.reason ?? status.state}`)
     }
-    return { client: new HindsightClient(port), port }
+    return { client: new HindsightClient(port), port, supervisor }
   }
 
   await harness.step('webhook-delivery-rotate-delete', 'webhook', async () => {
     const runtime = await startClusterRuntime(join(paths.ownedRoot, 'hindsight-main'))
     const client = runtime.client
     mainClient = client
+    mainRuntimeSupervisor = runtime.supervisor
     await client.createBank(bankId, {
       name: 'Acceptance cluster memory',
       mission: 'Durable acceptance memory for full generation and restore validation',
@@ -4307,6 +4437,11 @@ async function runClusterPipeline(
   })
 
   await harness.step('two-voter-failover-return', 'failover', async () => {
+    if (mainRuntimeSupervisor !== undefined) {
+      await mainRuntimeSupervisor.stop()
+      mainRuntimeSupervisor = undefined
+      await waitForAsync(async () => !(await canConnect('127.0.0.1', 5434)), 10_000, 250)
+    }
     const specs = pre.clusterPcs.map((entry) => parseAcceptancePeerSpec(entry))
     if (specs.some((spec) => spec === undefined) || specs.length !== 2) {
       throw new BlockedError(
