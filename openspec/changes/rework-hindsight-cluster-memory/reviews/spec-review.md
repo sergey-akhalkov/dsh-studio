@@ -148,11 +148,11 @@ Fresh read-only review of the owner-approved presentation deviations recorded in
 
 ## Independent Codex plan audit — 2027-01-02
 
-- **Reviewer/session**: Codex (subagent_codex), session `spec-reviewer-codex-hindsight`.
-- **Working tree**: D:\sa-gh\dsh-setup\.agents\worktrees\rework-hindsight-cluster-memory.
-- **Branch**: `hindsight-credential-reuse`.
-- **Audited commit**: `700bc9ee5c7a2a143dbdd11da26afe1096bdd4ff`.
-- **Verdict**: **FINDINGS** (plan/evidence consistency only; no code changes required).
+- Reviewer/session: Codex (subagent_codex), session `spec-reviewer-codex-hindsight`.
+- Working tree: D:\sa-gh\dsh-setup\.agents\worktrees\rework-hindsight-cluster-memory.
+- Branch: `hindsight-credential-reuse`.
+- Audited commit: `700bc9ee5c7a2a143dbdd11da26afe1096bdd4ff`.
+- Verdict: **FINDINGS** (plan/evidence consistency only; no code changes required).
 
 Findings at audit time:
 1. **P2 — live acceptance scope mismatch**: `design.md:198` required Windows owner acceptance on single-, two-, and three-PC setups, while `tasks.md:56` and the acceptance report's limitations describe standalone plus a two-PC failover run. Repaired by scoping design.md live acceptance to a standalone PC plus real two-PC failover with a test remote, and stating that three-or-more-voter ownership policies are covered by automated cross-package tests.
