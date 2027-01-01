@@ -259,6 +259,7 @@ export class GitHubAdapter implements ProviderAdapter {
   readonly #transport: HttpTransport
   readonly #getToken: () => Promise<string>
   readonly #baseUrl: string
+  readonly #graphqlUrl: string
   readonly #assertOwnerCurrent: (() => void) | undefined
   readonly #now: () => number
   readonly #maxPages: number
@@ -272,6 +273,16 @@ export class GitHubAdapter implements ProviderAdapter {
       options.baseUrl === undefined
         ? githubApiBaseUrl(options.server ?? 'github.com')
         : explicitBaseUrl(options.baseUrl)
+    if (options.server === undefined) {
+      this.#graphqlUrl = `${this.#baseUrl}/graphql`
+    } else {
+      const serverUrl = parseServerUrl(options.server, false)
+      const host = serverUrl.hostname.toLowerCase()
+      this.#graphqlUrl =
+        host === 'github.com' || host === 'www.github.com' || host === 'api.github.com'
+          ? 'https://api.github.com/graphql'
+          : `${serverUrl.origin}/api/graphql`
+    }
     this.#assertOwnerCurrent = options.assertOwnerCurrent
     this.#now = options.now ?? Date.now
     this.#maxPages = Math.max(1, Math.floor(options.maxPages ?? MAX_PAGES))
@@ -561,7 +572,7 @@ export class GitHubAdapter implements ProviderAdapter {
     const threads = new Map<number, ReviewThread>()
     let after: string | null = null
     for (let page = 1; page <= this.#maxPages; page += 1) {
-      const response = await this.#request('POST', '/graphql', {
+      const response = await this.#request('POST', this.#graphqlUrl, {
         query: REVIEW_THREADS_QUERY,
         variables: { owner, name, number, after },
       })

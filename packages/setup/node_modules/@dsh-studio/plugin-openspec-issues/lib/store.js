@@ -211,11 +211,36 @@ function validatePending(value, label) {
 }
 function validateBindingState(value, label) {
     const record = object(value, label);
-    onlyKeys(record, ['cursor', 'lastScanAt', 'lastFullSweepAt', 'backoffUntil', 'backoffMs', 'lastError'], label);
+    onlyKeys(record, [
+        'cursor',
+        'lastScanAt',
+        'lastFullSweepAt',
+        'backoffUntil',
+        'backoffMs',
+        'lastError',
+        'identity',
+        'actor',
+    ], label);
     for (const key of ['cursor', 'lastScanAt', 'lastFullSweepAt', 'backoffUntil', 'lastError']) {
         optionalString(record, key, label);
     }
     optionalInteger(record, 'backoffMs', label);
+    if (record.actor !== undefined &&
+        (typeof record.actor !== 'string' || record.actor.trim() === '')) {
+        invalid(`${label}.actor`);
+    }
+    if (record.identity !== undefined) {
+        const identity = object(record.identity, `${label}.identity`);
+        onlyKeys(identity, ['id', 'provider', 'server', 'scope', 'nodeId', 'workspaceId', 'targetBranch', 'agentPreset'], `${label}.identity`);
+        requiredString(identity, 'id', `${label}.identity`);
+        const provider = requiredString(identity, 'provider', `${label}.identity`);
+        if (provider !== 'github' && provider !== 'onedev') {
+            invalid(`${label}.identity.provider`);
+        }
+        for (const key of ['server', 'scope', 'nodeId', 'workspaceId', 'targetBranch', 'agentPreset']) {
+            requiredString(identity, key, `${label}.identity`);
+        }
+    }
 }
 function validateItem(value, label) {
     const record = object(value, label);
@@ -334,6 +359,10 @@ function assertState(value) {
         if (key === '')
             invalid('binding key is empty');
         validateBindingState(entry, 'bindings entry');
+        const identity = entry.identity;
+        if (identity !== undefined && identity.id !== key) {
+            invalid('binding identity id does not match its key');
+        }
     }
     for (const [key, entry] of Object.entries(items)) {
         if (key === '')

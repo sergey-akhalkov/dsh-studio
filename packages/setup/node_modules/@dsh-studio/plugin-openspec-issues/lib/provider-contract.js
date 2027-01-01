@@ -4,6 +4,7 @@ export const DEFAULT_CAPABILITIES = {
     editOwnComment: true,
     threadedReplies: false,
     labels: true,
+    labelEvents: true,
     pullRequests: true,
     mergeObservation: true,
     artifacts: false,

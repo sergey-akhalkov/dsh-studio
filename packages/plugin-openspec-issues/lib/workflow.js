@@ -17,8 +17,13 @@ export function decideIntent(labels, item) {
     const phase = phases[0];
     if (item === undefined)
         return { kind: 'accept', phase, nextIteration: false };
-    if (item.state === 'attention')
+    if (item.state === 'attention') {
+        if (item.sessionConfirmed !== true &&
+            item.attentionReason === 'multiple OpenSpec intent labels are present') {
+            return { kind: 'accept', phase, nextIteration: false };
+        }
         return { kind: 'none' };
+    }
     if (item.state === 'review' || (item.state === 'waiting-owner' && item.phase !== undefined)) {
         if (phase === item.phase)
             return { kind: 'none' };

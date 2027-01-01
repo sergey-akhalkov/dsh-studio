@@ -908,10 +908,21 @@ export class OpenspecIssuesEngine {
   ): Promise<void> {
     await this.#completePhase(binding, key, prNumber, phase)
     const before = this.#item(key) as WorkItemRecord
-    const pendingNext = before.intent
+    const adapter = this.#adapter(binding)
+    let pendingNext: Phase | undefined
+    try {
+      const actor = await this.#actor(binding, adapter)
+      const observed = await adapter.observeIssue(binding, before.issueNumber)
+      const actionable = await this.#actionableLabels(binding, adapter, observed, actor)
+      const intents = intentPhases(actionable)
+      if (intents.length === 1 && intents[0] !== phase) pendingNext = intents[0]
+    } catch {
+      pendingNext = undefined
+    }
     let startNext: Phase | undefined
     this.#commit(key, (current) => {
       current.state = 'done'
+      current.intent = undefined
       current.reviewed = false
       current.publicationEvidence = undefined
       current.generation += 1

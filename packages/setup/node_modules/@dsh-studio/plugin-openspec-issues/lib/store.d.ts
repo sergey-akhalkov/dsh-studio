@@ -1,3 +1,4 @@
+import type { BindingIdentity } from './config.js';
 import type { Phase } from './workflow-types.js';
 export interface BindingState {
     cursor?: string;
@@ -6,6 +7,8 @@ export interface BindingState {
     backoffUntil?: string;
     backoffMs?: number;
     lastError?: string;
+    identity?: BindingIdentity;
+    actor?: string;
 }
 export interface OutboxRecord {
     id: string;

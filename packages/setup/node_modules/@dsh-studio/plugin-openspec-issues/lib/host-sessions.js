@@ -1,3 +1,4 @@
+import { SessionHistoryUnavailableError, } from './sessions.js';
 /** Native DSH session bridge; it does not introduce a second model runtime. */
 export class HostSessionDriver {
     #get;
@@ -69,7 +70,7 @@ export class HostSessionDriver {
         this.#check();
         return { sessionId: actual };
     }
-    async events(sessionId) {
+    async events(sessionId, _afterSeq) {
         this.#check();
         const live = this.#live()?.get?.(sessionId);
         if (live?.snapshotEvents !== undefined) {
@@ -78,19 +79,25 @@ export class HostSessionDriver {
             return events;
         }
         const query = this.#query();
-        if (query?.readSession !== undefined) {
-            let events;
-            try {
-                events = (await query.readSession(sessionId)).events ?? [];
-            }
-            catch {
-                events = [];
-            }
+        if (query?.readSession === undefined) {
             this.#check();
-            return events;
+            throw new SessionHistoryUnavailableError();
         }
+        let result;
+        try {
+            result = await query.readSession(sessionId);
+        }
+        catch {
+            this.#check();
+            throw new SessionHistoryUnavailableError();
+        }
+        if (result === undefined || result === null) {
+            this.#check();
+            throw new SessionHistoryUnavailableError();
+        }
+        const events = result.events ?? [];
         this.#check();
-        return [];
+        return events;
     }
     async prompt(sessionId, requestId, text) {
         this.#check();
@@ -99,9 +106,18 @@ export class HostSessionDriver {
             this.#check();
             return { outcome: 'refused', code: 'session-service-unavailable' };
         }
-        const before = await this.events(sessionId);
-        this.#check();
-        const cursor = before.reduce((max, event) => Math.max(max, event.seq), 0);
+        let cursor = 0;
+        try {
+            const before = await this.events(sessionId);
+            this.#check();
+            cursor = before.reduce((max, event) => Math.max(max, event.seq), 0);
+        }
+        catch (error) {
+            if (!(error instanceof SessionHistoryUnavailableError))
+                throw error;
+            this.#check();
+            cursor = 0;
+        }
         this.#check();
         let result;
         try {

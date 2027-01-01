@@ -18,7 +18,11 @@ export interface SessionDriver {
     }>;
     exists(sessionId: string): Promise<boolean>;
     prompt(sessionId: string, requestId: string, text: string): Promise<SessionPromptResult>;
+    /** Throws when history availability cannot be established; [] proves there are no events. */
     events(sessionId: string, afterSeq: number): Promise<readonly SessionEvent[]>;
+}
+export declare class SessionHistoryUnavailableError extends Error {
+    constructor(message?: string);
 }
 export declare function promptCompletion(events: readonly SessionEvent[], requestId: string, afterSeq: number): {
     readonly found: boolean;

@@ -31,7 +31,15 @@ export function decideIntent(labels: readonly string[], item?: WorkItemRecord): 
   if (phases.length > 1) return { kind: 'conflict', phases }
   const phase = phases[0] as Phase
   if (item === undefined) return { kind: 'accept', phase, nextIteration: false }
-  if (item.state === 'attention') return { kind: 'none' }
+  if (item.state === 'attention') {
+    if (
+      item.sessionConfirmed !== true &&
+      item.attentionReason === 'multiple OpenSpec intent labels are present'
+    ) {
+      return { kind: 'accept', phase, nextIteration: false }
+    }
+    return { kind: 'none' }
+  }
   if (item.state === 'review' || (item.state === 'waiting-owner' && item.phase !== undefined)) {
     if (phase === item.phase) return { kind: 'none' }
     if (item.phase === 'explore') return { kind: 'accept', phase, nextIteration: false }
