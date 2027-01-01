@@ -6,7 +6,7 @@
 - **Reviewer**: Codex (`subagent_codex`, round 5); earlier rounds `spec-reviewer-r14`, `spec-reviewer-r13`, `spec-reviewer-r12`, `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
 - **Session**: `spec-reviewer-codex-r5` (latest audit)
 - **Latest verdict**: PASS (Codex round 5)
-- **Reviewed commit**: `52a2427ae4dc1a94c2b5cacfc57d9dc8fda12382`
+- **Reviewed commit**: 52a2427ae4dc1a94c2b5cacfc57d9dc8fda12382
 - **Current status**: Independent Codex round 5 at `52a2427ae` returned **PASS** on plan and evidence-record consistency. All prior findings are closed: live acceptance scope fits standalone + two real PCs with 3+ voter policies automated; tasks 5.2–5.8 are complete; acceptance is 30/30 at `5089e6e47`; owner-approved deviations are covered by round 14; requirements/scenarios are 73/297 (including 175 Hindsight); PR #144 is open, mergeable at this HEAD, and GIF is attached. Read-only audit; no code, tests or build rerun by Codex.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
