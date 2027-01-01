@@ -2933,11 +2933,12 @@ async function runClusterPipeline(
       )
     }
     const commit = published.commit
+    const publishedManifest = published.manifest ?? build.manifest
     const readback = await plugin.readGenerationAtCommit(writerRepo, commit)
     if (
-      readback.manifest.snapshot.generationId !== build.manifest.snapshot.generationId ||
-      readback.manifest.snapshot.contentHash !== build.manifest.snapshot.contentHash ||
-      readback.manifest.operationHistory.checksum !== build.manifest.operationHistory.checksum ||
+      readback.manifest.snapshot.generationId !== publishedManifest.snapshot.generationId ||
+      readback.manifest.snapshot.contentHash !== publishedManifest.snapshot.contentHash ||
+      readback.manifest.operationHistory.checksum !== publishedManifest.operationHistory.checksum ||
       readback.files.size !== build.files.size
     ) {
       throw new Error('published Git generation readback does not match the built generation')
@@ -2946,29 +2947,34 @@ async function runClusterPipeline(
     if (commits[0] !== commit) {
       throw new Error('published generation is not the remote branch head')
     }
-    finalManifest = build.manifest
+    finalManifest = publishedManifest
     expectedHistoryArtifact = artifact
     buildFilesToScan.push(build.files)
     rawExportEntries = undefined
-    const summary = generationSummaryFromBuild('full-generation', build, commit, true)
+    const summary = generationSummaryFromBuild(
+      'full-generation',
+      { ...build, manifest: publishedManifest },
+      commit,
+      true,
+    )
     harness.state.generations.push(summary)
     harness.state.operationHistory = {
       statusCounts: artifactSummary.statusCounts,
       entries: artifactSummary.entries,
-      artifactChecksum: build.manifest.operationHistory.checksum,
+      artifactChecksum: publishedManifest.operationHistory.checksum,
     }
     harness.setDetails('full-generation-publish', {
-      generationId: build.manifest.snapshot.generationId,
+      generationId: publishedManifest.snapshot.generationId,
       commit,
-      parentId: build.manifest.snapshot.parentId,
-      contentHash: build.manifest.snapshot.contentHash,
-      logicalClock: build.manifest.snapshot.logicalClock,
-      writerNodeId: build.manifest.snapshot.writer.nodeId,
+      parentId: publishedManifest.snapshot.parentId,
+      contentHash: publishedManifest.snapshot.contentHash,
+      logicalClock: publishedManifest.snapshot.logicalClock,
+      writerNodeId: publishedManifest.snapshot.writer.nodeId,
       checksumCount: summary.checksumCount,
       checksumsDigest: summary.checksumsDigest,
       operationHistoryEntries: artifactSummary.entries,
       operationHistoryStatusCounts: artifactSummary.statusCounts,
-      operationHistoryChecksum: build.manifest.operationHistory.checksum,
+      operationHistoryChecksum: publishedManifest.operationHistory.checksum,
       banks: summary.banks,
       published: true,
       sanitizedArchiveLiveRows: 0,
