@@ -196,6 +196,7 @@ describe('ClusterSecretProvisioner', () => {
     )
     for (const key of recipientDsh.records.keys()) {
       expect(key.startsWith('dsh-studio-remote-agents/secret-')).toBe(true)
+      expect(key).toMatch(/^[a-z0-9-]+\/[a-z0-9-]+$/)
       expect(key).not.toContain(LLM_KEY)
       expect(key).not.toContain(WEBHOOK_SECRET)
     }

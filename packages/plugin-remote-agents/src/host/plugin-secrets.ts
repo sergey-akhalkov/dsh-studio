@@ -99,6 +99,7 @@ export const PLUGIN_SECRET_RPC_METHODS = {
 
 const SECRET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,32}\/[a-z0-9][a-z0-9._-]{0,64}$/
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/
+const DSH_RECORD_KEY_PATTERN = /^[a-z0-9-]+\/[a-z0-9-]+$/
 const FETCH_TIMEOUT_MS = 5000
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -174,7 +175,13 @@ export function createDshSecretStore(
   credentials: () => DshCredentialsServiceLike | undefined,
 ): PluginSecretStore {
   const keyOf = (secretId: string) =>
+    `dsh-studio-remote-agents/secret-${Buffer.from(secretId, 'utf8').toString('hex')}`
+  const legacyKeyOf = (secretId: string) =>
     `dsh-studio-remote-agents/secret-${Buffer.from(secretId, 'utf8').toString('base64url')}`
+  const readableLegacyKey = (secretId: string): string | undefined => {
+    const legacy = legacyKeyOf(secretId)
+    return legacy !== keyOf(secretId) && DSH_RECORD_KEY_PATTERN.test(legacy) ? legacy : undefined
+  }
   const requireStore = () => {
     const service = credentials()
     if (service === undefined) {
@@ -184,7 +191,11 @@ export function createDshSecretStore(
   }
   return {
     async read(secretId) {
-      const record = await requireStore().readRecord(keyOf(secretId))
+      const service = requireStore()
+      const legacy = readableLegacyKey(secretId)
+      const record =
+        (await service.readRecord(keyOf(secretId))) ??
+        (legacy === undefined ? undefined : await service.readRecord(legacy))
       if (record === undefined) return undefined
       if (record.kind !== 'api-key' || typeof record.key !== 'string') {
         throw new ClusterError('invalid-state', 'stored credential record is unusable')
@@ -198,10 +209,17 @@ export function createDshSecretStore(
       if (stored?.kind !== 'api-key' || stored.key !== value) {
         throw new ClusterError('invalid-state', 'DSH credentials store did not retain the secret')
       }
+      const legacy = readableLegacyKey(secretId)
+      if (legacy !== undefined && service.deleteRecord !== undefined) {
+        await service.deleteRecord(legacy)
+      }
     },
     async remove(secretId) {
       const service = requireStore()
-      if (service.deleteRecord !== undefined) await service.deleteRecord(keyOf(secretId))
+      if (service.deleteRecord === undefined) return
+      await service.deleteRecord(keyOf(secretId))
+      const legacy = readableLegacyKey(secretId)
+      if (legacy !== undefined) await service.deleteRecord(legacy)
     },
   }
 }
