@@ -447,11 +447,20 @@ export async function startAcceptanceNode(
   const status = async (): Promise<AcceptanceNodeStatus> => {
     const clusterStatus = runtime.cluster.status()
     const pluginStatus = runtime.plugins.status()
-    const hindsightStatus = await activeController.workflow.getStatus()
+    const owners = record(pluginStatus.owners)
+    const memoryOwner = record(owners['memory-writer']).ownerNodeId
+    const currentWriter =
+      typeof pluginStatus.currentWriter === 'string'
+        ? pluginStatus.currentWriter
+        : runtime.plugins.currentWriter('memory-writer')
+    const localOwner =
+      (typeof memoryOwner === 'string' ? memoryOwner : currentWriter) === options.nodeId
     const local = await probeLocalRuntime(options.hindsightPort)
-    const recall = local.healthy
-      ? await probeRecall(options.hindsightPort, options.probe)
-      : { matched: false }
+    const recall =
+      local.healthy && localOwner
+        ? await probeRecall(options.gatewayPort, options.probe)
+        : { matched: false }
+    const hindsightStatus = await activeController.workflow.getStatus()
     const gateway = await httpJson(`http://127.0.0.1:${String(options.gatewayPort)}/health`, {
       method: 'GET',
     })
@@ -480,10 +489,7 @@ export async function startAcceptanceNode(
         ownerConfigured: clusterStatus.ownerConfigured === true,
         ownerRevision: clusterStatus.ownerRevision ?? 0,
         owners: pluginStatus.owners ?? {},
-        currentWriter:
-          typeof pluginStatus.currentWriter === 'string'
-            ? pluginStatus.currentWriter
-            : runtime.plugins.currentWriter('memory-writer'),
+        currentWriter,
       },
       hindsight: {
         state: typeof hindsightStatus.state === 'string' ? hindsightStatus.state : 'unknown',
