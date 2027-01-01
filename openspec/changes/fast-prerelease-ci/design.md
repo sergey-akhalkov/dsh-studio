@@ -47,12 +47,12 @@ The shipped-version comparison, commit checks, and strict channel classifier alr
 
 `validate` depends on `prepare` and has `if: needs.prepare.outputs.validation_mode != 'skip'`. The DSH matrix is resolved only for non-skip modes; a skipped route does not need the registry lookup.
 
-`gate` then needs both `prepare` and `validate`. Its release-event condition remains limited to main pushes and recovery dispatches, but it must use `always()` and `!cancelled()` so a skipped dependency does not skip the gate. Publication is permitted only for one of two exact states:
+`gate` then needs both `prepare` and `validate`. Its release-event condition remains limited to main pushes and recovery dispatches, but it must use `always()` and `!cancelled()` so a skipped dependency does not skip the gate. Publication is permitted only when `needs.prepare.result == 'success'` and one of two exact states holds:
 
 - `validation_mode == 'skip'` and `validate.result == 'skipped'`;
-- `validation_mode != 'skip'` and `validate.result == 'success'`.
+- `validation_mode` is exactly `full` or `affected` and `validate.result == 'success'`.
 
-Any failed, cancelled, or unexpected validation result prevents the gate from running. This avoids turning a failed stable check into permission to publish. Existing `gate` outputs, `publish`, `release`, and stable-only `close-issues` remain unchanged.
+Any failed or cancelled prepare, empty or unknown mode, and failed, cancelled, or unexpected validation result prevents the gate from running. This avoids turning a failed stable check into permission to publish. Existing `gate` outputs, `publish`, `release`, and stable-only `close-issues` remain unchanged.
 
 ### Preserve Hindsight on the fast route
 
@@ -82,4 +82,4 @@ The fast route publishes committed packages; it cannot rebuild or repair the rel
 
 ## Migration Plan
 
-No data or package migration is required. Implement the policy and workflow change, update the workflow and policy tests, update the three accepted specs and `AGENTS.md`, then run the narrow tests, the repository/static checks required for the implementation, and the normal release verification. Rollback is a revert of the workflow, policy, tests, and guidance; existing tags, releases, and market history are untouched.
+No data or package migration is required. Implement the policy and workflow change, update the workflow and policy tests, update the delta specs and `AGENTS.md`, then run the narrow tests, the repository/static checks required for the implementation, and the normal release verification. Accepted `openspec/specs/` are synchronized from the delta specs during archive after merge and release. Rollback is a revert of the workflow, policy, tests, and guidance; existing tags, releases, and market history are untouched.

@@ -79,7 +79,15 @@ The setup bundle's patch MUST be generated from per-plugin composition fragments
 
 ### Requirement: Compatibility declaration and release gate
 
-Every published package SHALL declare an open-floor `engines.dsh` range as the installer's only allowlist, with no exact-version list. The installer MUST reject versions below the floor before changes. Stable releases MUST pass composition and installer exercises on the newest compatible published stable or rc DSH; prereleases keep the range and installer enforcement without those CI exercises. The floor and runtime MUST NOT add matrix entries. Registry failure MUST block stable validation, naming the lookup.
+Every published package SHALL declare an `engines.dsh` range covering supported DSH versions, with an
+open floor (no upper ceiling) so newer DSH versions need no package release. That range MUST be the
+installer's only version allowlist; the repository MUST NOT keep a separate exact-version list. The
+installer SHALL accept every DSH version at or above the floor and MUST reject every version below it
+before changing anything, naming the range and the next action. Stable releases MUST pass composition
+and throwaway-installer exercises for the newest published DSH version satisfying the range, whether
+stable or rc; alpha and RC keep the range and installer enforcement without those CI exercises. The
+floor and runtime MUST NOT add matrix entries. Registry lookup failure MUST block stable validation,
+naming the unavailable lookup instead of falling back to a lower-bound matrix.
 
 #### Scenario: Unsupported runtime
 
@@ -94,7 +102,7 @@ Every published package SHALL declare an open-floor `engines.dsh` range as the i
 #### Scenario: Installer preflight
 
 - **WHEN** the installer runs on a DSH version outside the range
-- **THEN** it reports the range and changes nothing
+- **THEN** it reports the range and the next action and changes nothing
 
 #### Scenario: In-range prerelease accepted
 
@@ -104,7 +112,7 @@ Every published package SHALL declare an open-floor `engines.dsh` range as the i
 #### Scenario: Below the floor rejected
 
 - **WHEN** the installed DSH version sorts below the range's lower bound (for example `0.2.1-rc.2`)
-- **THEN** the installer reports the range and changes nothing
+- **THEN** the installer reports the range and the next action and changes nothing
 
 #### Scenario: Newer than the floor accepted
 
@@ -120,7 +128,7 @@ Every published package SHALL declare an open-floor `engines.dsh` range as the i
 #### Scenario: Registry unavailable during validation
 
 - **WHEN** the published-version lookup fails during stable validation
-- **THEN** the versions job fails with the lookup error and stable publication is blocked until the newest version can be resolved
+- **THEN** the prepare job fails with the lookup error and stable publication is blocked until the newest version can be resolved
 
 #### Scenario: Prerelease does not run compatibility exercises
 
