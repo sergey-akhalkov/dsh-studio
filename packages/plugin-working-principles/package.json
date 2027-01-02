@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-working-principles",
-  "version": "11.1.1-rc.2",
+  "version": "11.1.1-rc.3",
   "description": "Universal decision-question rule and minimal always-on fallback contract, plus the on-demand verify-change skill",
   "license": "MIT",
   "icon": "./icon.svg",

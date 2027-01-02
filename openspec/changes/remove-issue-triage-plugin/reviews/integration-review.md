@@ -33,6 +33,15 @@ the conflict resolution kept deletion and dropped the plugin from the merged set
 delta/conformance mapping still covers all 8 removed requirements and 12 scenarios, and the
 Hindsight gate reports a verified pass report.
 
+## Round 4 — reviewer `integration-reviewer-4`, commit `2e08beda462008d8cc3480bbdf24a90e6ad39006`
+
+Verdict: PASS, no findings. This review covers the post-rc.2 dogfood follow-up (`e738d895d`,
+retiring the `dsh-studio-issue-triage` owner row in `scripts/lib/dogfood.ts` with its regression
+test) and the `v11.1.1-rc.3` release tree: the fix is in scope, dogfood passes the full install.ps1
+round-trip against a copy of the desktop profile, all 8 removed requirements and 12 scenarios remain
+mapped in `reviews/conformance.md`, and the plugin stays absent from live code and generated
+outputs.
+
 ## Coverage
 
 - All 8 removed requirements and all 12 removed scenarios have `met (retired)` evidence in
