@@ -239,7 +239,11 @@ Before creating a hypothesis issue, the publisher SHALL acquire an exclusive cla
 
 #### Scenario: Create response is lost
 - **WHEN** the claim holder created the issue but received no response
-- **THEN** its pre-submission create receipt stays in `create_unknown`, it reads back the marker, records the issue if found and sends no second create request
+- **THEN** its pre-submission create receipt stays in `create_unknown`, it reads back the marker, binds the issue if found and sends no second create request
+
+#### Scenario: Bound issue resumes later
+- **WHEN** a hypothesis is `bound` to its issue and any later firing or newly assigned holder runs
+- **THEN** it may update or repair that issue only and MUST NOT clear or create under a new receipt
 
 #### Scenario: First create is still in flight during recovery
 - **WHEN** the first create is delayed, read-back is still empty and the claim is assigned to a recovery writer for any reason
@@ -249,9 +253,17 @@ Before creating a hypothesis issue, the publisher SHALL acquire an exclusive cla
 - **WHEN** a create has an unknown outcome and no definitive failure proof or verified idempotency contract exists
 - **THEN** the hypothesis stays blocked with `create_unknown`, and an empty inventory alone never clears it or permits another create
 
-#### Scenario: Definitive rejection or owner proof
-- **WHEN** the tracker definitively rejected the request before creation, or the owner records authoritative evidence that the previous request cannot create and no issue exists
+#### Scenario: Present absence with unfinished request
+- **WHEN** read-back currently shows no issue but the previous request is not proven finished without creation and unable to create later
+- **THEN** the receipt is not cleared and no create is sent, including after claim reassignment
+
+#### Scenario: Proven no-issue completion
+- **WHEN** the tracker definitively rejected the request before creation, or the owner records authoritative evidence that the previous request finished without creating and cannot create later
 - **THEN** the receipt may be cleared and creation may resume with a new receipt under the verified holder
+
+#### Scenario: Verified idempotent retry
+- **WHEN** the tracker has a verified idempotency contract for issue creation
+- **THEN** the holder may retry with the same idempotency key without clearing the receipt, and the successful response binds the single resulting issue
 
 #### Scenario: Unreachable holder is replaced
 - **WHEN** the owner confirms the former holder process stopped and reassigns its claim to a recovery writer
