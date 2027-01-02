@@ -53,8 +53,6 @@
         hindsightPort: 43111
     - id: dsh-studio-huashu-design
       name: "@dsh-studio/plugin-huashu-design"
-    - id: dsh-studio-issue-triage
-      name: "@dsh-studio/plugin-issue-triage"
     - id: dsh-studio-loop-guard
       name: "@dsh-studio/plugin-loop-guard"
       config:

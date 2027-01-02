@@ -12,7 +12,6 @@
     { "path": "./packages/plugin-goal-loop" },
     { "path": "./packages/plugin-hindsight" },
     { "path": "./packages/plugin-huashu-design" },
-    { "path": "./packages/plugin-issue-triage" },
     { "path": "./packages/plugin-loop-guard" },
     { "path": "./packages/plugin-observability" },
     { "path": "./packages/plugin-onedev-cli" },

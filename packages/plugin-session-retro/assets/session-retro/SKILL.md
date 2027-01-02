@@ -22,8 +22,7 @@ publishes a report anywhere. The owner controls activation and cadence.
 Use it when the owner's weekly Harness task for this repository runs in a fresh session, or when the
 owner explicitly asks for a retrospective window.
 
-Do not use it to fix an issue, triage the open backlog (that is `issue-triage`), review a change, or
-run interactively mid-task. One run is one window.
+Do not use it to fix an issue, review a change, or run interactively mid-task. One run is one window.
 
 ## Preflight
 

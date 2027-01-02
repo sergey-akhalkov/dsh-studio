@@ -33,7 +33,6 @@
     "dsh-studio-goal-loop": true,
     "dsh-studio-hindsight": true,
     "dsh-studio-huashu-design": true,
-    "dsh-studio-issue-triage": false,
     "dsh-studio-loop-guard": true,
     "dsh-studio-observability": false,
     "dsh-studio-onedev-cli": true,

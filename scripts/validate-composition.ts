@@ -416,14 +416,7 @@ function main(): number {
         }
       })
 
-      step('compose the issue-triage row enabled with no configuration', () => {
-        const row = rowBlock(dump.stdout, 'dsh-studio-issue-triage')
-        if (row === '') throw new Error('issue-triage row is missing')
-        if (rowHasLine(row, 'disabled: true')) throw new Error('issue-triage row is disabled')
-        if (row.includes('config:')) throw new Error('the setup shipped issue-triage configuration')
-      })
-
-      step('ship no removed workflow, delegation, or codex-subagent row', () => {
+      step('ship no removed workflow, delegation, codex-subagent, or issue-triage row', () => {
         if (rowBlock(dump.stdout, 'dsh-setup-delegation-rules') !== '') {
           throw new Error('the removed delegation-rules row is still mounted')
         }
@@ -433,35 +426,13 @@ function main(): number {
         if (rowBlock(dump.stdout, 'dsh-studio-workflows') !== '') {
           throw new Error('the removed workflows row is still mounted')
         }
+        if (rowBlock(dump.stdout, 'dsh-studio-issue-triage') !== '') {
+          throw new Error('the removed issue-triage row is still mounted')
+        }
       })
 
       step('ship no removed Lazy MCP row and no static adapter', () => {
         assertNoRemovedMcpComposition(dump.stdout, 'fresh profile')
-      })
-
-      const overlay = (name: string, text: string): string => {
-        const path = join(home, name)
-        writeFileSync(path, text, 'utf8')
-        return path
-      }
-      const issueTriageDisabled = run(
-        base,
-        [
-          '--profile',
-          'ci',
-          '--patch',
-          overlay('issue-triage-disabled.yml', '- id: dsh-studio-issue-triage\n  disabled: true\n'),
-          '--dump-config',
-        ],
-        env,
-      )
-      step('compose the issue-triage row disabled by a profile patch', () => {
-        if (issueTriageDisabled.status !== 0) throw failure(issueTriageDisabled)
-        const row = rowBlock(issueTriageDisabled.stdout, 'dsh-studio-issue-triage')
-        if (!rowHasLine(row, 'disabled: true')) {
-          throw new Error('profile disabled:true did not disable the issue-triage row')
-        }
-        if (row.includes('config:')) throw new Error('the disabled row carries configuration')
       })
 
       step('compose the Hindsight row with managed runtime defaults', () => {

@@ -424,43 +424,6 @@ function implementationProse(text: string): string {
   return scanCitations(text).prose.replace(MEDIA_FILENAME, ' ')
 }
 
-interface DraftRecord {
-  /** True once the interface draft carries a `mockup:` line. */
-  readonly declared: boolean
-  /** The approved original path, or null for an explicit `mockup: none`. */
-  readonly path: string | null
-  /** A malformed mockup value that must fail; only an explicit `none` skips validation. */
-  readonly error: string | null
-}
-
-function draftRecord(root: string, name: string): DraftRecord {
-  const draftPath = `.dsh/issue-triage/drafts/${name}/interface.md`
-  const text = readText(root, draftPath)
-  if (text === undefined || MOCKUP_LINE.exec(text) === null) {
-    return { declared: false, path: null, error: null }
-  }
-  const machine = machineValue(text, MOCKUP_LINE)
-  if (machine.invalid || machine.value === null) {
-    return {
-      declared: true,
-      path: null,
-      error: `${draftPath} \`mockup:\` is malformed; use exactly one plain path, one inline-code path, or \`none\``,
-    }
-  }
-  if (machine.value.toLowerCase() === 'none') {
-    return { declared: true, path: null, error: null }
-  }
-  const canonical = workspaceRelativePath(root, machine.value)
-  if (canonical === null) {
-    return {
-      declared: true,
-      path: null,
-      error: `${draftPath} \`mockup:\` ${machine.value} is outside the workspace; record a path inside the repository`,
-    }
-  }
-  return { declared: true, path: canonical, error: null }
-}
-
 /** Non-README files already present under the change's mockups directory. */
 function orphanMockupFiles(root: string, changeDir: string): string[] {
   const directory = join(root, changeDir, 'mockups')
@@ -480,30 +443,13 @@ function workspaceRelativePath(root: string, recorded: string): string | null {
 }
 
 /**
- * Check one recorded capture; the draft path (when present) is the approved
- * original, and the README supplies the machine lines and tracked copy.
+ * Check the change's recorded capture; the README supplies the machine lines,
+ * checklist, and tracked copy, and its optional source names the approved original.
  */
-function checkCapture(
-  root: string,
-  name: string,
-  readme: string | undefined,
-  draftPath: string | null,
-): DesignMockupResult {
+function checkCapture(root: string, name: string, readme: string): DesignMockupResult {
   const changeDir = `openspec/changes/${name}`
   const readmePath = `${changeDir}/mockups/README.md`
   const problems: string[] = []
-
-  if (readme === undefined) {
-    problems.push(
-      `missing ${readmePath}; add the \`mockup: mockups/<tracked copy file>\` and optional \`source:\` machine lines plus the checklist`,
-    )
-    if (draftPath !== null) {
-      problems.push(
-        `missing tracked mockup copy under ${changeDir}/mockups/ for the draft-approved ${draftPath}`,
-      )
-    }
-    return { recorded: draftPath ?? readmePath, problems }
-  }
 
   const copyMachine = machineValue(readme, MOCKUP_LINE)
   const sourceMachine = machineValue(readme, SOURCE_LINE)
@@ -516,7 +462,7 @@ function checkCapture(
       : null
   const copyName = copyPath === null ? null : basename(copyPath)
   const source = sourceValue === null ? null : workspaceRelativePath(root, sourceValue)
-  const approved = draftPath ?? source
+  const approved = source
 
   if (copyMachine.invalid) {
     problems.push(
@@ -542,12 +488,6 @@ function checkCapture(
   if (sourceValue !== null && source === null) {
     problems.push(
       `${readmePath} \`source:\` ${sourceValue} is outside the workspace; record a path inside the repository`,
-    )
-  }
-
-  if (draftPath !== null && sourceValue !== null && source !== null && source !== draftPath) {
-    problems.push(
-      `${readmePath} source ${sourceValue} does not identify the draft-approved ${draftPath}; the tracked copy is stale`,
     )
   }
 
@@ -651,7 +591,7 @@ function checkCapture(
     )
   }
 
-  return { recorded: copyPath ?? draftPath ?? readmePath, problems }
+  return { recorded: copyPath ?? readmePath, problems }
 }
 
 /**
@@ -664,14 +604,8 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
   if (!CHANGE_NAME.test(name)) throw new Error(`change name must be kebab-case: ${name}`)
   const changeDir = `openspec/changes/${name}`
   const readmePath = `${changeDir}/mockups/README.md`
-  const draft = draftRecord(root, name)
-  if (draft.error !== null) {
-    return { recorded: `.dsh/issue-triage/drafts/${name}/interface.md`, problems: [draft.error] }
-  }
-  if (draft.declared && draft.path === null) return { recorded: null, problems: [] }
   const readme = readText(root, readmePath)
-  if (draft.declared && draft.path !== null) return checkCapture(root, name, readme, draft.path)
-  if (readme !== undefined) return checkCapture(root, name, readme, null)
+  if (readme !== undefined) return checkCapture(root, name, readme)
   const orphans = orphanMockupFiles(root, changeDir)
   if (orphans.length === 0) return { recorded: null, problems: [] }
   return {

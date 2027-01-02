@@ -25,10 +25,6 @@ function workspace(): string {
 
 const CHANGE_DIR = `openspec/changes/${NAME}`
 
-function draft(root: string, value: string): void {
-  write(root, `.dsh/issue-triage/drafts/${NAME}/interface.md`, `# Interface\n\nmockup: ${value}\n`)
-}
-
 function captured(root: string, extension = 'html'): void {
   const copy = `mockups/review.${extension}`
   write(
@@ -70,101 +66,28 @@ describe('strict mockup capture contract', () => {
     expect(checkDesignMockups(workspace(), NAME)).toEqual({ recorded: null, problems: [] })
   })
 
-  it('requires the README and copy when the draft records a mockup', () => {
+  it('ignores a legacy issue-triage draft record and validates only the README record', () => {
     const root = workspace()
-    draft(root, '.dsh/design/panel.html')
-    write(root, '.dsh/design/panel.html', 'approved')
+    captured(root)
+    write(
+      root,
+      `.dsh/issue-triage/drafts/${NAME}/interface.md`,
+      '# Interface\n\nmockup: .dsh/design/other.html\n',
+    )
     const result = checkDesignMockups(root, NAME)
-    expect(result.recorded).not.toBeNull()
-    expect(result.problems.join('\n')).toContain('missing')
-    expect(result.problems.join('\n')).toContain('README.md')
-    expect(result.problems.join('\n')).toContain('mockup copy')
-    expect(main([NAME], root)).toBe(1)
-
-    const withReadme = workspace()
-    captured(withReadme)
-    draft(withReadme, '.dsh/design/review.html')
-    expect(checkDesignMockups(withReadme, NAME).problems).toEqual([])
-    expect(main([NAME], withReadme)).toBe(0)
+    expect(result.recorded).toBe(`${CHANGE_DIR}/mockups/review.html`)
+    expect(result.problems).toEqual([])
   })
 
-  it('fails a stale copy when the draft names a newer approved mockup', () => {
-    const root = workspace()
-    captured(root)
-    draft(root, '.dsh/design/newer.html')
-    write(root, '.dsh/design/newer.html', 'newer-bytes')
-    const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain('does not identify the draft-approved')
-    expect(main([NAME], root)).toBe(1)
-  })
-
-  it('passes an explicit mockup: none without requiring a copy', () => {
-    const root = workspace()
-    captured(root)
-    draft(root, 'none')
-    expect(checkDesignMockups(root, NAME)).toEqual({ recorded: null, problems: [] })
-    expect(main([NAME], root)).toBe(0)
-  })
-
-  it('passes a fresh clone README and fails an unrecorded orphan mockup', () => {
-    const fresh = workspace()
-    captured(fresh)
-    rmSync(join(fresh, '.dsh'), { recursive: true, force: true })
-    expect(checkDesignMockups(fresh, NAME).problems).toEqual([])
-    expect(main([NAME], fresh)).toBe(0)
-
+  it('passes a recorded README and fails an unrecorded orphan mockup', () => {
     const orphan = workspace()
     captured(orphan)
-    rmSync(join(orphan, '.dsh'), { recursive: true, force: true })
     rmSync(join(orphan, `${CHANGE_DIR}/mockups/README.md`))
     expect(checkDesignMockups(orphan, NAME).problems.join('\n')).toContain('README.md')
     expect(main([NAME], orphan)).toBe(1)
   })
 
-  it('fails a malformed draft mockup value instead of reporting no mockup', () => {
-    for (const value of [
-      '`.dsh/design/review.html` extra',
-      '[approved](.dsh/design/review.html)',
-    ]) {
-      const root = workspace()
-      draft(root, value)
-      const result = checkDesignMockups(root, NAME)
-      expect(result.recorded, value).not.toBeNull()
-      expect(result.problems.join('\n'), value).toContain('is malformed')
-      expect(main([NAME], root), value).toBe(1)
-    }
-  })
-
-  it('compares the full draft path, not only the same file name', () => {
-    const root = workspace()
-    captured(root)
-    draft(root, '.dsh/design/revised/review.html')
-    write(root, '.dsh/design/review.html', 'original-bytes')
-    write(root, '.dsh/design/revised/review.html', 'mockup-bytes-html')
-    const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain('does not identify the draft-approved')
-  })
-
-  it('compares draft, source, and citation paths case-sensitively', () => {
-    const draftCase = workspace()
-    captured(draftCase)
-    draft(draftCase, '.dsh/design/Review.html')
-    expect(checkDesignMockups(draftCase, NAME).problems.join('\n')).toContain(
-      'does not identify the draft-approved',
-    )
-
-    const sourceCase = workspace()
-    captured(sourceCase)
-    draft(sourceCase, '.dsh/design/review.html')
-    write(
-      sourceCase,
-      `${CHANGE_DIR}/mockups/README.md`,
-      '# Checklist\n\nmockup: mockups/review.html\nsource: .dsh/Design/review.html\n\n1. **Table.** Columns and groups match.\n',
-    )
-    expect(checkDesignMockups(sourceCase, NAME).problems.join('\n')).toContain(
-      'does not identify the draft-approved',
-    )
-
+  it('compares citation paths case-sensitively', () => {
     const citationCase = workspace()
     captured(citationCase)
     write(citationCase, `${CHANGE_DIR}/proposal.md`, 'See mockups/Review.html.\n')
@@ -177,26 +100,7 @@ describe('strict mockup capture contract', () => {
     )
   })
 
-  it('uses a readable draft original when source: is absent', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `${CHANGE_DIR}/mockups/README.md`,
-      '# Checklist\n\nmockup: mockups/review.html\n\n1. **Table.** Columns and groups match.\n',
-    )
-    draft(root, '.dsh/design/review.html')
-    write(root, '.dsh/design/review.html', 'mockup-bytes-html')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('canonicalizes absolute draft and source paths inside the workspace and checks their hash', () => {
-    const absoluteDraft = workspace()
-    captured(absoluteDraft)
-    write(absoluteDraft, '.dsh/design/review.html', 'original-bytes')
-    draft(absoluteDraft, join(absoluteDraft, '.dsh/design/review.html'))
-    expect(checkDesignMockups(absoluteDraft, NAME).problems.join('\n')).toContain('differs from')
-
+  it('canonicalizes absolute source paths inside the workspace and checks their hash', () => {
     const absoluteSource = workspace()
     captured(absoluteSource)
     write(absoluteSource, '.dsh/design/review.html', 'original-bytes')
@@ -210,20 +114,12 @@ describe('strict mockup capture contract', () => {
     expect(checkDesignMockups(absoluteSource, NAME).problems).toEqual([])
   })
 
-  it('refuses absolute and parent-escaping draft and source paths outside the workspace', () => {
+  it('refuses absolute and parent-escaping source paths outside the workspace', () => {
     const outside = workspace()
     const external = join(outside, '.dsh/design/review.html')
     write(outside, '.dsh/design/review.html', 'mockup-bytes-html')
 
     for (const recorded of [external, relative(workspace(), external).replaceAll('\\', '/')]) {
-      const root = workspace()
-      captured(root)
-      draft(root, recorded)
-      const draftProblems = checkDesignMockups(root, NAME).problems.join('\n')
-      expect(draftProblems, recorded).toContain('outside the workspace')
-      expect(draftProblems, recorded).not.toContain('differs from')
-      expect(main([NAME], root), recorded).toBe(1)
-
       const sourceRoot = workspace()
       captured(sourceRoot)
       write(
@@ -461,7 +357,6 @@ describe('strict mockup capture contract', () => {
       )
       write(root, `${CHANGE_DIR}/${copy}`, 'mockup-bytes')
       write(root, '.dsh/design/original.html', 'mockup-bytes')
-      draft(root, '.dsh/design/original.html')
       for (const artifact of ['proposal.md', 'design.md']) {
         write(root, `${CHANGE_DIR}/${artifact}`, `See \`${copy}\`.\n`)
       }
@@ -689,13 +584,6 @@ describe('strict mockup capture contract', () => {
       captured(root, extension)
       expect(checkDesignMockups(root, NAME).problems, extension).toEqual([])
     }
-  })
-
-  it('accepts a fresh clone with the README machine line and copy but no draft', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh'), { recursive: true, force: true })
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
 
   it('accepts a design.md Visual contract under skip_specs: true', () => {
