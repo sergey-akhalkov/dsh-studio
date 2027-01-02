@@ -23,11 +23,33 @@ evidence that no live implementation remains. The main spec
 | GitHub writes are lead-only and idempotent | No triage marker writer ships; the remaining GitHub "triage" permission and schedule test names are unrelated GitHub roles and generic scheduling fixtures. |
 | One report table | No triage report code remains; the delta migration records manual status reporting. |
 
+## Removed scenario mapping
+
+All 12 scenarios of the retired `issue-triage` capability are `met (retired)`: the skill, its
+fixtures and every live consumer that produced the scenario behavior were removed, and the delta
+names the replacement path. The pending main spec is the only file that still carries the scenario
+text until the owner's post-merge archive step.
+
+| Requirement | Scenario | Status | Evidence / migration |
+| --- | --- | --- | --- |
+| The triage run stops without a usable gh | Missing authentication | met (retired) | Preflight guidance and its gh fixture were removed with the 17 package files; delta migration says to check `gh auth status` and the OpenSpec root manually. No triage preflight call remains. |
+| Every verdict carries evidence | A fixed verdict carries a command | met (retired) | Verdict guidance was removed with `SKILL.md`; no code emits triage verdicts. Delta migration records evidence in the normal issue/change workflow. |
+| Every verdict carries evidence | A duplicate names its canonical issue | met (retired) | Duplicate-verdict guidance and the gh write-path fixtures were deleted with the package; no triage comment path remains. |
+| Closes are limited and owner decisions are asked | A duplicate is closed | met (retired) | Comment/close guidance and the gh write-path fixtures were removed; delta migration says to close issues manually with evidence. |
+| Closes are limited and owner decisions are asked | Invalid needs the owner | met (retired) | Owner-approval guidance was deleted with the skill; no automatic invalid-close path remains. |
+| Valid issues are clustered and capped | Two symptoms share one change | met (retired) | Clustering guidance was removed; delta migration points to the OpenSpec propose workflow. |
+| Valid issues are clustered and capped | The cap defers the rest | met (retired) | Cap and deferral guidance was removed; no triage drafting path remains. |
+| A proposal is a draft | A drafted cluster | met (retired) | No writer produces `.dsh/issue-triage/drafts`; the regression test proves the legacy draft record is ignored, and the delta migration documents the replacement path. |
+| Promotion enters the normal intake | Promotion starts the intake | met (retired) | Skill promotion guidance was deleted; the packaged OpenSpec propose workflow is unchanged and named in the delta migration. |
+| GitHub writes are lead-only and idempotent | A second run posts nothing | met (retired) | Triage marker and idempotency guidance was removed with `SKILL.md`; no triage marker writer ships. |
+| GitHub writes are lead-only and idempotent | A worker cannot comment | met (retired) | The worker-draft/lead-comment split was removed with the skill; no triage subagent draft path remains. |
+| One report table | The report ends the run | met (retired) | Report-table guidance was deleted with the skill; the delta migration records manual status reporting. |
+
 ## Proposal goals and design decisions
 
 | Item | Evidence |
 | --- | --- |
-| Remove every live package, generated artifact, config reference, doc row, test, and requirement | 17 package files and 17 vendored files deleted; setup manifest, bundle list, and patch row dropped; `tsconfig.json`, `profiles/desktop.plugins.json`, `README.md`, `openspec/specs/issue-triage/spec.md` updated; `pnpm-lock.yaml` importer removed. |
+| Remove every live package, generated artifact, config reference, doc row, test, and requirement | 17 package files and 8 vendored files deleted; setup manifest, bundle list, and patch row dropped; `tsconfig.json`, `profiles/desktop.plugins.json`, `README.md` updated; `openspec/specs/issue-triage/spec.md` remains unchanged until the owner's post-merge archive step; `pnpm-lock.yaml` importer removed. |
 | Update live consumers | `scripts/lib/design-mockups.ts` drops the draft record; `packages/plugin-session-retro/assets/session-retro/SKILL.md` drops the removed skill name; `scripts/validate-composition.ts` asserts the removed row is absent; vendored session-retro skill refreshed by `pnpm gen`. |
 | Keep setup generation, lockfile, profile, and validation reproducible | `DSH_SKIP_UPDATE=1 pnpm install`, `pnpm gen`, `pnpm build`, `pnpm gen`; `pnpm gen:check` reports 1032 generated files match for 27 plugins; `pnpm validate:repo` reports 2592 files scanned, 27 plugin packages, no problems. |
 | D1 Delete package and let generation prune setup outputs | `pnpm gen` wrote 1032 files for 27 plugins, 1 library, 21 defaults, 1003 vendored; `packages/setup/package.json`, `packages/setup/cordis.patch.yml`, and vendored tree omit `plugin-issue-triage`. |
