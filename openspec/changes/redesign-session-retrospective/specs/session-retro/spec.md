@@ -538,14 +538,14 @@ Hindsight evidence SHALL be used only when its served writer or configured local
 - **THEN** it is excluded from local Hindsight candidate evidence
 
 ### Requirement: Hypothesis labels
-Every hypothesis issue SHALL carry `retro`, the OpenSpec review marker `openspec-explore-review`, at least one theme label from `performance`, `quality`, `economics`, `reliability`, `sdlc`, `tooling`, `architecture`, `developer-experience`, and exactly one `retro:confidence-*` label. Multiple themes are allowed. Missing, unknown or legacy labels block publication; status, dates and outcomes remain fields.
+At publication every hypothesis issue SHALL carry `retro`, `openspec-explore-review`, exactly one derived `retro:status-*` label from the controlled set, at least one controlled theme label and exactly one `retro:confidence-*` label. Multiple themes are allowed. Missing, duplicate, unknown or legacy labels block publication; canonical state, dates and priority remain state fields.
 
 #### Scenario: Hypothesis concerns two themes
 - **WHEN** a hypothesis is expected to improve both performance and quality
-- **THEN** its issue carries `retro`, `openspec-explore-review`, `performance`, `quality` and exactly one `retro:confidence-*` label
+- **THEN** its issue carries `retro`, `openspec-explore-review`, exactly one `retro:status-proposed` label, `performance`, `quality` and exactly one `retro:confidence-*` label
 
 #### Scenario: Legacy or missing labels
-- **WHEN** a draft issue omits `openspec-explore-review`, a theme label or confidence label, or uses a legacy `retro:repeat` or `retro:hot` label
+- **WHEN** a draft misses `openspec-explore-review`, a status/theme/confidence label, has multiple status labels or uses legacy `retro:repeat` or `retro:hot`
 - **THEN** the publisher blocks publication and reports the label defect
 
 #### Scenario: Issue is published already reviewed
@@ -554,7 +554,91 @@ Every hypothesis issue SHALL carry `retro`, the OpenSpec review marker `openspec
 
 #### Scenario: Review marker is not a command
 - **WHEN** the issue workflow observes only `openspec-explore-review` without an OpenSpec intent label
-- **THEN** no Explore phase starts; if the owner later adds an OpenSpec intent, the issue workflow manages its own phase labels while the retro state block remains retro authority
+- **THEN** no Explore phase starts; if the owner later adds an OpenSpec intent, the issue workflow manages only its own phase labels, preserves `retro` and `retro:status-*`, and the retro state block remains retro authority
+
+### Requirement: Derived status label
+Exactly one `retro:status-*` label SHALL be derived from canonical state and testing status: `retro:status-proposed`, `retro:status-accepted`, `retro:status-implementing`, `retro:status-measuring`, `retro:status-live`, `retro:status-paused`, `retro:status-adopted`, `retro:status-rejected`, `retro:status-ineffective`, `retro:status-inconclusive`, `retro:status-mixed` or `retro:status-rolled-back`. The label is a read-only projection, never a command or canonical state.
+
+#### Scenario: Lifecycle maps to one label
+- **WHEN** canonical state changes through the lifecycle
+- **THEN** exactly one matching status label replaces the previous one; `measuring` with confirmed active exposure maps to live, a safety hold/state conflict/explicit pause maps to paused, and measuring without confirmed active exposure or with unknown exposure maps to measuring
+
+#### Scenario: Unknown exposure is never live
+- **WHEN** a PC's exposure is unreadable or unconfirmed
+- **THEN** the issue is not labelled live and the status header shows `Тестируется на бою: неизвестно` or `нет`
+
+#### Scenario: Terminal status survives closure
+- **WHEN** a hypothesis ends as `adopted`, `rejected`, `ineffective`, `inconclusive`, `mixed` or `rolled_back`
+- **THEN** its terminal status label remains visible with the final reason after closure
+
+#### Scenario: Status label is repaired from state
+- **WHEN** a user manually edits, duplicates or removes the status label
+- **THEN** no transition occurs and the next reconciliation restores the label derived from the canonical state
+
+### Requirement: Status header and decision history
+The issue body SHALL show a concise summary and four impact parameters, followed immediately by a status card. The card MUST show phase, live-test status and counts, latest decision/outcome with reason, decider/time/evidence, next action/review and update time. Every material transition SHALL append a reason/evidence decision entry; missing reasons MUST block transition or closure.
+
+#### Scenario: Owner reads one issue
+- **WHEN** the owner opens a hypothesis issue
+- **THEN** the summary, four impact parameters and status card show whether it is proposed, accepted, implementing, live-testing, paused or ended, and why
+
+#### Scenario: Live test is visible
+- **WHEN** testing is active on two of three PCs
+- **THEN** the issue has `retro:status-live` and the card says `Тестируется на бою: да — 2 из 3 ПК`, with exceptions/paused participants and next review visible
+
+#### Scenario: Paused or not live is explicit
+- **WHEN** a safety hold, state conflict, gate wait or missing exposure confirmation blocks testing
+- **THEN** the card says `Тестируется на бою: нет` or `приостановлено` with the reason, and the label is paused or measuring rather than live
+
+#### Scenario: Final outcome shows why
+- **WHEN** a hypothesis is adopted, rejected, ineffective, inconclusive, mixed or rolled back
+- **THEN** the header names the outcome and its reason, decider, evidence and post-mortem status, and the live-test line says no
+
+#### Scenario: Missing outcome reason blocks closure
+- **WHEN** a terminal transition or closure has no non-empty decision reason/evidence
+- **THEN** the transition/closure is refused and the defect is reported
+
+#### Scenario: Owner can reconstruct history
+- **WHEN** the issue is opened after closure
+- **THEN** the append-only decision entries remain available and the header mirrors the latest material decision
+
+### Requirement: Status consistency and ownership
+Only the designated responsible writer/aggregator SHALL update the state block, generated status card and derived status label under the claim/fencing rules. A transition is complete only after all three are written and read back; partial writes remain pending and are repaired without changing the decision. Manual edits never change lifecycle state.
+
+#### Scenario: Partial status write
+- **WHEN** the state block updates but the status label or header write fails
+- **THEN** the transition is not complete, a pending action is recorded, a retry repairs all three idempotently and no duplicate decision entry is appended
+
+#### Scenario: Header or label drifts
+- **WHEN** a manual edit makes the header or label disagree with the state block
+- **THEN** the writer restores the derived view from the canonical state and records no new lifecycle decision
+
+#### Scenario: Issue workflow changes OpenSpec labels
+- **WHEN** the owner starts an OpenSpec phase on a retro issue
+- **THEN** only the OpenSpec marker changes, while retro status/theme/confidence labels and the retro state block remain authoritative for retro
+
+### Requirement: Protected hypothesis closure
+While the retro lifecycle controls an issue, closing-directive references (`Fixes`, `Closes`, `Resolves`) MUST NOT be used in its Change, PR, commits or release notes; `Refs #N` or a plain link is used. Merge, release, archive, phase completion and CI MUST NOT close it. Release closeout SHALL skip any issue carrying `retro`, post no closeout comment and report the skip.
+
+#### Scenario: Release closeout sees a retro issue
+- **WHEN** a stable release closeout finds an open issue labelled `retro` even with a stray `Fixes #N` in an archived proposal
+- **THEN** closeout skips it without closing or commenting, reports the protected skip and remains idempotent; the release is not treated as retro completion
+
+#### Scenario: Implementation merge or release happens
+- **WHEN** a linked Change merges, archives or releases while the hypothesis is live, measuring or terminal awaiting owner closure
+- **THEN** the retro issue remains open until its responsible writer or owner closes it after the final decision reason
+
+#### Scenario: Retro Change templates avoid closing directives
+- **WHEN** a Change or PR for a retro hypothesis is generated or reviewed
+- **THEN** it uses `Refs #N` or a plain link and never a closing directive in proposal, PR body, commits or release notes
+
+#### Scenario: External closure before final decision
+- **WHEN** an external actor or automation closes a retro issue while its lifecycle is not terminally closed
+- **THEN** it is a state conflict: local safety and receipts continue, no automatic outcome is invented, and the owner or responsible writer resolves and reopens if needed
+
+#### Scenario: Only writer or owner closes
+- **WHEN** the final recorded decision has a reason and required verified dispositions are complete
+- **THEN** only the designated responsible writer or owner closes the issue, with the final outcome label/header/log preserved; CI and phase tools never close it
 
 ### Requirement: Explore-equivalent hypothesis output
 New hypothesis formation SHALL be an Explore-equivalent investigation: independent lead and Codex drafts, evidence and feasibility checks, alternatives, no implementation, and one or more issues published in the repositories that own the changes. It MUST NOT produce only a chat report, and every issue is published as already reviewed with `openspec-explore-review`.
@@ -853,7 +937,7 @@ An OpenSpec Change SHALL be created only after the owner accepts the hypothesis 
 - **THEN** no OpenSpec Change is created and the issue remains the lifecycle record
 
 ### Requirement: OpenSpec Change lifecycle and delivery boundary
-The Change SHALL stay active through observation, MUST NOT be archived at merge, and MUST use `Refs #N` until the final decision rather than `Fixes #N` while the experiment runs. Final deltas MUST describe the behavior actually left in the repository. Review-approved design content, not arbitrary unreviewed metadata, MUST hold protocol criteria and rollback limits; `skip_specs` MAY be used only where supported and when no spec-level change exists.
+The Change SHALL stay active through observation, MUST NOT be archived at merge, and MUST reference a retro hypothesis only with `Refs` or a plain link for its entire lifetime; closing directives are forbidden in its proposal, PR, commits and release notes. Only its designated writer or owner closes the issue. Final deltas MUST describe the actual remaining behavior; approved design holds protocol and rollback limits, and `skip_specs` applies only where supported with no spec-level change.
 
 #### Scenario: Implementation merged before observation ends
 - **WHEN** the implementation is merged while the experiment is still measuring

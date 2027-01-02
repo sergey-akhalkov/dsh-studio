@@ -170,7 +170,7 @@ When an audit selects a justified path, the method SHALL publish one self-contai
 
 #### Scenario: Candidate created
 - **WHEN** the audit selects a justified path and WIP allows it
-- **THEN** after verified Codex formation/RCA and selection review for that revision, one `proposed` candidate issue with `kind: refactoring`, `retro`, `openspec-explore-review`, theme/confidence labels and state fields is published without creating a Change or editing production code
+- **THEN** after verified Codex formation/RCA and selection review that revision, one `proposed` candidate issue with `kind: refactoring`, `retro`, `openspec-explore-review`, exactly one `retro:status-proposed`, theme/confidence labels, status card and state fields is published without creating a Change or editing production code
 
 #### Scenario: Owner replaces the path before approval
 - **WHEN** the owner chooses another ranked candidate before accepting the path
@@ -186,7 +186,7 @@ When an audit selects a justified path, the method SHALL publish one self-contai
 
 #### Scenario: Change exists but gate 2 is pending
 - **WHEN** the refactor Change was created after path approval but safety-net approval is still pending
-- **THEN** the candidate issue stays open in the accepted/implementing lifecycle, gate 2 prevents production edits, and the issue is not closed merely because the Change exists
+- **THEN** the candidate issue stays open, its status label/card show accepted/implementing and `Тестируется на бою: нет`, gate 2 prevents production edits, and the issue is not closed merely because the Change exists
 
 #### Scenario: Review-round evidence is available at path approval
 - **WHEN** the auditor proposes a path under the review-round override
@@ -201,7 +201,7 @@ The accepted Change SHALL hold the target structure, class-removal target, Mikad
 
 #### Scenario: End-to-end candidate lifecycle
 - **WHEN** a refactoring candidate moves through path approval, Change creation, safety-net gate 2, implementation, verification and close
-- **THEN** its issue stays open through implementation and closes only at the final result, with `Refs #N` while active and no audit or per-candidate ledger files
+- **THEN** its issue stays open through implementation and closes only at the final result by its designated writer or owner, with `Refs #N` for its entire lifetime, a visible final outcome/reason and no audit or per-candidate ledger files; CI/release/merge/archive never close it
 
 #### Scenario: Gate 2 is decided
 - **WHEN** the owner approves or refuses the safety net
