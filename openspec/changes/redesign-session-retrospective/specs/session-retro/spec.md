@@ -109,7 +109,7 @@ Each hypothesis SHALL have one issue with a schema-versioned state block contain
 
 #### Scenario: Owner stops an inconclusive experiment
 - **WHEN** a hypothesis has a recorded `inconclusive` outcome and the owner decides not to continue
-- **THEN** the issue remains `inconclusive` and may be closed by the responsible writer without any automatic `adopted`, `ineffective` or `rolled_back` transition
+- **THEN** the issue remains `inconclusive`; after exposure ends with verified rollback or recorded non-exposure the responsible writer may close it without any automatic `adopted`, `ineffective` or `rolled_back` transition, and closure is refused while an exposure lacks verified disposition
 
 #### Scenario: External closure or invalid state with active exposure
 - **WHEN** an issue is closed externally or its state block becomes invalid or missing while local exposure is active
@@ -131,7 +131,7 @@ A hypothesis enrolled on multiple PCs SHALL record in its issue state block the 
 - **THEN** the PC appends its receipt only, and the designated aggregator alone updates the global state block
 
 ### Requirement: Federated result receipts
-Each participating PC SHALL publish at most one compact, schema-versioned aggregate result receipt per hypothesis, protocol revision, participant id and round to the issue. Receipts MUST use a stable opaque participant id and protocol-defined aggregates, coverage, guardrails, local outcome and action. Raw sessions, quotes, secrets, absolute paths and unrelated project names MUST NOT be published.
+Each participating PC SHALL publish at most one compact, schema-versioned aggregate result receipt per hypothesis, protocol revision, participant id and round to the bound issue. Receipts MUST use a stable opaque participant id and protocol-defined aggregates, coverage, guardrails, local outcome and action. Raw sessions, quotes, secrets, absolute paths and unrelated project names MUST NOT be published.
 
 #### Scenario: Several PCs report local outcomes
 - **WHEN** three participating PCs complete the same round
@@ -149,6 +149,21 @@ Each participating PC SHALL publish at most one compact, schema-versioned aggreg
 - **WHEN** a draft receipt contains a raw session, quote, secret or absolute path
 - **THEN** publication is blocked and the local receipt remains queued without a public write
 
+### Requirement: Separate safety and rollback receipts
+Safety and rollback events SHALL be append-only receipts with their own event keys. They MAY follow a result receipt, another safety event or a recorded outcome and MUST NOT alter an earlier result. Safety receipts MUST report trigger, local action, status and evidence; rollback receipts MUST identify an order and one attempt with verification status. Multiple rollback attempts MUST remain traceable.
+
+#### Scenario: Result then rollback confirmation
+- **WHEN** a PC has published its result and later verifies an ordered rollback
+- **THEN** it appends a separate rollback receipt with the order and attempt ids, and the aggregator records the disposition without treating the result as a conflicting duplicate
+
+#### Scenario: Failed rollback followed by success
+- **WHEN** a rollback attempt fails and a later retry verifies rollback
+- **THEN** both attempt receipts remain append-only and the latest verified attempt resolves the PC disposition
+
+#### Scenario: Safety event follows an unknown result post
+- **WHEN** a result post has an unresolved outcome and the PC then observes a guardrail violation
+- **THEN** the local safety action executes and a safety receipt is queued under its own key even though the result event remains blocked
+
 ### Requirement: Single aggregator and receipt identity
 Only the designated responsible writer SHALL aggregate receipts and update the global issue body, state block and summary; other PCs MUST append only their own receipts. The aggregator MUST validate each receipt, count identical duplicates once and flag conflicting duplicates as an integrity gap.
 
@@ -165,14 +180,18 @@ Only the designated responsible writer SHALL aggregate receipts and update the g
 - **THEN** the new aggregator validates and processes the existing receipts without creating duplicate results
 
 ### Requirement: Receipt submission identity
-An ambiguous receipt post SHALL keep a pending local record and read back by canonical key. The PC MUST NOT post again under any key until the previous outcome is proven non-posting or a verified idempotency contract makes a same-key retry safe.
+An ambiguous receipt post SHALL keep a pending local record for that event key and read back by that key. The PC MUST NOT retry that event under the same or a new key until the previous outcome is proven non-posting or a verified idempotency contract makes a same-key retry safe. Independent event keys MAY proceed, and local safety actions MUST NOT wait for receipt publication.
 
 #### Scenario: Receipt response is lost or repeated
 - **WHEN** a receipt post times out and the same result is read back or appears twice
 - **THEN** the pending record stays blocked until read-back or proof resolves it, no new post is sent, and the aggregator counts any identical receipt once
 
+#### Scenario: Independent safety receipt while result is unknown
+- **WHEN** one event key is blocked by `receipt_unknown`
+- **THEN** a separate safety or rollback event key can still be queued and published once its own submission is safe, without resolving or replacing the blocked event
+
 ### Requirement: Preapproved multi-PC decision rule
-Before exposure, the approved protocol SHALL fix protocol revision, expected participant ids, unit of analysis, metric, sample and coverage, round window and cutoffs, reporting deadline, guardrail thresholds and decision rule for benefit, regression, heterogeneity and missing data. Sessions on one PC MUST NOT count as independent PCs. The rule MUST NOT be chosen after results, and receipts from different revisions MUST NOT be combined.
+Before exposure, the approved protocol SHALL fix protocol revision, expected participant ids, unit of analysis, metric, sample and coverage, round window and cutoffs, reporting deadline, guardrail thresholds and decision rule for benefit, regression, heterogeneity and missing data. Sessions on one PC MUST NOT count as independent PCs. The rule MUST NOT be chosen after results, and effect results from different revisions MUST NOT be combined.
 
 #### Scenario: Protocol omits decision fields
 - **WHEN** a multi-PC protocol lacks expected participants, a decision rule, coverage or a reporting deadline
@@ -205,8 +224,64 @@ The aggregator SHALL record an adopted, ineffective, inconclusive or mixed outco
 - **WHEN** the owner decides to continue after `inconclusive`
 - **THEN** a new review round and `review_after` are explicitly recorded before new receipts count
 
+### Requirement: Event reconciliation outside due review
+The daily run SHALL reconcile participant events for every bound shared hypothesis with open exposure, safety, rollback or pending receipt obligations, including `inconclusive`, `mixed`, final-state and closed issues. Reconciliation MUST NOT recompute or silently change a recorded evidence outcome. If comments are unavailable, events stay queued locally; local safety actions MUST execute.
+
+#### Scenario: Late receipt after a recorded outcome
+- **WHEN** a valid result receipt arrives after `inconclusive`, `mixed`, `adopted`, `ineffective` or `rolled_back` was recorded
+- **THEN** the event is appended and reported without changing that outcome or making the hypothesis due for effectiveness review
+
+#### Scenario: Late guardrail harm
+- **WHEN** a late safety receipt reports guardrail harm after an outcome was recorded
+- **THEN** the PC executes its approved local safety action, the aggregator sets a safety hold and the owner reviews it without silently rewriting the recorded evidence outcome
+
+#### Scenario: Closed issue rejects comments
+- **WHEN** the bound issue is closed or locked and rejects a new receipt comment
+- **THEN** the event remains queued locally and visible to the owner, the PC does not reopen or recreate the issue, and local safety still executes
+
+#### Scenario: Non-due hypothesis has a pending event
+- **WHEN** the daily run finds a queued receipt for a hypothesis not due for effectiveness review
+- **THEN** reconciliation processes the receipt or safety obligation without adding that hypothesis to due analysis
+
+### Requirement: Protocol revisions preserve exposure obligations
+A protocol revision SHALL change effect calculation only. Exposures, safety holds and rollback obligations from earlier revisions MUST remain tracked until verified rollback or recorded verified non-exposure. Removing a PC from a new expected set MUST NOT discharge an old obligation. Late safety from an earlier revision MUST remain actionable against the current revision.
+
+#### Scenario: Excluded PC reports late harm from an earlier revision
+- **WHEN** a new revision omits a previously exposed PC and that PC later reports a guardrail violation for the old revision
+- **THEN** the old obligation remains, the late safety event blocks adoption of the current revision and its rollback must be verified
+
+#### Scenario: Rollback unverified on an excluded participant
+- **WHEN** global rollback is verified on current participants but an earlier exposed PC has unresolved or failed rollback
+- **THEN** the trial is not recorded as `rolled_back` and the obligation remains visible across revisions
+
+#### Scenario: Old effect results are excluded
+- **WHEN** a round uses the current revision and receipts exist for an earlier revision
+- **THEN** effect calculation excludes the older results but safety and rollback obligations from it remain active
+
+### Requirement: Outcome precedence
+An unresolved safety hold or pending rollback MUST dominate evidence outcomes. Without an active hold or pending rollback, missing, invalid, conflicting or integrity-gapped required receipts at the deadline SHALL yield `inconclusive`, even when partial results look positive or mixed. Complete valid receipts alone MAY yield `mixed`.
+
+#### Scenario: Mixed partial results with one missing PC
+- **WHEN** one PC improves, another regresses and a third required receipt is missing at the deadline with no active safety hold
+- **THEN** the outcome is `inconclusive`, not `mixed` or `adopted`
+
+#### Scenario: Missing receipt and guardrail violation together
+- **WHEN** one PC reports a guardrail violation and another required PC is missing at the deadline
+- **THEN** the global outcome remains non-terminal under the safety hold rather than being finalized as `inconclusive`, `mixed` or `adopted`
+
+### Requirement: Owner authority limits
+The owner MAY order or retry rollback, revise scope or protocol, reopen measurement and reassign a fenced writer. The owner MUST NOT declare unverified rollback complete, record `rolled_back` or closure while exposure lacks verified rollback, or override a guardrail or missing-evidence veto. An unresolved failed rollback remains non-terminal after owner review.
+
+#### Scenario: Owner reviews a failed rollback
+- **WHEN** the owner reviews an unresolved `rollback_failed` disposition
+- **THEN** the issue remains non-terminal and the owner cannot record `rolled_back`, close completion or declare that PC rolled back without a verified attempt
+
+#### Scenario: Owner attempts adoption against a veto
+- **WHEN** a guardrail violation is unresolved or required receipts are missing
+- **THEN** the owner cannot record `adopted` or waive the veto and must roll back, resolve the safety hold or reopen an approved round
+
 ### Requirement: Mixed outcomes and guardrail safety
-A guardrail violation on any PC SHALL stop local exposure, allow only pre-approved local rollback and block global adoption. The aggregator SHALL set a global safety hold until resolved. Heterogeneous results MUST NOT be decided by majority: the global outcome SHALL be `mixed` or a preapproved conditional adoption. Global rollback SHALL require verified rollback on every exposed PC.
+A guardrail violation on any PC SHALL stop local exposure, allow only pre-approved local rollback and block global adoption. The aggregator SHALL set a global safety hold until resolved. Heterogeneous results with complete valid receipts MUST NOT be decided by majority: the global outcome SHALL be `mixed` or a preapproved conditional adoption. Global rollback SHALL require verified rollback on every exposed PC.
 
 #### Scenario: Guardrail regresses on one PC
 - **WHEN** one PC reports a guardrail violation
@@ -333,7 +408,7 @@ All public issue text, comments and HTML SHALL pass exact-content sanitization b
 - **THEN** the publisher blocks the publication and reports the failed rule without reproducing the private value
 
 ### Requirement: Publication deduplication and inventory
-Before any create or comment, publication SHALL inventory open and closed issues, their comments and active Changes by both `Fixes` and `Refs`, and match semantic and hidden canonical keys. An incomplete or unreadable inventory MUST block publication; a concurrent PC that finds the canonical marker MUST reuse the issue. Publication MUST record pending action receipts and repair partial label, issue or comment writes without duplicates.
+Before hypothesis issue creation, global issue body/state/label update or aggregator-authored global comment, publication SHALL inventory open and closed issues, their comments and active Changes by `Fixes` and `Refs`, and match semantic and hidden keys. Incomplete or unreadable inventory MUST block those global writes. A canonical match MUST reuse the issue. Pending receipts and partial global writes MUST be repaired without duplicates.
 
 #### Scenario: Match found in a closed issue comment
 - **WHEN** a closed issue's comment describes the same hypothesis through the hidden canonical key or semantic match
@@ -345,14 +420,29 @@ Before any create or comment, publication SHALL inventory open and closed issues
 
 #### Scenario: Inventory is incomplete
 - **WHEN** issues, comments or the active Change list cannot be read completely
-- **THEN** the publisher blocks creation and comments until the inventory is complete
+- **THEN** the publisher blocks hypothesis creation and aggregator global comments until the inventory is complete, while participant receipts and local safety follow the receipt boundary
 
 #### Scenario: Two PCs discover the same hypothesis
 - **WHEN** two PCs attempt to publish the same canonical hypothesis concurrently
 - **THEN** the first verified canonical marker is reused by the other PC and only one issue exists
 
+### Requirement: Participant receipt publication boundary
+Participant receipt events SHALL append only to the already bound canonical hypothesis issue after verifying its marker and issue number. They MUST NOT acquire the publication claim, alter global issue state, labels or rationale, or require repository-wide inventory. Incomplete inventory, a closed issue or an unreadable issue MUST NOT block local safety actions; an unavailable bound issue leaves the event queued locally.
+
+#### Scenario: Non-aggregator attempts a global change
+- **WHEN** a participating PC that is not the designated aggregator tries to change the issue body, state block, label or rationale
+- **THEN** the global change is refused, while its own append-only receipt event on the bound issue is allowed
+
+#### Scenario: Incomplete inventory with a bound issue
+- **WHEN** repository inventory is incomplete but a participant has a verified bound issue number and marker
+- **THEN** the participant may post only its own receipt event without the claim or inventory, while the aggregator cannot perform a global write
+
+#### Scenario: Bound issue marker does not match
+- **WHEN** the locally bound issue number does not show the expected canonical marker
+- **THEN** no receipt is posted and the event remains queued or reported for resolution
+
 ### Requirement: Exclusive publication claim
-Before creating a hypothesis issue, the publisher SHALL acquire an exclusive claim for its canonical key by atomically creating a dedicated ref in the canonical target repository. Only the current holder MAY create or modify the issue; others MUST reuse it. Updates MUST compare-and-swap the prior ref state. Only the owner MAY reassign an unreachable claim after stopping its holder.
+Before creating a hypothesis issue, the publisher SHALL acquire an exclusive claim for its canonical key by atomically creating a dedicated ref in the target repository. Only the current holder MAY change the global issue body, state block, labels or rationale; others MUST reuse it and MAY append only their own receipts. Updates MUST compare-and-swap prior ref state. Only the owner MAY reassign an unreachable claim after stopping its holder and resolving pending intents.
 
 #### Scenario: Both PCs complete inventory before any issue exists
 - **WHEN** two PCs both find no matching issue and attempt to claim and create the same hypothesis
@@ -364,7 +454,7 @@ Before creating a hypothesis issue, the publisher SHALL acquire an exclusive cla
 
 #### Scenario: Bound issue resumes later
 - **WHEN** a hypothesis is `bound` to its issue and any later firing or newly assigned holder runs
-- **THEN** it may update or repair that issue only and MUST NOT clear or create under a new receipt
+- **THEN** the holder may update or repair the global issue only, MUST NOT create a new issue or launch a new create phase, and participant receipt events remain append-only
 
 #### Scenario: First create is still in flight during recovery
 - **WHEN** the first create is delayed, read-back is still empty and the claim is assigned to a recovery writer for any reason
@@ -387,12 +477,31 @@ Before creating a hypothesis issue, the publisher SHALL acquire an exclusive cla
 - **THEN** the holder may retry with the same idempotency key without clearing the receipt, and the successful response binds the single resulting issue
 
 #### Scenario: Unreachable holder is replaced
-- **WHEN** the owner confirms the former holder process stopped and reassigns its claim to a recovery writer
-- **THEN** the former holder fails ownership verification before any later write, and the recovery writer binds an existing marked issue or creates exactly one
+- **WHEN** the owner confirms the former holder process stopped, all pending intents are resolved and the claim is reassigned
+- **THEN** the former holder fails ownership verification before any later global write, and the recovery writer binds an existing marked issue or creates exactly one
 
 #### Scenario: Stale holder attempts a write
 - **WHEN** a holder's compare-and-swap uses a ref object ID that another claim update already replaced
-- **THEN** the update fails and the stale holder cannot create or update the issue
+- **THEN** the update fails and the stale holder cannot create the issue or change global state, while independent participant receipts are unaffected
+
+### Requirement: Global write fencing and handoff
+Before every global issue body, state-block, label or rationale mutation, the current aggregator SHALL persist a pending write intent in the claim ref by compare-and-swap. Only one global intent MAY be pending. While a create or global-write intent is unresolved, no further global write or claim reassignment MAY proceed. Resolution requires verified application, proven non-application or a verified tracker conditional or idempotent contract.
+
+#### Scenario: In-flight update loses its response
+- **WHEN** the aggregator sends a global update whose response is lost and its write intent remains pending
+- **THEN** the owner cannot reassign the claim and no new writer can send a global update until read-back verifies the new generation or authoritative proof resolves the intent
+
+#### Scenario: Late old update cannot overwrite a new writer
+- **WHEN** the pending intent is resolved and the claim is reassigned to a new aggregator with a new generation
+- **THEN** the old writer fails nonce verification before any new write and no old pending update can land after handoff
+
+#### Scenario: Handoff while global intent is unresolved
+- **WHEN** the owner tries to reassign the claim while a global-write intent is pending
+- **THEN** reassignment is refused until the intent is resolved, even if the old process has stopped
+
+#### Scenario: Verified conditional update contract
+- **WHEN** the tracker offers a verified conditional-write or idempotent contract
+- **THEN** the aggregator may use it to resolve the pending intent under the contract, still recording the resolved outcome before handoff or the next global write
 
 ### Requirement: Conditional OpenSpec Change after acceptance
 An OpenSpec Change SHALL be created only after the owner accepts the hypothesis and only when a tracked change to code, specifications, documentation, instructions or configuration is required. A pure observation without a planned repository change MUST remain in the issue. The Change MUST record the approved protocol, baseline, exposure, observation, evaluation and rollback plan.
