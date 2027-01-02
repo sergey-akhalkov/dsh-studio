@@ -146,12 +146,31 @@ Before starting an audit, a PC SHALL atomically create a repository-scoped WIP c
 - **WHEN** a candidate issue awaits a decision or a refactor Change is active but the WIP ref is missing
 - **THEN** admission still blocks a new audit until the state is reconciled
 
+### Requirement: Plugin migration and disabled override
+Setup migration from the removed refactoring plugin SHALL distinguish standalone and full-setup profiles. A standalone profile replaces the old plugin dependency/selection with the retro bundle; a full setup profile receives the retro row from the setup patch and vendored files without an individual retro bundle selection, and removes a duplicate standalone refactoring selection. Migration MUST be idempotent and MUST preserve an explicit profile override disabling the retro row.
+
+#### Scenario: Standalone profile migrates
+- **WHEN** a standalone profile selects `@dsh-studio/plugin-refactoring`
+- **THEN** migration replaces it with `@dsh-studio/plugin-session-retro`, removes the old package dependency/selection and makes the refactoring skill available from the retro plugin
+
+#### Scenario: Full setup profile migrates
+- **WHEN** a profile selects `@dsh-studio/setup`
+- **THEN** the updated setup provides the retro row from the meta-bundle without adding an individual retro bundle selection, and any standalone refactoring selection is removed
+
+#### Scenario: Migration runs twice
+- **WHEN** the same migration runs again
+- **THEN** the profile remains unchanged, with no duplicate selections or dependency
+
+#### Scenario: Owner explicitly disabled retro
+- **WHEN** the profile has an explicit override disabling `dsh-studio-session-retro`
+- **THEN** migration preserves that override and does not silently enable the row
+
 ### Requirement: Refactoring candidate record
 When an audit selects a justified path, the method SHALL publish one self-contained refactoring candidate issue and a versioned HTML rationale. It MUST NOT create an `audit-*` change or per-candidate ledger files. The issue SHALL record the ROI register summary, selected path, rejected candidates, target, risk, safety-net plan and gate 1 decision; for a review-round override it MUST also record the effective threshold/source, qualifying rounds and structural class-removal target.
 
 #### Scenario: Candidate created
 - **WHEN** the audit selects a justified path and WIP allows it
-- **THEN** one `proposed` candidate issue with `kind: refactoring`, applicable labels and state fields is published without creating a Change or editing production code
+- **THEN** after verified Codex formation/RCA and selection review for that revision, one `proposed` candidate issue with `kind: refactoring`, `retro`, `openspec-explore-review`, theme/confidence labels and state fields is published without creating a Change or editing production code
 
 #### Scenario: Owner replaces the path before approval
 - **WHEN** the owner chooses another ranked candidate before accepting the path

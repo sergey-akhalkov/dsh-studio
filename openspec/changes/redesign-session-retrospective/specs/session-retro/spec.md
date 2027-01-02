@@ -39,7 +39,7 @@
 **Migration**: See the automatic evaluation and hypothesis lifecycle requirements.
 
 ### Requirement: Writes stay within the retrospective
-**Reason**: The capability now creates and updates hypothesis issues, attaches versioned rationale and, after acceptance, may create an OpenSpec Change; it still must not implement changes or maintain a parallel idea ledger.
+**Reason**: The capability now creates and updates hypothesis issues, attaches versioned rationale and, after acceptance, may create an OpenSpec Change; unapproved changes must not be implemented and no parallel idea ledger is allowed, while approved refactoring tasks may execute only after both owner gates and the Change gates.
 **Migration**: See the source-of-truth, issue and OpenSpec Change requirements.
 
 ## ADDED Requirements
@@ -537,16 +537,43 @@ Hindsight evidence SHALL be used only when its served writer or configured local
 - **WHEN** Hindsight ingest encounters a result receipt published for a shared hypothesis by another PC
 - **THEN** it is excluded from local Hindsight candidate evidence
 
-### Requirement: Theme and confidence labels
-Every hypothesis issue SHALL carry `retro`, at least one theme label from the controlled set `performance`, `quality`, `economics`, `reliability`, `sdlc`, `tooling`, `architecture`, `developer-experience`, and exactly one `retro:confidence-*` label. Multiple theme labels MUST be allowed; missing, unknown or legacy `retro:repeat` and `retro:hot` labels MUST block publication. Status, dates, priority and outcomes MUST be state fields, not labels.
+### Requirement: Hypothesis labels
+Every hypothesis issue SHALL carry `retro`, the OpenSpec review marker `openspec-explore-review`, at least one theme label from `performance`, `quality`, `economics`, `reliability`, `sdlc`, `tooling`, `architecture`, `developer-experience`, and exactly one `retro:confidence-*` label. Multiple themes are allowed. Missing, unknown or legacy labels block publication; status, dates and outcomes remain fields.
 
 #### Scenario: Hypothesis concerns two themes
 - **WHEN** a hypothesis is expected to improve both performance and quality
-- **THEN** its issue carries `retro`, `performance`, `quality` and exactly one `retro:confidence-*` label
+- **THEN** its issue carries `retro`, `openspec-explore-review`, `performance`, `quality` and exactly one `retro:confidence-*` label
 
 #### Scenario: Legacy or missing labels
-- **WHEN** a draft issue omits a theme label or uses a legacy `retro:repeat` or `retro:hot` label
+- **WHEN** a draft issue omits `openspec-explore-review`, a theme label or confidence label, or uses a legacy `retro:repeat` or `retro:hot` label
 - **THEN** the publisher blocks publication and reports the label defect
+
+#### Scenario: Issue is published already reviewed
+- **WHEN** a hypothesis issue is created after the Explore-equivalent lead-and-Codex review
+- **THEN** it carries `openspec-explore-review` immediately and never `openspec-explore`; the owner does not run `/openspec-explore` on it again
+
+#### Scenario: Review marker is not a command
+- **WHEN** the issue workflow observes only `openspec-explore-review` without an OpenSpec intent label
+- **THEN** no Explore phase starts; if the owner later adds an OpenSpec intent, the issue workflow manages its own phase labels while the retro state block remains retro authority
+
+### Requirement: Explore-equivalent hypothesis output
+New hypothesis formation SHALL be an Explore-equivalent investigation: independent lead and Codex drafts, evidence and feasibility checks, alternatives, no implementation, and one or more issues published in the repositories that own the changes. It MUST NOT produce only a chat report, and every issue is published as already reviewed with `openspec-explore-review`.
+
+#### Scenario: One day yields several issues
+- **WHEN** several distinct hypotheses survive the review after deduplication
+- **THEN** each issue is published in the repository that owns its change, so the public result is the set of issues rather than a chat-only report
+
+#### Scenario: Hypotheses belong to different repositories
+- **WHEN** one hypothesis is a project-local improvement and another is a DSH/setup finding
+- **THEN** each is published to its respective tracker with its own rationale, labels and review marker
+
+#### Scenario: No issue survives
+- **WHEN** no hypothesis survives Codex review and deduplication
+- **THEN** no issue is published and the no-hypothesis decision is recorded only in private run state
+
+#### Scenario: Issue already explored
+- **WHEN** the owner opens a published retro hypothesis issue
+- **THEN** its `openspec-explore-review` label and body show the exploration is complete, with no need to invoke `/openspec-explore` again
 
 ### Requirement: Hindsight pattern discovery and evidence threshold
 The run SHALL use only provenance-verified local Hindsight candidates. A candidate SHALL become eligible for hypothesis synthesis only after at least two independent local cases in at least two distinct root sessions are verified with adequate coverage, counterexamples and no unresolved coverage gap. Repeated attempts inside one case MUST NOT add cases; proof counts MUST NOT substitute for independent-case counts. Recurring evidence MUST update the canonical issue.
@@ -560,15 +587,19 @@ The run SHALL use only provenance-verified local Hindsight candidates. A candida
 - **THEN** the candidate becomes eligible for RCA and hypothesis synthesis
 
 ### Requirement: Mandatory RCA before hypothesis publication
-Before publishing a hypothesis, the run SHALL document an RCA with mechanism, evidence, alternatives, counterexamples, key cause, earliest controllable stage, causal confidence and falsifier. Only a confirmed RCA MAY produce a hypothesis; an inconclusive RCA MUST leave the pattern without a hypothesis. The rationale lives in the versioned HTML document and Hindsight references, not a separate ledger.
+Before publishing a hypothesis, the run SHALL produce a joint lead-and-Codex RCA with mechanism, evidence, alternatives, counterexamples, key cause, earliest controllable stage, causal confidence and falsifier. Only a confirmed RCA MAY produce a hypothesis; an inconclusive or unresolved RCA MUST leave the pattern without a hypothesis. The rationale lives in the versioned HTML document and Hindsight references, not a separate ledger.
 
 #### Scenario: RCA is inconclusive
 - **WHEN** the evidence does not support a key cause or an alternative remains equally plausible
 - **THEN** no hypothesis issue is published and the pattern remains available for later investigation
 
 #### Scenario: RCA is confirmed
-- **WHEN** the evidence supports a key controllable cause and alternatives are documented
+- **WHEN** the lead and Codex both confirm a supportable key controllable cause and alternatives/counterexamples are documented
 - **THEN** a hypothesis with that mechanism and an earlier intervention may be published for review
+
+#### Scenario: Codex does not confirm RCA
+- **WHEN** Codex reports an unresolved alternative, missing falsifier or unsupported mechanism
+- **THEN** the pattern remains without a hypothesis until the evidence or RCA is revised and re-reviewed
 
 ### Requirement: Self-contained hypothesis issue
 Each hypothesis SHALL be published as one issue in the target tracker. Its body MUST state the problem, evidence summary, scope, intervention, primary metric, success criterion, guardrails, review date, risks, current state and the decision required from the owner. The issue MUST remain the public status and owner-decision record until rejection or final outcome, with one responsible writer.
@@ -580,6 +611,98 @@ Each hypothesis SHALL be published as one issue in the target tracker. Its body 
 #### Scenario: Two PCs update one hypothesis
 - **WHEN** a hypothesis is active on more than one PC
 - **THEN** only the designated responsible writer updates the issue state, while other PCs retain local measurements
+
+#### Scenario: One run yields several hypotheses
+- **WHEN** the day's work supports several distinct hypotheses after deduplication
+- **THEN** the run publishes one self-contained issue per hypothesis in the repository that owns the change, and the public output is those issues rather than a chat report
+
+#### Scenario: No hypothesis survives review
+- **WHEN** the day's evidence supports no hypothesis after Codex review and deduplication
+- **THEN** the run publishes no issue and records the no-hypothesis decision in the run report/state
+
+#### Scenario: Hypotheses belong to different repositories
+- **WHEN** one hypothesis is a project-local improvement and another is a DSH/setup finding
+- **THEN** the project issue goes to the project tracker and the setup issue to `dsh-studio` GitHub, each with its own canonical rationale and no duplicate copy
+
+### Requirement: Codex hypothesis formation and RCA drafts
+New hypotheses and improvement candidates SHALL be formed from two independent drafts. The lead MUST form its own evidence-backed candidate/RCA draft before seeing any Codex answer. Codex SHALL then receive the same sanitized task and evidence without the lead's candidates, ranking, conclusions or preferred options and return its own candidate proposals, observed patterns and RCA findings read-only.
+
+#### Scenario: Lead works before Codex
+- **WHEN** a run forms new hypotheses
+- **THEN** the lead records its own candidate and RCA draft before any Codex answer is present
+
+#### Scenario: Codex forms independently
+- **WHEN** the lead calls fresh read-only `subagent_codex` for formation
+- **THEN** the request contains the sanitized evidence and task but not the lead's candidate list, ranking, conclusions or preferred options, and Codex returns its own proposals/patterns/RCA text
+
+#### Scenario: Drafts are merged
+- **WHEN** both independent drafts exist
+- **THEN** the run merges them into one candidate register, keeps material disagreements visible, and checks every candidate through evidence, formula, dedup and owner gates
+
+#### Scenario: Codex finds a candidate the lead missed
+- **WHEN** the lead's draft has no candidate but Codex's independent draft proposes an evidence-backed one
+- **THEN** the candidate is evaluated through the normal evidence, formula, RCA, dedup and owner gates rather than discarded or privileged
+
+### Requirement: Codex selection review
+After merging drafts, a fresh read-only Codex review SHALL assess the unified candidate register and exact revision, challenge evidence, RCA, formulas, estimates and ranking errors, and return structured recommendations. Material challenges MUST be resolved or the revision re-reviewed before selection/publication. Codex MUST NOT override formulas, guardrails or owner authority.
+
+#### Scenario: Selection review returns recommendation
+- **WHEN** the merged candidate register is ready for selection
+- **THEN** Codex returns a structured assessment of each candidate, its challenges and a recommendation for the exact revision
+
+#### Scenario: Material challenge remains unresolved
+- **WHEN** Codex identifies unsupported evidence, a missing falsifier/alternative, a wrong formula/override or a guardrail/safety problem and the lead does not resolve it
+- **THEN** the candidate is not selected or published
+
+#### Scenario: Recommendation conflicts with deterministic rules
+- **WHEN** Codex recommends a candidate that violates a guardrail, override, formula or negative-axis ordering
+- **THEN** the deterministic rule and owner decision prevail and the disagreement is recorded
+
+#### Scenario: Candidate revision changes
+- **WHEN** evidence, RCA, selected path, factor values, score/ROI, impact/cost estimate or ranking inputs change after a Codex receipt
+- **THEN** the revised candidate is not selected or published until a new Codex review covers it
+
+### Requirement: Verified Codex review receipt
+The run SHALL persist a structured receipt for each Codex review with review id, phase, invocation identity, evidence/prompt/candidate/response hashes, verdict and challenges. It MUST verify a successful `subagent_codex` invocation and matching hashes; missing, failed, malformed, contradictory or unverifiable review MUST block selection/publication without fallback or self-approval.
+
+#### Scenario: Verified Codex receipt
+- **WHEN** the plugin validates a receipt
+- **THEN** it confirms a successful `subagent_codex` invocation, matching evidence/prompt/candidate/revision/response hashes and current verification status before allowing selection/publication
+
+#### Scenario: Self-authored or stale receipt
+- **WHEN** a receipt has no verifiable invocation or its hashes do not match the current candidate revision
+- **THEN** selection and publication are blocked
+
+#### Scenario: Codex unavailable or malformed
+- **WHEN** the configured Codex route is missing, unavailable, times out or returns malformed/missing fields
+- **THEN** the run records the gap, does not publish a new hypothesis or Change, and does not fall back to another model
+
+#### Scenario: Invocation facts are not exposed
+- **WHEN** the runtime cannot provide verifiable `subagent_codex` invocation facts to the plugin
+- **THEN** the prerequisite gap blocks new selection/publication and no self-authored receipt is trusted
+
+### Requirement: Codex scope, privacy and non-use
+Codex SHALL receive only minimum sanitized local evidence with secrets redacted and raw transcripts, owner quotes and unrelated paths excluded. It is read-only and text-only with no edits, implementation, tracker writes or side effects. Its calls MUST NOT enter metrics, coverage, dashboard or Hindsight cases. Codex is not required for due evaluation, keep/rollback/safety, receipts, owner gates or approved refactoring execution.
+
+#### Scenario: Secrets are redacted
+- **WHEN** the lead prepares a Codex request
+- **THEN** credentials, tokens, keys and secrets are replaced by synthetic markers and the visible note names redacted categories without exposing values
+
+#### Scenario: Codex is not measured evidence
+- **WHEN** the dashboard or Hindsight counts sessions, cases or coverage
+- **THEN** Codex analyst calls and their sessions/restatements are excluded and cannot add independent cases
+
+#### Scenario: Due evaluation and safety continue
+- **WHEN** Codex is unavailable during due-hypothesis evaluation, guardrail violation or rollback receipt processing
+- **THEN** the deterministic evaluation, local safety action and receipt publication/settlement do not require Codex and proceed under their rules
+
+#### Scenario: Approved refactoring execution does not require Codex
+- **WHEN** a refactoring path and Change are approved and gate 2 is satisfied
+- **THEN** the green step, verification and ratchet execution do not require another Codex call; development-time spec/lane/integration reviews remain separate gates
+
+#### Scenario: Codex cannot publish or accept
+- **WHEN** Codex recommends a candidate or attempts a side effect
+- **THEN** the recommendation is recorded only, no Codex side effect is accepted, and the owner gates and publisher remain the only path to acceptance/publication
 
 ### Requirement: Versioned HTML rationale and sanitization
 The hypothesis issue SHALL reference a versioned HTML rationale on a retained target-repository branch at `docs/retro-hypotheses/<hypothesis-id>/<revision>.html`. The publisher MUST verify the committed file before creating the issue; missing checkout, credential or verification MUST block without creating a partial issue. Native HTML attachment is optional only where verified, never the sole copy. Each revision MUST carry its number and content hash and replace the prior version explicitly.
