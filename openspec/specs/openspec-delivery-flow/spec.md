@@ -1,7 +1,7 @@
 # openspec-delivery-flow Specification
 
 ## Purpose
-Defines the single plugin-owned OpenSpec execution contract: independent spec, lane and integration review, durable review records, conformance, TDD, worktree and lane rules, GIF evidence, PR finalization, and source-of-truth guards.
+Defines the single plugin-owned OpenSpec execution contract: independent spec, lane and integration review, durable review records, conformance, TDD, worktree and lane rules, motion evidence, PR finalization, and source-of-truth guards.
 
 ## Requirements
 
@@ -152,7 +152,7 @@ separate review of every task is not required. New code SHALL invalidate the lan
 
 Spec, lane and integration reviews SHALL commit Markdown records under
 `openspec/changes/<name>/reviews/` (`spec-review.md`, `lane-<N>.md`, `integration-review.md`).
-Missing, non-PASS or stale records stop the next gate. Checkbox, review-record and GIF-delivery
+Missing, non-PASS or stale records stop the next gate. Checkbox, review-record and motion-evidence
 changes do not stale a record; reviewed code, requirements, design, tasks, tests or visual evidence
 changes do; consistent supplementary evidence leaving inputs unchanged does not. Workflows records
 MUST NOT be used.
@@ -175,7 +175,7 @@ MUST NOT be used.
 
 #### Scenario: Progress and evidence stay current
 
-- **WHEN** only task checkboxes, a review record or GIF-delivery evidence changed after the reviewed
+- **WHEN** only task checkboxes, a review record or motion-evidence bookkeeping changed after the reviewed
   commit
 - **THEN** the record stays current for its gate
 
@@ -188,8 +188,8 @@ MUST NOT be used.
 
 ### Requirement: Final serial task group and conformance
 
-The final serial task group SHALL end with conformance, full-gate, integration-review, conditional
-GIF and PR tasks. Before conformance it SHALL include a bounded change-scoped seam simplification
+The final serial task group SHALL end with conformance, full-gate, integration-review,
+motion-evidence and PR tasks. Before conformance it SHALL include a bounded change-scoped seam simplification
 pass; when that pass changes code, affected lane reviews and checks SHALL be refreshed. The
 conformance task SHALL map every delta requirement and scenario, proposal goal and design decision
 to code and test/check evidence and MUST be complete before integration review.
@@ -197,7 +197,7 @@ to code and test/check evidence and MUST be complete before integration review.
 #### Scenario: All lanes ready
 
 - **WHEN** all implementation tasks and lane reviews are complete on the merged tree
-- **THEN** the seam pass, conformance, full gate, integration review, GIF and PR tasks run in the
+- **THEN** the seam pass, conformance, full gate, integration review, motion-evidence and PR tasks run in the
   final serial group
 
 #### Scenario: Conformance coverage
@@ -212,8 +212,8 @@ Integration review SHALL run on the combined implementation tree after all lane 
 merge and the full gate passes, before the implementation PR. It SHALL return `met` or `gap`
 evidence for every requirement and scenario; any gap, missing row or proposal/design contradiction
 blocks PASS. The first round SHALL be full; later rounds SHALL focus on changed inputs and prior
-findings. New code, merges or base updates invalidate PASS; checkbox state, review records and GIF
-evidence do not. No code changes follow a PASS before the implementation PR. The plan PR is a
+findings. New code, merges or base updates invalidate PASS; checkbox state, review records and
+motion-evidence bookkeeping do not. No code changes follow a PASS before the implementation PR. The plan PR is a
 separate gate governed by its own requirement and does not require integration review.
 
 #### Scenario: Integration gate
@@ -310,17 +310,12 @@ Explore and Propose SHALL own scope clarification and material questions, with o
 
 ### Requirement: Final motion evidence
 
-For visible behavior, the final serial group SHALL record a sanitized single-play H.264 MP4 motion demonstration of the approved scenario on the final tree, inspect it, and attach it to the PR. A GIF MAY be used only when the destination explicitly requires GIF. For no visible behavior it SHALL state why motion evidence is not applicable. A local path MUST NOT be reported as a PR attachment. If the demo exposes a defect, code changes SHALL invalidate the gate.
+For visible behavior, the final serial group SHALL record a sanitized single-play H.264 MP4 motion demonstration of the approved scenario on the final tree, inspect it, and attach it to the PR. GIF MUST NOT be used as a substitute. For no visible behavior it SHALL state why motion evidence is not applicable. A local path MUST NOT be reported as a PR attachment. If the demo exposes a defect, code changes SHALL invalidate the gate.
 
 #### Scenario: Visible behavior
 
 - **WHEN** a change affects visible behavior and integration review has PASSed
 - **THEN** the motion-evidence task records and inspects the approved scenario in an H.264 MP4, and the PR task attaches it
-
-#### Scenario: Destination requires GIF
-
-- **WHEN** the authorized destination explicitly requires GIF
-- **THEN** a sanitized GIF of the approved scenario on the final tree MAY be recorded, inspected and attached instead
 
 #### Scenario: No visible behavior
 
@@ -334,8 +329,8 @@ For visible behavior, the final serial group SHALL record a sanitized single-pla
 
 ### Requirement: Final PR task
 
-The PR task SHALL open the PR after integration PASS and GIF preparation, include the change link,
-review records, checks, GIF and deferred findings, and keep the worktree. The implementation PR
+The PR task SHALL open the PR after integration PASS and motion-evidence preparation, include the change link,
+review records, checks, motion evidence and deferred findings, and keep the worktree. The implementation PR
 SHALL stay separate from the plan PR and MUST NOT include an unmerged plan. Before opening or updating
 it, the task SHALL refresh the branch from the current target branch, resolve conflicts, rerun
 required checks when code or base changed, and verify no merge conflicts. Every change's final
@@ -344,7 +339,7 @@ required checks when code or base changed, and verify no merge conflicts. Every 
 #### Scenario: PR review
 
 - **WHEN** the implementation PR is opened
-- **THEN** the human reviewer can see the change link, review records, checks, GIF evidence and
+- **THEN** the human reviewer can see the change link, review records, checks, motion evidence and
   deferred non-blocking findings, and the worktree remains available
 
 #### Scenario: Separate plan and implementation PRs
@@ -652,39 +647,39 @@ until repaired and re-reviewed.
 - **THEN** the read-only reviewer does not edit the implementation
 - **AND** the author repairs the cause, and any code change invalidates the prior PASS for re-review
 
-### Requirement: GIF-stage UI and journey audit before PR
+### Requirement: Motion-evidence UI and journey audit before PR
 
-During GIF recording and inspection of the saved recording, the author SHALL walk the approved
+During motion-evidence recording and inspection of the saved recording, the author SHALL walk the approved
 journey as a first-time user and audit UI precision, Don't Make Me Think clarity and avoidable
 effort. Concrete UI defects or justified simplifications in the approved scope SHALL be repaired
-before the final GIF and PR; affected checks and review SHALL rerun and the GIF SHALL be recorded
+before the final MP4 and PR; affected checks and review SHALL rerun and the MP4 SHALL be recorded
 again from the final reviewed tree.
 
 #### Scenario: Recording-time audit
 
-- **WHEN** the author records the final GIF on the approved tree
+- **WHEN** the author records the final MP4 on the approved tree
 - **THEN** the author inspects both the live journey and the saved recording for alignment, spacing,
   typography, control states, copy, feedback, steps, waits, handoffs and recovery
 - **AND** the audit applies the Don't Make Me Think and product-consistency criteria, not only the
   approved-prototype comparison
 
-#### Scenario: Fix before final GIF and PR
+#### Scenario: Fix before final MP4 and PR
 
 - **WHEN** the recording-time audit finds a concrete UI defect or a justified simplification inside
   the approved scope
 - **THEN** the author fixes it, reruns affected checks, repeats integration review when code changed,
-  and records a new final GIF from the reviewed tree
-- **AND** the PR is not opened or updated with the earlier GIF or known defect
+  and records a new final MP4 from the reviewed tree
+- **AND** the PR is not opened or updated with the earlier MP4 or known defect
 
 #### Scenario: No masking or stale recording
 
 - **WHEN** the recorded path contains avoidable friction or a visible defect
-- **THEN** the author MUST NOT hide it by editing out steps or attach a GIF from an earlier build
-- **AND** the final PR GIF reflects the final reviewed implementation
+- **THEN** the author MUST NOT hide it by editing out steps or attach an MP4 from an earlier build
+- **AND** the final PR MP4 reflects the final reviewed implementation
 
 #### Scenario: Open PR update
 
-- **WHEN** an already-open PR receives a changed result or GIF
+- **WHEN** an already-open PR receives a changed result or MP4
 - **THEN** the same audit, repair, re-review and re-record rules apply before publishing the update
 
 #### Scenario: Material UX change during the audit
@@ -695,8 +690,8 @@ again from the final reviewed tree.
 
 #### Scenario: No visible behavior
 
-- **WHEN** a change has no visible behavior and GIF evidence is not applicable
-- **THEN** the delivery record states why GIF evidence is not applicable
+- **WHEN** a change has no visible behavior and motion evidence is not applicable
+- **THEN** the delivery record states why motion evidence is not applicable
 - **AND** no recording-time UI audit is invented
 
 ### Requirement: Review findings and verdicts

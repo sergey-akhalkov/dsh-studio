@@ -821,6 +821,7 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('repeat integration review after code changes')
     expect(text).toContain('re-record the final MP4 before PR')
+    expect(text).toContain('never substitute GIF')
     expect(text).toContain('Never hide rough steps or attach stale video')
     expect(text).toContain('apply the same rule to PR updates')
     expect(text).toContain('For no visible behavior, state why it is not applicable')
