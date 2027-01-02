@@ -5262,7 +5262,7 @@ async function runLive(pre: PreflightResult): Promise<{
         'install.ps1',
         runExecutable(pwsh, installerArgs, {
           cwd: rootDir,
-          env: { ...profileEnv, DSH_HOME: homePath },
+          env: { ...profileEnv, DSH_HOME: homePath, CODEX_HOME: join(homePath, 'codex') },
           timeoutMs: INSTALL_TIMEOUT_MS,
         }),
       )

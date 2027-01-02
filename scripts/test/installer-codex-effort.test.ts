@@ -104,7 +104,15 @@ function createCase(): {
       2,
     ),
   )
-  write(join(stubs, 'npm.cmd'), '@echo off\r\necho 0.4.0-rc.2\r\nexit /b 0\r\n')
+  write(
+    join(stubs, 'npm.cmd'),
+    [
+      '@echo off',
+      'if defined CODEX_CONCURRENT_CONFIG if not exist "%CODEX_CONCURRENT_CONFIG%" echo model_reasoning_effort = "low">"%CODEX_CONCURRENT_CONFIG%"',
+      'echo 0.4.0-rc.2',
+      'exit /b 0',
+    ].join('\r\n'),
+  )
   const stub = writeStubCli(root)
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -193,11 +201,13 @@ describe('installer Codex reasoning effort defaults', () => {
       const result = runInstaller(fixture)
       expect(result.status, result.stderr).toBe(0)
       expect(readFileSync(configPath, 'utf8')).toBe(
-        '# owner comment\r\nmodel_reasoning_effort = "low"\r\nplan_mode_reasoning_effort = "max"\r\n\r\n[custom]\r\nplan_mode_reasoning_effort = "high"\r\n',
+        '# owner comment\r\nmodel_reasoning_effort = "low"\r\n\r\nplan_mode_reasoning_effort = "max"\r\n[custom]\r\nplan_mode_reasoning_effort = "high"\r\n',
       )
       const backups = codexBackups(fixture)
       expect(backups).toHaveLength(1)
-      expect(readFileSync(join(fixture.dshHome, '.dsh-studio-backups', backups[0]), 'utf8')).toBe(
+      const backup = backups[0]
+      if (backup === undefined) throw new Error('missing Codex config backup')
+      expect(readFileSync(join(fixture.dshHome, '.dsh-studio-backups', backup), 'utf8')).toBe(
         original,
       )
     },
@@ -229,6 +239,79 @@ describe('installer Codex reasoning effort defaults', () => {
       expect(result.status, result.stderr).toBe(0)
       expect(readFileSync(join(fixture.userProfile, '.codex', 'config.toml'), 'utf8')).toBe(
         'model_reasoning_effort = "max"\nplan_mode_reasoning_effort = "max"\n',
+      )
+    },
+  )
+
+  it.skipIf(!hasPwsh || !isWindows)(
+    'preserves mixed line endings and a missing trailing newline byte-for-byte',
+    () => {
+      const fixture = createCase()
+      const configPath = join(fixture.codexHome, 'config.toml')
+      const original = '# mixed\nmodel_reasoning_effort = "low"\r\n\n[custom]\r\nvalue = 1'
+      write(configPath, original)
+
+      const result = runInstaller(fixture)
+      expect(result.status, result.stderr).toBe(0)
+      expect(readFileSync(configPath, 'utf8')).toBe(
+        '# mixed\nmodel_reasoning_effort = "low"\r\n\nplan_mode_reasoning_effort = "max"\r\n[custom]\r\nvalue = 1',
+      )
+    },
+  )
+
+  it.skipIf(!hasPwsh || !isWindows)(
+    'recognizes quoted top-level keys without duplicating them',
+    () => {
+      const fixture = createCase()
+      const configPath = join(fixture.codexHome, 'config.toml')
+      const original = '"model_reasoning_effort" = "low"\n\n[context]\nvalue = 1\n'
+      write(configPath, original)
+
+      const result = runInstaller(fixture)
+      expect(result.status, result.stderr).toBe(0)
+      expect(readFileSync(configPath, 'utf8')).toBe(
+        '"model_reasoning_effort" = "low"\n\nplan_mode_reasoning_effort = "max"\n[context]\nvalue = 1\n',
+      )
+    },
+  )
+
+  it.skipIf(!hasPwsh || !isWindows)(
+    'ignores key and table lookalikes inside multi-line strings, arrays, and inline tables',
+    () => {
+      const fixture = createCase()
+      const configPath = join(fixture.codexHome, 'config.toml')
+      const original =
+        'instructions = """\n[context]\nmodel_reasoning_effort = "max"\n"""\nopts = { items = [1, 2], model_reasoning_effort = "max" }\n\n[context]\nvalue = 1\n'
+      write(configPath, original)
+
+      const result = runInstaller(fixture)
+      expect(result.status, result.stderr).toBe(0)
+      expect(readFileSync(configPath, 'utf8')).toBe(
+        'instructions = """\n[context]\nmodel_reasoning_effort = "max"\n"""\nopts = { items = [1, 2], model_reasoning_effort = "max" }\n\nmodel_reasoning_effort = "max"\nplan_mode_reasoning_effort = "max"\n[context]\nvalue = 1\n',
+      )
+    },
+  )
+
+  it.skipIf(!hasPwsh || !isWindows)(
+    're-merges from a concurrent edit made during installation',
+    () => {
+      const fixture = createCase()
+      const configPath = join(fixture.codexHome, 'config.toml')
+      mkdirSync(fixture.codexHome, { recursive: true })
+      fixture.env.CODEX_CONCURRENT_CONFIG = configPath
+
+      const result = runInstaller(fixture)
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain('plan_mode_reasoning_effort')
+      expect(readFileSync(configPath, 'utf8')).toBe(
+        'model_reasoning_effort = "low"\r\nplan_mode_reasoning_effort = "max"\r\n',
+      )
+      const backups = codexBackups(fixture)
+      expect(backups).toHaveLength(1)
+      const backup = backups[0]
+      if (backup === undefined) throw new Error('missing Codex config backup')
+      expect(readFileSync(join(fixture.dshHome, '.dsh-studio-backups', backup), 'utf8')).toBe(
+        'model_reasoning_effort = "low"\r\n',
       )
     },
   )

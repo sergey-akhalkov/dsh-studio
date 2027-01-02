@@ -275,79 +275,182 @@ function Get-CodexConfigPath {
 }
 
 function Get-CodexReasoningEffortUpdate([string]$Text) {
-  $keys = @('model_reasoning_effort', 'plan_mode_reasoning_effort')
-  $newline = if ($Text.Contains("`r`n")) { "`r`n" } else { "`n" }
-  $lines = New-Object 'System.Collections.Generic.List[string]'
-  if ($Text.Length -gt 0) {
-    foreach ($line in ($Text -split "`r?`n")) { $lines.Add($line) }
-    if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
-      $lines.RemoveAt($lines.Count - 1)
+  $targets = @('model_reasoning_effort', 'plan_mode_reasoning_effort')
+  $present = @{}
+  $length = $Text.Length
+  $index = 0
+  $state = 'normal'
+  $lineStart = 0
+  $atLineStart = $true
+  $depth = 0
+  $tableOffset = -1
+  # Top-level region only: skip strings, comments, and arrays/inline tables
+  # (possibly multi-line) until the first real table header.
+  while ($index -lt $length) {
+    $ch = $Text[$index]
+    if ($state -eq 'normal') {
+      if ($atLineStart -and $depth -eq 0) {
+        if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq "`r") { $index++; continue }
+        if ($ch -eq "`n") { $lineStart = $index + 1; $index++; continue }
+        if ($ch -eq '#') { $state = 'comment'; $atLineStart = $false; $index++; continue }
+        if ($ch -eq '[') { $tableOffset = $lineStart; break }
+        $atLineStart = $false
+        $key = $null
+        if ($ch -eq '"' -or $ch -eq "'") {
+          $quote = $ch
+          $j = $index + 1
+          $builder = New-Object System.Text.StringBuilder
+          $closed = $false
+          while ($j -lt $length) {
+            $c = $Text[$j]
+            if ($c -eq "`n" -or $c -eq "`r") { break }
+            if ($quote -eq [char]'"' -and $c -eq [char]'\') {
+              if ($j + 1 -lt $length) {
+                [void]$builder.Append($Text[$j + 1])
+                $j += 2
+                continue
+              }
+            }
+            if ($c -eq $quote) { $closed = $true; $j++; break }
+            [void]$builder.Append($c)
+            $j++
+          }
+          if ($closed) { $key = $builder.ToString(); $index = $j } else { $index++ }
+        } else {
+          $j = $index
+          while ($j -lt $length -and -not [char]::IsWhiteSpace($Text[$j]) -and $Text[$j] -ne [char]'=') { $j++ }
+          $key = $Text.Substring($index, $j - $index)
+          $index = $j
+        }
+        if ($null -ne $key) {
+          while ($index -lt $length -and ($Text[$index] -eq ' ' -or $Text[$index] -eq "`t")) { $index++ }
+          if ($index -lt $length -and $Text[$index] -eq [char]'=') {
+            if ($targets -contains $key) { $present[$key] = $true }
+            $index++
+          }
+        }
+        continue
+      }
+      if ($ch -eq "`n") { $lineStart = $index + 1; $atLineStart = $true; $index++; continue }
+      if ($ch -eq '#') { $state = 'comment'; $atLineStart = $false; $index++; continue }
+      if ($ch -eq [char]'"') {
+        if ($index + 2 -lt $length -and $Text[$index + 1] -eq [char]'"' -and $Text[$index + 2] -eq [char]'"') {
+          $state = 'multibasic'; $index += 3; $atLineStart = $false; continue
+        }
+        $state = 'basic'; $atLineStart = $false; $index++; continue
+      }
+      if ($ch -eq [char]"'") {
+        if ($index + 2 -lt $length -and $Text[$index + 1] -eq [char]"'" -and $Text[$index + 2] -eq [char]"'") {
+          $state = 'multiliteral'; $index += 3; $atLineStart = $false; continue
+        }
+        $state = 'literal'; $atLineStart = $false; $index++; continue
+      }
+      if ($ch -eq [char]'[' -or $ch -eq [char]'{') { $depth++; $atLineStart = $false; $index++; continue }
+      if ($ch -eq [char]']' -or $ch -eq [char]'}') {
+        if ($depth -gt 0) { $depth-- }
+        $atLineStart = $false; $index++; continue
+      }
+      if (-not [char]::IsWhiteSpace($ch)) { $atLineStart = $false }
+      $index++
+      continue
     }
-  }
-  $firstTable = $lines.Count
-  for ($index = 0; $index -lt $lines.Count; $index++) {
-    if ($lines[$index] -match '^\s*\[') {
-      $firstTable = $index
-      break
+    if ($state -eq 'comment') {
+      if ($ch -eq "`n") { $state = 'normal'; $lineStart = $index + 1; $atLineStart = $true }
+      $index++
+      continue
+    }
+    if ($state -eq 'basic') {
+      if ($ch -eq [char]'\') { $index += 2; continue }
+      if ($ch -eq [char]'"') { $state = 'normal' }
+      $index++
+      continue
+    }
+    if ($state -eq 'literal') {
+      if ($ch -eq [char]"'") { $state = 'normal' }
+      $index++
+      continue
+    }
+    if ($state -eq 'multibasic' -or $state -eq 'multiliteral') {
+      $quote = if ($state -eq 'multibasic') { [char]'"' } else { [char]"'" }
+      if ($state -eq 'multibasic' -and $ch -eq [char]'\') { $index += 2; continue }
+      if ($ch -eq $quote) {
+        $run = 0
+        $j = $index
+        while ($j -lt $length -and $Text[$j] -eq $quote) { $run++; $j++ }
+        if ($run -ge 3) { $state = 'normal' }
+        $index = $j
+        continue
+      }
+      $index++
+      continue
     }
   }
   $missing = @()
-  foreach ($key in $keys) {
-    $pattern = '^\s*' + [regex]::Escape($key) + '\s*='
-    $present = $false
-    for ($index = 0; $index -lt $firstTable; $index++) {
-      if ($lines[$index] -match $pattern) {
-        $present = $true
-        break
-      }
-    }
-    if (-not $present) { $missing += $key }
+  foreach ($key in $targets) {
+    if (-not $present.ContainsKey($key)) { $missing += $key }
   }
   if ($missing.Count -eq 0) {
     return [pscustomobject]@{ Text = $Text; Keys = @() }
   }
-  $added = @($missing | ForEach-Object { "$_ = `"max`"" })
-  if ($firstTable -eq $lines.Count) {
-    if ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim() -ne '') { $lines.Add('') }
-    foreach ($line in $added) { $lines.Add($line) }
+  $newline = if ($Text.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $block = (@($missing | ForEach-Object { "$_ = `"max`"" }) -join $newline) + $newline
+  if ($tableOffset -ge 0) {
+    $newText = $Text.Substring(0, $tableOffset) + $block + $Text.Substring($tableOffset)
   } else {
-    $insertAt = $firstTable
-    while ($insertAt -gt 0 -and $lines[$insertAt - 1].Trim() -eq '') { $insertAt-- }
-    $block = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($line in $added) { $block.Add($line) }
-    if ($insertAt -eq $firstTable) { $block.Add('') }
-    $lines.InsertRange($insertAt, $block)
+    $separator = if ($Text.Length -gt 0 -and -not $Text.EndsWith("`n")) { $newline } else { '' }
+    $newText = $Text + $separator + $block
   }
   return [pscustomobject]@{
-    Text = (($lines -join $newline) + $newline)
+    Text = $newText
     Keys = $missing
   }
 }
 
-function Write-CodexConfigText([string]$Path, [string]$Text) {
-  $directory = Split-Path -Parent $Path
-  if (-not (Test-Path -LiteralPath $directory)) {
-    New-Item -ItemType Directory -Force -Path $directory | Out-Null
-  }
-  $utf8 = New-Object System.Text.UTF8Encoding($false)
-  $temporary = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
-  $replaced = "$temporary.bak"
-  try {
-    [System.IO.File]::WriteAllText($temporary, $Text, $utf8)
+function Update-CodexReasoningEffortDefaults([string]$Path, [string]$BackupDirectory, [string]$Timestamp) {
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    $existing = if (Test-Path -LiteralPath $Path) { [System.IO.File]::ReadAllText($Path) } else { '' }
+    $update = Get-CodexReasoningEffortUpdate $existing
+    if ($update.Keys.Count -eq 0) {
+      return [pscustomobject]@{ Keys = @(); BackupPath = $null }
+    }
+    $backup = $null
     if (Test-Path -LiteralPath $Path) {
-      [System.IO.File]::Replace($temporary, $Path, $replaced)
-      if (Test-Path -LiteralPath $replaced) { Remove-Item -LiteralPath $replaced -Force }
-    } else {
-      Move-Item -LiteralPath $temporary -Destination $Path
+      $backup = Join-Path $BackupDirectory "codex.config.toml.$Timestamp.bak"
+      Copy-Item -LiteralPath $Path -Destination $backup -Force
     }
-  } finally {
-    if (Test-Path -LiteralPath $temporary) {
-      Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    $current = if (Test-Path -LiteralPath $Path) { [System.IO.File]::ReadAllText($Path) } else { '' }
+    if ($current -cne $existing) {
+      if ($null -ne $backup -and (Test-Path -LiteralPath $backup)) {
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+      }
+      continue
     }
-    if (Test-Path -LiteralPath $replaced) {
-      Remove-Item -LiteralPath $replaced -Force -ErrorAction SilentlyContinue
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory)) {
+      New-Item -ItemType Directory -Force -Path $directory | Out-Null
     }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $temporary = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+    $replaced = "$temporary.bak"
+    try {
+      [System.IO.File]::WriteAllText($temporary, $update.Text, $utf8)
+      if (Test-Path -LiteralPath $Path) {
+        [System.IO.File]::Replace($temporary, $Path, $replaced)
+        if (Test-Path -LiteralPath $replaced) { Remove-Item -LiteralPath $replaced -Force }
+      } else {
+        Move-Item -LiteralPath $temporary -Destination $Path
+      }
+    } finally {
+      if (Test-Path -LiteralPath $temporary) {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath $replaced) {
+        Remove-Item -LiteralPath $replaced -Force -ErrorAction SilentlyContinue
+      }
+    }
+    return [pscustomobject]@{ Keys = $update.Keys; BackupPath = $backup }
   }
+  throw "Codex config $Path changed during installation; rerun install.ps1."
 }
 
 function ConvertTo-YamlSingleQuoted([string]$Value) {
@@ -1651,14 +1754,13 @@ try {
     Write-Ok "telegram mesh node '$($meshProvision.NodeId)': TLS identity installed and profile configured"
   }
 
-  if ($codexUpdate.Keys.Count -gt 0) {
-    if (Test-Path -LiteralPath $codexConfigPath) {
-      $codexBackupPath = Join-Path $backupDirectory "codex.config.toml.$timestamp.bak"
-      Copy-Item -LiteralPath $codexConfigPath -Destination $codexBackupPath -Force
+  $codexResult = Update-CodexReasoningEffortDefaults $codexConfigPath $backupDirectory $timestamp
+  if ($codexResult.Keys.Count -gt 0) {
+    if ($codexResult.BackupPath) {
+      $codexBackupPath = $codexResult.BackupPath
       Write-Skip "backup: $codexBackupPath"
     }
-    Write-CodexConfigText $codexConfigPath $codexUpdate.Text
-    Write-Ok "codex reasoning effort max: $($codexUpdate.Keys -join ', ') in $codexConfigPath"
+    Write-Ok "codex reasoning effort max: $($codexResult.Keys -join ', ') in $codexConfigPath"
   } else {
     Write-Ok "codex reasoning effort already set in $codexConfigPath"
   }
