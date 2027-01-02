@@ -231,7 +231,7 @@ Before any create or comment, publication SHALL inventory open and closed issues
 - **THEN** the first verified canonical marker is reused by the other PC and only one issue exists
 
 ### Requirement: Exclusive publication claim
-Before creating a hypothesis issue, the publisher SHALL acquire an exclusive claim for its canonical key by atomically creating a dedicated ref in the canonical target repository. Only the current holder MAY create or modify it; others MUST reuse it. Updates MUST compare-and-swap the prior ref state. Only the owner MAY reassign an unreachable claim after stopping its holder. Ambiguous creates MUST be read back under the same claim before retry.
+Before creating a hypothesis issue, the publisher SHALL acquire an exclusive claim for its canonical key by atomically creating a dedicated ref in the canonical target repository. Only the current holder MAY create or modify the issue; others MUST reuse it. Updates MUST compare-and-swap the prior ref state. Only the owner MAY reassign an unreachable claim after stopping its holder.
 
 #### Scenario: Both PCs complete inventory before any issue exists
 - **WHEN** two PCs both find no matching issue and attempt to claim and create the same hypothesis
@@ -239,7 +239,19 @@ Before creating a hypothesis issue, the publisher SHALL acquire an exclusive cla
 
 #### Scenario: Create response is lost
 - **WHEN** the claim holder created the issue but received no response
-- **THEN** it keeps the claim, reads back the canonical marker under the same nonce, records the issue and retries without creating a duplicate
+- **THEN** its pre-submission create receipt stays in `create_unknown`, it reads back the marker, records the issue if found and sends no second create request
+
+#### Scenario: First create is still in flight during recovery
+- **WHEN** the first create is delayed, read-back is still empty and the claim is assigned to a recovery writer for any reason
+- **THEN** the durable `create_unknown` receipt transfers with the claim, the recovery writer sends no create, and when the delayed request finishes the marked issue is bound instead of duplicated
+
+#### Scenario: Unknown create cannot be resolved
+- **WHEN** a create has an unknown outcome and no definitive failure proof or verified idempotency contract exists
+- **THEN** the hypothesis stays blocked with `create_unknown`, and an empty inventory alone never clears it or permits another create
+
+#### Scenario: Definitive rejection or owner proof
+- **WHEN** the tracker definitively rejected the request before creation, or the owner records authoritative evidence that the previous request cannot create and no issue exists
+- **THEN** the receipt may be cleared and creation may resume with a new receipt under the verified holder
 
 #### Scenario: Unreachable holder is replaced
 - **WHEN** the owner confirms the former holder process stopped and reassigns its claim to a recovery writer
