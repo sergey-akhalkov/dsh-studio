@@ -19,6 +19,7 @@ import {
 import { registerRemoteAgentsRoutes } from './api.js'
 import { installAutomationPlacement, type PlacementHost } from './automation-placement.js'
 import { LOCAL_OWNER_UI } from './cluster.js'
+import { installCodexEffortPolicy } from './codex-effort.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
 import { OwnerApprovalBroker } from './owner-approval-broker.js'
 import { OwnerVerificationService } from './owner-verification.js'
@@ -274,6 +275,12 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     config.allowedWorkspaceRoots.length > 0
       ? [...config.allowedWorkspaceRoots]
       : config.workspaces.map((workspace) => workspace.path)
+  const disposeCodexEffort = installCodexEffortPolicy({
+    workspaceRoots: allowedWorkspaceRoots,
+    intervalMs: 1000,
+    log: (message) => logger.warn?.(message),
+  })
+  ctx.effect?.(() => disposeCodexEffort, 'remote agents Codex effort policy')
   const workerFactory = makeWorkerFactory(config, ownerVerification, services)
   const runtime = createRemoteAgentsHost({
     stateDir: config.stateDir,

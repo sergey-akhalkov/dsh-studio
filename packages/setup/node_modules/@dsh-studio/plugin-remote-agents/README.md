@@ -159,6 +159,21 @@ Descriptors persisted under `<stateDir>/plugin-secrets.json` contain no values. 
 fetch and acknowledgement RPC methods are `plugin.remote-agents.secret.*` and are filtered by the
 same trusted-non-revoked peer authorization as every other plugin RPC.
 
+### Cluster Codex reasoning effort
+
+While this plugin is active on a cluster member, the Host forces the top-level native Codex
+settings `model_reasoning_effort = "max"` and `plan_mode_reasoning_effort = "max"` in
+`$CODEX_HOME/config.toml` (default `$HOME/.codex/config.toml`), any existing
+`$CODEX_HOME/*.config.toml` profile file, and any existing `.codex/config.toml` under a
+configured workspace root. Explicit lower top-level values are overwritten; other bytes,
+comments, tables, and line endings are preserved. The check runs on activation and then every
+second, so later local edits are corrected automatically. Writes use an OS-exclusive
+compare-and-write helper with a previous-bytes `.dsh-studio-backup` and three conflict
+attempts; failures are logged without stopping the cluster service. No installer run, owner
+proof, new row, or manual per-machine config edit is needed once the member receives this
+updated setup code. Each member must update its setup/plugin bundle once; running Codex
+threads keep the effort they started with.
+
 ### Owner approval broker
 
 The Host publishes `remoteAgentsOwnerApprovals` over the existing enrolled owner-device WebAuthn
