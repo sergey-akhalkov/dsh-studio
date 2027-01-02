@@ -257,6 +257,74 @@ Before evaluating active hypotheses, the run SHALL collect fresh local metric ag
 - **WHEN** the metric collector cannot read part of the requested window
 - **THEN** the run reports the gap, does not infer improvement and does not automatically keep the hypothesis
 
+### Requirement: SDLC helicopter view
+Each run SHALL build a bounded, derived end-to-end SDLC view from existing local evidence: stage flow/lead time, wait, WIP/handoffs/rework, quality/defects, economics/cost, reliability, architecture/code health and release/operations feedback. The per-PC dashboard MUST show a labeled helicopter section; local technical state/history carries the raw view. Missing or unobserved stages MUST be recorded as gaps, never as zero or green.
+
+#### Scenario: Whole-process snapshot
+- **WHEN** fresh metrics and available repository/review/release evidence cover the cutoff
+- **THEN** the helicopter view records end-to-end stages, flow/quality/economics/reliability/code-health signals, window/cutoff, definitions, counts, coverage, exclusions, gaps and trend as a derived local view
+
+#### Scenario: Stage is unobserved
+- **WHEN** the project has no deployment or incident data for a stage
+- **THEN** the view marks that stage unobserved/gap and does not infer zero defects, zero wait or safety
+
+#### Scenario: View is not a new ledger or central service
+- **WHEN** the dashboard or local history is inspected
+- **THEN** the helicopter view is rendered from local aggregate state/Hindsight/Git and no separate SDLC Markdown ledger, central service or detailed cross-PC database exists
+
+### Requirement: Helicopter view for hypothesis generation
+Before candidate discovery, the run SHALL identify the end-to-end constraint, bottlenecks and feedback loops from the helicopter view, use them to seed or reframe candidates, and avoid preferring a local non-constraint optimization that shifts cost, delay, defects, WIP or risk elsewhere; safety/hard overrides still win. Codex formation/RCA and selection review MUST assess that helicopter context; a candidate without a whole-system assessment MUST NOT be selected or published.
+
+#### Scenario: Local symptom is not the bottleneck
+- **WHEN** a lane proposes a locally plausible optimization that does not address the observed SDLC constraint and may shift delay or cost elsewhere
+- **THEN** it is deprioritized or reframed with the whole-system tradeoff visible, unless a safety/P0 override applies
+
+#### Scenario: Candidate lacks helicopter assessment
+- **WHEN** a candidate draft has no system-constraint analysis, cross-stage expected effects, counter-metrics or pre-mortem
+- **THEN** Codex selection and publication block it until the assessment is added and reviewed
+
+#### Scenario: Multi-axis whole-system candidate
+- **WHEN** two comparable eligible candidates exist and one improves the actual system constraint across more positive axes without material harm
+- **THEN** the helicopter context and portfolio ordering surface that candidate first, while lane formulas and owner decision remain
+
+### Requirement: Helicopter validation before publication
+Before selecting or publishing any candidate, the run and Codex SHALL validate it against the current helicopter view: it must name the actual end-to-end constraint, cross-stage/counter-metric risks and coverage gaps. A material whole-system conflict or missing helicopter assessment MUST block publication or require reframing before review.
+
+#### Scenario: Candidate conflicts with whole-system constraint
+- **WHEN** a candidate's helicopter assessment shows a material downstream or cross-stage conflict with the current view
+- **THEN** publication is blocked until the candidate is reframed or its conflict is resolved; safety/P0 overrides remain explicit
+
+#### Scenario: Assessment is absent or stale
+- **WHEN** the issue draft lacks the current helicopter assessment or it does not match the evidence/cutoff being published
+- **THEN** Codex selection and publication block the candidate
+
+#### Scenario: Pre-publication and validation checks are separate
+- **WHEN** a candidate passes the pre-publication helicopter check and is later measured
+- **THEN** the approved protocol still carries counter-metrics/guardrails for the due-evaluation helicopter check; passing the first does not bypass the second
+
+### Requirement: Helicopter guardrails for validation
+Every hypothesis issue, rationale and approved protocol SHALL state the system constraint, cross-stage effects, counter-metrics, downstream pre-mortem, coverage gaps and applicability. Validation MUST judge the primary metric with these helicopter guardrails; a local gain with material downstream/guardrail regression MUST NOT be `adopted`, and missing helicopter coverage blocks adoption rather than counting as neutral.
+
+#### Scenario: Local metric improves but system worsens
+- **WHEN** a local metric improves while end-to-end lead time, downstream cost, rework, defect escape, reliability or architecture guardrails materially regress
+- **THEN** the result is not `adopted`; it is `mixed`, `inconclusive` or rollback according to the approved rule and safety vetoes
+
+#### Scenario: Helicopter coverage is missing
+- **WHEN** required helicopter evidence is missing or unreadable during validation
+- **THEN** positive adoption is blocked and the gap is reported; missing data is not neutral
+
+#### Scenario: Per-PC helicopter guardrails
+- **WHEN** a shared hypothesis runs on several PCs
+- **THEN** each PC reports its own outcome and helicopter guardrail results through existing receipts and the global decision respects them; no majority vote overrides a material whole-system regression
+
+#### Scenario: Post-adoption second-order regression
+- **WHEN** the ongoing helicopter view later shows a material regression or delayed side effect from an adopted change
+- **THEN** a linked follow-up/owner review is opened (or a new hypothesis/Change when appropriate) and reversal follows bounded automatic/owner rules; history is not silently rewritten
+
+#### Scenario: Local post-adoption monitoring
+- **WHEN** the dashboard is regenerated for a later period
+- **THEN** the helicopter view shows the adopted change's trend and counter-metrics, with missing coverage visible
+
 ### Requirement: Active hypothesis index and state block
 Each hypothesis SHALL have one issue with a schema-versioned state block containing identity, state, protocol revision, metric, success criterion, guardrails, scope, baseline/exposure, `review_after`, deadline and decision fields. Due review SHALL select only open `retro` issues whose valid block has state `measuring`, an empty final decision and a reached `review_after`. Other states MUST NOT be due candidates. Free text and checked tasks MUST NOT be state.
 
@@ -317,6 +385,25 @@ Each participating PC SHALL publish at most one compact, schema-versioned aggreg
 #### Scenario: Receipt contains private content
 - **WHEN** a draft receipt contains a raw session, quote, secret or absolute path
 - **THEN** publication is blocked and the local receipt remains queued without a public write
+
+### Requirement: Exposure status receipts
+Each PC SHALL publish append-only bounded `exposure` receipts (`active`, `paused`, `stopped`, `not_exposed`) with participant id, protocol revision, sequence, observed/effective timestamps, confirmed exposure start, freshness horizon and reason. It MUST publish on start/change and refresh a fresh status on every daily run while active. Latest valid event per participant wins; stale, unreadable or absent status is `unknown`, never confirmed live. Exposure receipts MUST NOT count as round results.
+
+#### Scenario: Exposure starts before first result
+- **WHEN** a PC starts exposure before any result round completes
+- **THEN** it publishes an `exposure: active` receipt and the aggregator can show live testing with that participant count before the first result arrives
+
+#### Scenario: PC stops or pauses after a result
+- **WHEN** a participant stops or pauses its exposure after a result receipt
+- **THEN** a newer exposure receipt changes its current status to stopped/paused without changing the result or creating another result for that round
+
+#### Scenario: PC becomes unreachable or stale
+- **WHEN** no fresh exposure receipt arrives before `valid_until`
+- **THEN** that participant becomes unknown and is not counted as confirmed live; live may remain for other fresh confirmed active participants with unknown shown separately
+
+#### Scenario: Out-of-order exposure events
+- **WHEN** exposure receipts arrive out of order or are duplicated
+- **THEN** only the latest valid sequence/timestamp per participant wins and identical duplicates count once
 
 ### Requirement: Separate safety and rollback receipts
 Safety and rollback events SHALL be append-only receipts with their own event keys. They MAY follow a result receipt, another safety event or a recorded outcome and MUST NOT alter an earlier result. Safety receipts MUST report trigger, local action, status and evidence; rollback receipts MUST identify an order and one attempt with verification status. Multiple rollback attempts MUST remain traceable.
@@ -561,11 +648,27 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 
 #### Scenario: Lifecycle maps to one label
 - **WHEN** canonical state changes through the lifecycle
-- **THEN** exactly one matching status label replaces the previous one; `measuring` with confirmed active exposure maps to live, a safety hold/state conflict/explicit pause maps to paused, and measuring without confirmed active exposure or with unknown exposure maps to measuring
+- **THEN** exactly one label follows precedence: active safety hold/state conflict/explicit pause/unverified rollback maps to paused first; otherwise terminal/recorded outcome maps to its named label; otherwise `measuring` maps to live iff at least one PC has fresh confirmed active exposure, and to measuring otherwise
+
+#### Scenario: Partial known and unknown exposure
+- **WHEN** one PC has fresh confirmed active exposure and another is stale or unreachable while state is measuring
+- **THEN** the label is live, the card says `Тестируется на бою: да — 1 из 2 ПК подтверждено; 1 неизвестно`, and the unknown PC is not counted as confirmed active or treated as harmless
 
 #### Scenario: Unknown exposure is never live
-- **WHEN** a PC's exposure is unreadable or unconfirmed
+- **WHEN** no PC has fresh confirmed active exposure and one or more are unreadable or unconfirmed
 - **THEN** the issue is not labelled live and the status header shows `Тестируется на бою: неизвестно` or `нет`
+
+#### Scenario: Outcome before exposure stops
+- **WHEN** `inconclusive` is recorded because a required PC is missing, or `mixed`/`ineffective` is recorded while a participant's exposure is still active or disposition unverified
+- **THEN** the status label is the named evidence outcome, but the card's live-test line still shows active/paused/unknown exposure and unfinished dispositions; it does not claim testing stopped
+
+#### Scenario: Blocked measurement is not paused by itself
+- **WHEN** a refactoring candidate waits for gate 2 or an accepted Change is blocked by another gate and no safety hold exists
+- **THEN** its label stays accepted/implementing, the card says no live test and names the waiting gate
+
+#### Scenario: Late hold or rollback failure
+- **WHEN** a late safety event or unverified rollback affects an already recorded outcome
+- **THEN** the label becomes paused while the header retains the recorded outcome separately; after the blocker resolves, the label returns to the recorded outcome
 
 #### Scenario: Terminal status survives closure
 - **WHEN** a hypothesis ends as `adopted`, `rejected`, `ineffective`, `inconclusive`, `mixed` or `rolled_back`
@@ -588,11 +691,11 @@ The issue body SHALL show a concise summary and four impact parameters, followed
 
 #### Scenario: Paused or not live is explicit
 - **WHEN** a safety hold, state conflict, gate wait or missing exposure confirmation blocks testing
-- **THEN** the card says `Тестируется на бою: нет` or `приостановлено` with the reason, and the label is paused or measuring rather than live
+- **THEN** the card says `Тестируется на бою: нет`, `неизвестно` or `приостановлено` with the reason and the label follows the precedence rule; a gate wait keeps accepted/implementing, never paused
 
 #### Scenario: Final outcome shows why
 - **WHEN** a hypothesis is adopted, rejected, ineffective, inconclusive, mixed or rolled back
-- **THEN** the header names the outcome and its reason, decider, evidence and post-mortem status, and the live-test line says no
+- **THEN** the header names the outcome and its reason, decider, evidence and post-mortem status; the live-test line is computed independently (no for adopted/rejected/rolled_back, actual still-open exposure for ineffective/mixed/inconclusive, paused/unknown when applicable)
 
 #### Scenario: Missing outcome reason blocks closure
 - **WHEN** a terminal transition or closure has no non-empty decision reason/evidence
@@ -631,6 +734,10 @@ While the retro lifecycle controls an issue, closing-directive references (`Fixe
 #### Scenario: Retro Change templates avoid closing directives
 - **WHEN** a Change or PR for a retro hypothesis is generated or reviewed
 - **THEN** it uses `Refs #N` or a plain link and never a closing directive in proposal, PR body, commits or release notes
+
+#### Scenario: Controlled templates cannot prevent external native closure
+- **WHEN** a manually/agent-authored PR uses a closing keyword or a development-side closing link despite the controlled templates
+- **THEN** tracker-native merge auto-close is external behavior the retro plugin cannot veto; the resulting external closure is detected as a state conflict and the controlled workflow is fixed to stop emitting the link
 
 #### Scenario: External closure before final decision
 - **WHEN** an external actor or automation closes a retro issue while its lifecycle is not terminally closed

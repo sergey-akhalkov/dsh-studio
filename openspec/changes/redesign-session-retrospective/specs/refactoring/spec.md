@@ -170,7 +170,7 @@ When an audit selects a justified path, the method SHALL publish one self-contai
 
 #### Scenario: Candidate created
 - **WHEN** the audit selects a justified path and WIP allows it
-- **THEN** after verified Codex formation/RCA and selection review that revision, one `proposed` candidate issue with `kind: refactoring`, `retro`, `openspec-explore-review`, exactly one `retro:status-proposed`, theme/confidence labels, status card and state fields is published without creating a Change or editing production code
+- **THEN** after verified Codex formation/RCA and selection review for that revision, one `proposed` candidate issue with `kind: refactoring`, `retro`, `openspec-explore-review`, exactly one `retro:status-proposed`, theme/confidence labels, status card and state fields is published without creating a Change or editing production code
 
 #### Scenario: Owner replaces the path before approval
 - **WHEN** the owner chooses another ranked candidate before accepting the path
