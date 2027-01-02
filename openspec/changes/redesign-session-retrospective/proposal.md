@@ -1,0 +1,39 @@
+# Proposal
+
+## Why
+
+The current session-retro capability is a weekly, opt-in GitHub issue publisher. It proposes improvements but does not close the loop: it has no local per-PC run, no hypothesis and experiment lifecycle, no Hindsight-backed pattern discovery, and no recurring measurement of whether a change helped. The owner chose a lighter local loop that reuses existing artifacts instead of introducing a per-hypothesis Markdown ledger.
+
+## What Changes
+
+- **BREAKING** Replace the weekly GitHub-only issue bot with independent local daily retrospective runs on each PC. One automation task starts a fresh run. No cluster leader, no telemetry exchange, no DSH-subagent or Codex analysis are introduced.
+- **BREAKING** Remove the proposed per-hypothesis ledger and separate Pattern, RCA, Hypothesis, Experiment, Snapshot and Outcome files. The same information lives in Hindsight, the issue with its versioned HTML rationale, an OpenSpec Change for an accepted repository change, local technical state and a generated dashboard.
+- Add a RetroRun `tasks.md` generated from a versioned template. The plugin tracks run identity, window, template version, status and action receipts, resumes an unfinished run, and checks phase results. The scheduler delivers the task; it does not guarantee execution.
+- Make the local run order explicit: restore the run and active experiments; collect fresh metrics up to a fixed cutoff; evaluate active hypotheses whose review date is due; record results and update the dashboard; discover new patterns and hypotheses with Hindsight.
+- Use the local Hindsight memory for candidate patterns and evidence references. Validate independent cases, sessions, coverage and counterexamples. Run mandatory RCA before proposing an intervention; an inconclusive RCA creates no hypothesis.
+- Publish one hypothesis as one issue with a self-contained body, a fixed machine-readable state block and a versioned HTML rationale attachment. The issue records public status, the next review date and owner decisions. Automation discovers active hypotheses from the validated state block, not from free text.
+- Add multi-select theme labels `performance`, `quality`, `economics`, `reliability`, `sdlc`, `tooling`, `architecture` and `developer-experience`. Keep mandatory `retro` and exactly one `retro:confidence-*` label. Remove the old single-category scheme and the `retro:repeat`/`retro:hot` priority labels; status, priority and dates are fields.
+- Create an OpenSpec Change only after owner acceptance and only when the hypothesis requires a tracked repository change. The Change records the approved protocol, implementation, baseline, exposure confirmation, observation, decision and rollback plan. It remains active until the final outcome, uses `Refs #N` rather than `Fixes #N` until final closure, and its final delta specs describe the behavior actually left in the repository.
+- Keep automatic decisions narrow. Automation may stop exposure and perform an approved reversible rollback when a guardrail is violated. Metric improvement produces a keep recommendation; missing data, concurrent changes or a weak design produces uncertainty, not automatic adoption. No automatic choice between keeping and rolling back is based on two metric values alone.
+- Generate a separate `docs/retro-dashboard.html` per PC from a local aggregate store. The dashboard is a readable, history-preserving view for the owner and the agent; it is not the canonical state of hypotheses or experiments. It excludes service retro runs, DSH subagents and Codex, and never becomes a shared file overwritten independently by several PCs.
+- Replace the conflicting session-retro rules with the local loop: no subagent inclusion, no weekly-only mode, no fixed `dsh-studio` publication boundary, no quiet-window closing of hypotheses, and no blanket ban on OpenSpec Changes or Hindsight-backed candidates. The controlled publisher becomes the issue/HTML publication adapter for the target tracker.
+
+## Capabilities
+
+### New Capabilities
+
+None. The redesign extends the existing `session-retro` capability.
+
+### Modified Capabilities
+
+- `session-retro`: replace the weekly GitHub-only recommendation publisher with the local per-PC retrospective loop, Hindsight pattern discovery, issue and HTML review, the conditional OpenSpec Change trial lifecycle, theme labels, a per-PC dashboard and explicit source-of-truth rules.
+
+## Impact
+
+- `packages/plugin-session-retro`: skill, tools, evidence selection, run state, issue state and HTML rationale publication; the existing GitHub publisher is adapted rather than kept as the workflow owner.
+- `packages/plugin-observability`: read-only use of existing episode and metric calculations; no new central metrics service.
+- `packages/setup`: automation task defaults, required labels and plugin-row configuration where needed.
+- `openspec/specs/session-retro/spec.md`: replaced requirements and scenarios for the local loop.
+- Local machine state: SQLite or JSONL aggregate store, assignment/exposure records, cursors, locks and receipts; stay private and are not committed.
+- Issue trackers: GitHub and, where supported, OneDev; HTML rationale remains a versioned file, not an inline rendered page.
+- Hindsight, OpenSpec CLI, DSH Observability/Statistics and `sessionQuery`; no new central server or telemetry exchange.
