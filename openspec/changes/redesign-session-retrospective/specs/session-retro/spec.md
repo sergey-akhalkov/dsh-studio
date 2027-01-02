@@ -325,6 +325,10 @@ Every hypothesis issue, rationale and approved protocol SHALL state the system c
 - **WHEN** the dashboard is regenerated for a later period
 - **THEN** the helicopter view shows the adopted change's trend and counter-metrics, with missing coverage visible
 
+#### Scenario: Refactoring reaches verification without measuring
+- **WHEN** a refactoring candidate passes behavior oracles and ratchet but its approved helicopter guardrail regressed or mandatory helicopter coverage is missing
+- **THEN** it is not recorded `adopted`; it follows the approved rule (mixed/inconclusive/hold/rollback) until the guardrail and coverage are resolved
+
 ### Requirement: Active hypothesis index and state block
 Each hypothesis SHALL have one issue with a schema-versioned state block containing identity, state, protocol revision, metric, success criterion, guardrails, scope, baseline/exposure, `review_after`, deadline and decision fields. Due review SHALL select only open `retro` issues whose valid block has state `measuring`, an empty final decision and a reached `review_after`. Other states MUST NOT be due candidates. Free text and checked tasks MUST NOT be state.
 
@@ -656,11 +660,11 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 
 #### Scenario: Unknown exposure is never live
 - **WHEN** no PC has fresh confirmed active exposure and one or more are unreadable or unconfirmed
-- **THEN** the issue is not labelled live and the status header shows `Тестируется на бою: неизвестно` or `нет`
+- **THEN** the issue is not labelled live and the status header MUST show `Тестируется на бою: неизвестно` while any exposure is unknown; `нет` is shown only when all required exposure is known inactive
 
 #### Scenario: Outcome before exposure stops
 - **WHEN** `inconclusive` is recorded because a required PC is missing, or `mixed`/`ineffective` is recorded while a participant's exposure is still active or disposition unverified
-- **THEN** the status label is the named evidence outcome, but the card's live-test line still shows active/paused/unknown exposure and unfinished dispositions; it does not claim testing stopped
+- **THEN** with no higher-priority hold/conflict/pause/unverified rollback the status label is the named evidence outcome, but the card's live-test line still shows active/paused/unknown exposure and unfinished dispositions; it does not claim testing stopped. With an unverified rollback or hold the label is paused and the recorded outcome remains separately visible
 
 #### Scenario: Blocked measurement is not paused by itself
 - **WHEN** a refactoring candidate waits for gate 2 or an accepted Change is blocked by another gate and no safety hold exists
@@ -677,6 +681,18 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 #### Scenario: Status label is repaired from state
 - **WHEN** a user manually edits, duplicates or removes the status label
 - **THEN** no transition occurs and the next reconciliation restores the label derived from the canonical state
+
+#### Scenario: Live projection spans old-revision obligations
+- **WHEN** a PC exposed under an earlier protocol revision still has a fresh active exposure receipt after a new revision excludes it while the new cohort has not started
+- **THEN** the label is live; the card shows the current cohort count (0 active) and the legacy obligation (1 active); the old PC still counts for live, not for the new effect calculation
+
+#### Scenario: Legacy exposure becomes stale
+- **WHEN** a PC excluded from the current cohort but still under an old exposure obligation stops sending fresh exposure status
+- **THEN** its exposure becomes unknown, is shown as unknown legacy exposure and is not counted as confirmed active
+
+#### Scenario: Late exposure event from old revision
+- **WHEN** an exposure receipt from an older revision arrives after the new revision started
+- **THEN** it updates only the live/exposure projection and rollback obligation; it does not enter the new revision's effect calculation
 
 ### Requirement: Status header and decision history
 The issue body SHALL show a concise summary and four impact parameters, followed immediately by a status card. The card MUST show phase, live-test status and counts, latest decision/outcome with reason, decider/time/evidence, next action/review and update time. Every material transition SHALL append a reason/evidence decision entry; missing reasons MUST block transition or closure.

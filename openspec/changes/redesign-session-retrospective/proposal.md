@@ -38,7 +38,7 @@ None. The redesign extends the existing `session-retro` capability.
 
 - `session-retro`: replace the weekly GitHub-only recommendation publisher with the local per-PC retrospective loop, Hindsight pattern discovery, issue and HTML review, the conditional OpenSpec Change trial lifecycle, theme labels, a per-PC dashboard, federated multi-PC result synthesis, the integrated refactoring lane and explicit source-of-truth rules.
 - `refactoring`: preserve the evidence-based audit, nine-factor ROI selection and overrides, two owner gates, safety net, behavior-preserving green steps, verification and ratchet as an integrated lane and manual skill entry hosted by the retro plugin, adapted to the issue, HTML rationale, OpenSpec Change, local state and Hindsight model.
-- `issue-tracking` and `daily-release`: release closeout keeps collecting ordinary completed issues from archived changes, but never comments on or closes an issue carrying the `retro` label; retro hypothesis closure is controlled by the retro lifecycle.
+- `issue-tracking`, `daily-release` and `openspec-issue-workflow`: release closeout keeps collecting ordinary completed issues from archived changes, but never comments on or closes an issue carrying the `retro` label; retro hypothesis closure is controlled by the retro lifecycle, while OpenSpec phase completion still never closes ordinary issues.
 
 ## Impact
 
