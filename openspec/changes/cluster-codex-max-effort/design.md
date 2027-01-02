@@ -37,11 +37,20 @@ override remains a transient user choice outside persistent configuration.
 
 ## Concurrent edits
 
-The writer re-reads the file after computing the new text and immediately before replacing
-it. If the bytes changed, it re-merges from the latest content and retries up to three
-times; if the file keeps changing it skips that cycle and logs, never overwriting a
-concurrent edit with stale text. Synchronous checks are serialized by the single Host event
-loop, and a deterministic test edit between read and write verifies the re-merge.
+Each config file has a `<path>.dsh-studio.lock` exclusive lock so policy checks from
+different DSH processes or profiles cannot overlap; a stale lock older than the lease is
+removed and retried. When both target keys already exist, the writer replaces only their
+value-token byte spans in place (padding `"max"` with trailing spaces to the original span
+length when shorter), after verifying the span bytes still match the snapshot. Unrelated
+bytes are never rewritten, so an edit to another setting made even after the last check is
+preserved. If a span moved or changed, the snapshot is discarded and re-read.
+
+When keys must be inserted, or an existing value token is shorter than `"max"`, the writer
+uses a sibling temporary file: it re-reads and compares the destination immediately before
+the atomic replace, discards the temporary file and retries up to three times when the
+destination changed, and skips with a log when it keeps changing. The deterministic tests
+inject an unrelated edit after the last check on the in-place path and a destination change
+before replacement on the rewrite path, plus exhaustion leaving the concurrent edit intact.
 
 ## Automatic re-application
 

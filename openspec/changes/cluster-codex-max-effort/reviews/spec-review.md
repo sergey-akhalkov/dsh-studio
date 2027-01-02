@@ -17,3 +17,11 @@ Reviewer `spec-reviewer-codex-3` reviewed commit `f60c1aef3e0940d4f5e9f7ad329a09
    cover the effective persistent layers and test a higher-precedence lower value.
 2. Atomic rename does not protect a concurrent unrelated edit made between read and write;
    the plan must detect/re-merge or abort and include a deterministic concurrent-edit test.
+
+## Round 2
+
+Reviewer `spec-reviewer-codex-4` reviewed commit
+`eeb1b4f4a0b93a374923c1a684c14c4d363ecad8` and returned FINDINGS on the same concurrency
+gap: a compare and a subsequent rename are separate operations, so an external editor can
+save between them; the plan must define an implementable commit protocol (or safe refusal)
+and test an edit after the final comparison plus exhaustion with three attempts.
