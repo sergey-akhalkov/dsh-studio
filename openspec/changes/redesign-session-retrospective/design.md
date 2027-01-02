@@ -38,13 +38,13 @@ The implementation lives in the existing repository on the current DSH baseline.
 
 An owner-created automation task on each PC starts a fresh session for each firing. The plugin does not schedule work at installation or registration. The run analyzes only ordinary root DSH sessions whose workspace maps to the local target repository. DSH-subagent sessions, Codex sessions and retrospective service sessions (including previous retro runs) are excluded from all metrics and candidate patterns.
 
-The run uses the local Hindsight bank and local Observability reads. It does not contact another PC for evidence. If cluster-shared Hindsight is configured, local reads must be limited to the current PC's own documents and workspace scope.
+The run uses local Observability reads and local Hindsight only. A Hindsight query is eligible only when its served writer is local to this PC or the configured local store is this PC's own store; gateway ownership and writer node identity must be checked, not assumed from a loopback URL. Cluster-shared Hindsight whose active writer is another PC is not local evidence. Candidate documents must also carry verifiable source references to this PC, this workspace and ordinary local root sessions. If local ownership or source provenance cannot be established, Hindsight discovery is skipped and reported as a coverage gap; local session metrics remain available. The same provenance validation excludes foreign PCs, DSH subagents, Codex and retrospective service sessions.
 
 Alternative: a cluster leader reading all PCs. Rejected because it requires telemetry exchange and a cluster coordination surface the owner does not want.
 
 ### 2. Run plan and local technical state
 
-Each run generates `tasks.md` from a versioned template. The plan states the phases in order, including the active-hypothesis check. Local technical state records `run_id`, window boundaries, template version, status, phase receipts, cursors, locks, processed positions and rollback targets. The run resumes the same unfinished run on retry. `tasks.md` is a plan and visible report, not the execution engine.
+Each run generates `tasks.md` from a versioned template. The plan states the phases in order, including the active-hypothesis check. Local technical state records `run_id`, window boundaries, template version, status, phase receipts, cursors, locks, processed positions and rollback targets. At most one RetroRun is active per PC. A new firing first resumes the unfinished run and does not create a parallel run. The unfinished run keeps its fixed cutoff; if its metric snapshot is already complete, it is reused, and if not, metrics are collected up to that cutoff before due evaluation. Persistent unreadable evidence is retried within a bounded attempt budget, then recorded as a gap with the run marked `incomplete`, so it cannot block every future run. An `incomplete` run is terminal for scheduling purposes and its recorded gaps remain visible. Once the prior run is terminal, the next run covers from the last terminal cutoff to the current cutoff and records missed scheduled occurrences. `tasks.md` is a plan and visible report, not the execution engine.
 
 The implementation stores technical state as bounded append-only JSONL files with atomic replacement and a local lock. This avoids a native database binding and keeps recovery inspectable. SQLite remains an alternative only if a later requirement needs transactional queries across several local processes.
 
@@ -77,17 +77,17 @@ Alternative: one shared dashboard in the target repository. Rejected for the loc
 
 ### 5. Hindsight discovery and mandatory RCA
 
-Local Hindsight supplies candidate repeated mechanisms and evidence references. A pattern is eligible for hypothesis synthesis only with at least two independent local cases in at least two distinct root sessions, adequate coverage and reviewed counterexamples. Repeated failures in one case do not add cases. New evidence for an existing hypothesis updates the canonical issue instead of creating a duplicate.
+Local Hindsight supplies candidate repeated mechanisms and evidence references only after the local provenance gate in Decision 1. Every included case must resolve to this PC and workspace, an ordinary root session and an evidence reference. Foreign-PC documents, unknown provenance, subagent sessions, Codex sessions and retrospective service sessions are excluded. A pattern is eligible for hypothesis synthesis only with at least two independent local cases in at least two distinct root sessions, adequate coverage and reviewed counterexamples. Repeated failures in one case do not add cases. Coverage gaps are reported and prevent eligibility; Hindsight proof counts are not independent-case counts. New evidence for an existing hypothesis updates the canonical issue instead of creating a duplicate.
 
 Before publication, the run documents an RCA: evidence, proposed mechanism, alternatives, counterexamples, key cause, earliest controllable stage, causal confidence and falsifier. Only a confirmed RCA produces a hypothesis; an inconclusive RCA leaves the pattern without a hypothesis. The causality is assumed until the experiment finishes, not proven by the RCA form.
 
-The rationale is part of the HTML attachment and Hindsight references. No Pattern or RCA file is added to the repository.
+The rationale is part of the versioned HTML review document and Hindsight references. No Pattern or RCA file is added to the repository. A confirmed RCA is still a proposed causal explanation until experiment evidence tests it.
 
 ### 6. Hypothesis issue and versioned HTML rationale
 
 Each hypothesis is one issue in the target tracker. The body contains the problem, evidence summary, scope, intervention, primary metric, success criterion, guardrails, review date, risks, current state and the decision requested from the owner. It remains the public status and decision record until rejection or final outcome.
 
-A versioned HTML rationale provides the detailed visual explanation: evidence summary, RCA, intervention and measurement plan, guardrail and rollback risks. A new revision has its own revision number and content hash and explicitly replaces the previous one. HTML attachment behavior differs between trackers and must not be assumed to render inline. The issue body must be sufficient without downloading the file, and a durable rationale reference must remain after closure.
+A versioned HTML rationale provides the detailed visual explanation: evidence summary, RCA, intervention and measurement plan, guardrail and rollback risks. The canonical transport is a target-repository file on a retained per-hypothesis branch at `docs/retro-hypotheses/<hypothesis-id>/<revision>.html`. The controlled publisher writes the file and verifies the commit and exact content before creating or updating the issue. The issue body links the commit-scoped path. If repository write or verification fails, or the canonical target checkout/credential is not configured, hypothesis publication is blocked without creating a partial issue; pending action state lets a retry reuse the already written file. A tracker-native HTML attachment may be added only after its exact transport is verified for that tracker, and it is never the sole or required copy. A new revision has its own revision number, content hash and file, and explicitly replaces the previous one. HTML attachment behavior differs between trackers; inline rendering is not assumed. The issue body must be sufficient without opening the file, and the durable repository link and issue reference must remain after closure.
 
 A hypothesis has one responsible owner or PC for public state updates. Other PCs keep their own local measurements and do not concurrently overwrite one global state block.
 
@@ -105,7 +105,7 @@ Missing, unknown or legacy `retro:repeat`/`retro:hot` labels block publication o
 
 ### 8. Machine-readable issue state and active discovery
 
-The issue body contains a schema-versioned block with identity, state, protocol revision, primary metric, success criterion, guardrails, scope, baseline/exposure status, `review_after`, deadline, decision and evidence grade. A human-readable section mirrors it. Automation discovers active hypotheses only from open `retro` issues with a valid block. An open issue without a valid block is reported as invalid, not treated as an active experiment. Free text, a due date in a comment and checked tasks are not state.
+The issue body contains a schema-versioned block with identity, state, protocol revision, primary metric, success criterion, guardrails, scope, baseline/exposure status, `review_after`, deadline, decision and evidence grade. A human-readable section mirrors it. Automation discovers due hypotheses only from open `retro` issues whose valid block has state `measuring`, an empty final decision field and a reached `review_after`. States `proposed`, `accepted`, `implementing`, `inconclusive` and the terminal states `rejected`, `adopted`, `ineffective` and `rolled_back` are not due-review candidates. `inconclusive` is a visible recorded outcome; continuation requires an explicit transition back to `measuring` with a new `review_after`, and otherwise the owner may close the issue as an inconclusive outcome. If an issue is closed while local exposure is active, or its block is invalid or missing while a locally recorded exposure exists, automation records a state conflict, stops starting new exposure and stops automatic keep/rollback decisions for that hypothesis, preserves all local measurements and requires the responsible writer or owner to resolve it; a safety guardrail stop and pre-approved reversible rollback may still execute. Failure of an approved rollback is recorded as `rollback_failed`; the state remains `measuring` (or the pre-rollback non-terminal state) and MUST NOT become `rolled_back` or close until rollback is verified. Free text, a due date in a comment and checked tasks are not state.
 
 The issue is the public index; the OpenSpec Change is the canonical approved protocol and implementation plan; local technical state is the canonical record of what actually happened on this PC. One fact has one canonical home. Status updates are made by the responsible writer and synchronized by explicit identifiers.
 
@@ -119,6 +119,8 @@ An OpenSpec Change is created only after owner acceptance and only when the hypo
 
 The Change uses `Refs #N` until the final decision; `Fixes #N` is not added while observation continues, because release closeout may close the issue early. The Change remains active until the final outcome. Final delta specs must describe the behavior actually left in the repository, including removal or rollback. Review approval covers proposal, design, tasks and delta specs; arbitrary unreviewed metadata cannot substitute for approved design content.
 
+After implementation merge, observation and final decision tasks may remain open; the existing OpenSpec change-list classification can show the active change as planning because delivery is not complete. Automation uses the issue state block and local state for lifecycle decisions and MUST NOT infer effectiveness or completion from the change-list label or from checked tasks. If the final decision changes planning inputs (for example, final delta specs must change because the experiment is rolled back or a planned behavior is not adopted), the change MUST receive a fresh independent spec review and an owner-approved updated plan before apply or archive. Ticking observation tasks or recording results that do not change planning inputs does not invalidate a current review; changing proposal/design/deltas does. Existing review-admission, plan-merge and archive gates MUST NOT be bypassed. If the initial approved delta specs already describe the adopted behavior exactly, normal sync/archive proceeds after required reviews and owner merge; if adoption requires only task completion and no planning-input change, no new spec review is required.
+
 Setup hypotheses live in the canonical `dsh-studio` repository. A PC that runs a retrospective in another project does not automatically discover that repository's OpenSpec root; its local plugin configuration must name the canonical checkout and the verified protocol revision. Local measurement scope stays local. Adoption or a global setup rollback remains an owner decision. Only the responsible writer updates the Change.
 
 Alternatives: create an OpenSpec Change for every proposed hypothesis (rejected: unnecessary PR/release gates for hypotheses that are never accepted or change no repository behavior); keep the Change open only until merge (rejected: would disconnect implementation from the measured outcome).
@@ -127,11 +129,15 @@ Alternatives: create an OpenSpec Change for every proposed hypothesis (rejected:
 
 Evaluation is per hypothesis, at its due `review_after` or deadline, using fresh metrics, confirmed exposure and the approved protocol. The run reports effect, uncertainty, sample size, coverage, concurrent changes and guardrails. Evidence labels are: insufficient data, observational association, repeated comparable observation, controlled comparison. Model confidence percentages are not used.
 
-Automation may stop exposure on a pre-approved guardrail violation or technical failure and perform a rollback only for a bounded reversible toggle with a known previous value, backup and no conflicting changes. A positive metric change produces a keep recommendation; automatic retention requires a pre-approved rule. Insufficient, stale or confounded data produces `Inconclusive`, not `Ineffective` or retention. Absence of new complaints is not evidence of benefit, because eligible work may simply not have occurred.
+Automation may stop exposure on a pre-approved guardrail violation or technical failure and perform a rollback only for a bounded reversible toggle with a known previous value, backup and no conflicting changes. A positive metric change produces a keep recommendation; automatic retention requires a pre-approved rule. Insufficient, stale or confounded data produces `Inconclusive`, not `Ineffective` or retention. Absence of new complaints is not evidence of benefit, because eligible work may simply not have occurred. A rollback failure is recorded as `rollback_failed`; the state does not become `rolled_back` and does not close until the owner resolves or verifies rollback. A state conflict (external issue closure or invalid state block with active local exposure) suspends new exposure and automatic decisions while preserving measurements, except for a safety stop and pre-approved rollback.
 
 ### 11. Controlled publication and tracker behavior
 
-The existing publisher is adapted to publish the issue, state-block edits, comments and versioned HTML rationale for GitHub and OneDev where supported. Exact outgoing content is sanitized before writes. Project findings target the project tracker; DSH/setup findings target `dsh-studio` GitHub without source-project names, local paths or session quotes. Publication uses idempotency markers, read-back after ambiguous responses and canonical-issue deduplication, including active OpenSpec Changes referenced by `Fixes`/`Refs`.
+The existing publisher is adapted to publish the issue, state-block edits and comments for GitHub and OneDev. The versioned HTML rationale is written to the target repository on a retained per-hypothesis branch and verified before issue creation; tracker-native attachment is optional only where its transport is verified. Exact outgoing content is sanitized before writes. Project findings target the project tracker; DSH/setup findings target `dsh-studio` GitHub without source-project names, local paths or session quotes.
+
+Before any create or comment, publication MUST inventory open and closed issues, their comments and active Changes by both `Fixes` and `Refs`; semantic and hidden-key matches use the canonical issue. An incomplete inventory, unreadable active-change list or unresolved duplication blocks publication. A concurrent PC that finds the canonical marker reuses it instead of creating another issue. Publication uses read-back after ambiguous responses, records pending action receipts and repairs partial issue/comment/label writes without duplicate issues or comments.
+
+Canonical issue markers and one responsible writer are the cross-PC concurrency control.
 
 No OpenSpec Change is created before owner acceptance. The publisher does not implement changes, merge code, perform releases or overwrite local technical measurements.
 
@@ -146,9 +152,11 @@ Implementation tests cover:
 - dashboard history, missing versus zero periods, correction revisions, embedded JSON and sanitization;
 - Hindsight case/session independence, coverage and mandatory RCA gating;
 - local assignment/exposure and bounded automatic decisions;
-- HTML rationale versioning, attachment references and sanitizer rejection of private content;
-- OpenSpec Change creation after acceptance, `Refs`/`Fixes` behavior, active lifetime through observation and final-delta reconciliation after rollback;
-- publisher idempotency, read-back, routing, OneDev/GitHub adapters and duplicate prevention;
+- HTML rationale versioning, retained-branch link, verification before issue creation, missing-repository failure and sanitizer rejection of private content;
+- OpenSpec Change creation after acceptance, `Refs`/`Fixes` behavior, active lifetime through observation, fresh approval for changed final planning inputs and final-delta reconciliation after rollback;
+- Hindsight provenance: local writer or local store, foreign-PC, unknown-origin, subagent, Codex and retrospective-service exclusion, coverage gaps, repeated-case independence and unconfirmed RCA blocking;
+- due-state discovery, invalid state with active exposure, rollback failure, run identity and next firing, incomplete-inventory duplicate blocking and concurrent canonical-marker reuse;
+- publisher idempotency, read-back, routing, GitHub and OneDev issue/comment adapters and duplicate prevention;
 - no new Host interception handler is planned. If implementation discovers the need for one among the DSH Host interception seams, a full-lifecycle multi-session load scenario must be added before editing that seam.
 
 Tests use temporary repositories, a throwaway `DSH_HOME`, fixture Hindsight/session data and synthetic HTML; they do not use live profiles, live credentials or live public issues.
@@ -156,24 +164,24 @@ Tests use temporary repositories, a throwaway `DSH_HOME`, fixture Hindsight/sess
 ## Risks / Trade-offs
 
 - **OpenSpec's normal lifecycle ends before a weeks-long experiment may finish** → keep the Change active, put measurement/decision tasks in its plan, never archive at merge, and reconcile final delta specs with the actual final behavior. Use the issue for pure observation.
-- **HTML attachments may be downloads rather than rendered pages** → make the issue body self-sufficient, keep a durable version and hash, and verify the specific GitHub/OneDev attachment path during implementation.
+- **Tracker attachments may be downloads rather than rendered pages** → the canonical HTML is a verified file on a retained target-repository branch, the issue body is self-sufficient, and native attachment is optional only after its transport is verified.
 - **Local-only mode fragments evidence and conclusions** → accept PC-local conclusions, keep detailed aggregates local, require one responsible writer per issue and leave global setup decisions to the owner.
-- **Automation is best-effort** → record scheduler delivery separately from run completion, resume unfinished runs, report gaps and do not count missed windows as quiet.
+- **Automation is best-effort** → record scheduler delivery separately from run completion; one active run per PC resumes the same fixed-cutoff window, retries within a bounded budget, records gaps and advances only after the prior run is terminal.
 - **State can drift between issue, Change, local state and dashboard** → enforce one canonical home per fact, validate the state block and treat HTML/dashboard as derived views.
-- **Hindsight is probabilistic and may miss cases** → use exact local metrics/evidence for validation, mandatory independent-case checks and RCA, and report coverage gaps rather than assuming absence.
+- **Hindsight is probabilistic, may miss cases and can be cluster-shared** → verify local writer/store ownership and document provenance before using candidates; exclude foreign-PC, subagent, Codex and retrospective-service sources; use exact local metrics/evidence for validation and report coverage gaps rather than assuming absence.
 - **Legacy labels and quiet closure conflict with the new model** → preserve old issues as history, block legacy labels on new hypotheses and remove quiet-window closure for hypothesis experiments.
-- **No separate Pattern/RCA ledger reduces durable deterministic history** → keep evidence references in Hindsight, the rationale snapshot in the issue and the approved protocol in the Change; accept that there is no pattern registry file.
-- **Local SQLite/HTML generation adds local state** → keep it technical, private, bounded and recoverable; never commit raw measurements or secrets.
+- **No separate Pattern/RCA ledger reduces durable deterministic history** → keep evidence references in Hindsight, the versioned rationale on the retained target-repository branch and the approved protocol in the Change; accept that there is no pattern registry file.
+- **Local JSONL/HTML generation adds local state** → keep it technical, private, bounded and recoverable; never commit raw measurements or secrets.
 - **Label vocabulary can proliferate** → use the controlled theme set and require owner agreement for new themes; validate labels on publication.
 
 ## Migration Plan
 
 1. Replace the conflicting `session-retro` requirements with the delta spec in this change.
-2. Refactor the existing publisher into controlled issue, state-block and HTML rationale publication for the target trackers; retain sanitizer, idempotency, read-back and duplicate checks.
+2. Refactor the existing publisher into controlled issue and state-block publication for the target trackers; add verified retained-branch HTML rationale storage; retain sanitizer, idempotency, read-back and duplicate checks.
 3. Replace the weekly skill/tool flow with the local run template, local technical state, metric collection, due-hypothesis evaluation, Hindsight pattern discovery and mandatory RCA flow.
 4. Add per-PC aggregate storage and generated dashboard support; keep detailed measurements local.
 5. Add label provisioning and validation: `retro`, the theme set, and the three confidence labels. Stop writing `retro:repeat` and `retro:hot`; leave existing issues untouched for historical reading.
-6. Add conditional OpenSpec Change integration after acceptance, including canonical-checkout configuration, protocol fields, `Refs #N`, active-through-observation behavior and final-delta reconciliation.
+6. Add conditional OpenSpec Change integration after acceptance, including canonical-checkout configuration, protocol fields, `Refs #N`, active-through-observation behavior, fresh spec review and owner plan approval when final planning inputs change, and final-delta reconciliation.
 7. Update setup defaults, automation-task template and documentation; no install-time scan or publication is added. The owner enables the automation task per PC.
 8. Verify with the narrow tests, affected package suite and repository gates required by `AGENTS.md`; no live profile or public tracker mutation is part of the implementation test setup.
 
@@ -181,5 +189,4 @@ Rollback: disable the new automation/config path and restore the prior plugin be
 
 ## Open Questions
 
-- Which exact GitHub/OneDev attachment transport is available in the target installations for automatically publishing HTML? The spec requires a durable versioned reference and a self-sufficient issue body regardless of inline rendering.
 - Which labels already exist in the target repositories and are reused versus created during rollout? Theme and confidence names are fixed by this change; existing unrelated labels are not removed automatically.
