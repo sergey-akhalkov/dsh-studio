@@ -303,15 +303,19 @@ Before selecting or publishing any candidate, the run and Codex SHALL validate i
 - **THEN** the approved protocol still carries counter-metrics/guardrails for the due-evaluation helicopter check; passing the first does not bypass the second
 
 ### Requirement: Helicopter guardrails for validation
-Every hypothesis issue, rationale and approved protocol SHALL state the system constraint, cross-stage effects, counter-metrics, downstream pre-mortem, coverage gaps and applicability. Validation MUST judge the primary metric with these helicopter guardrails; a local gain with material downstream/guardrail regression MUST NOT be `adopted`, and missing helicopter coverage blocks adoption rather than counting as neutral.
+Every hypothesis, rationale and approved protocol SHALL state the system constraint, cross-stage effects, counter-metrics, downstream pre-mortem, coverage gaps and applicability. Validation MUST judge the primary metric with these guardrails; local gain with material downstream regression MUST NOT be `adopted`. Missing mandatory protocol coverage blocks adoption; optional overview gaps stay visible and do not veto an unrelated hypothesis.
 
 #### Scenario: Local metric improves but system worsens
 - **WHEN** a local metric improves while end-to-end lead time, downstream cost, rework, defect escape, reliability or architecture guardrails materially regress
 - **THEN** the result is not `adopted`; it is `mixed`, `inconclusive` or rollback according to the approved rule and safety vetoes
 
 #### Scenario: Helicopter coverage is missing
-- **WHEN** required helicopter evidence is missing or unreadable during validation
+- **WHEN** mandatory helicopter evidence required by the approved protocol is missing or unreadable during validation
 - **THEN** positive adoption is blocked and the gap is reported; missing data is not neutral
+
+#### Scenario: Optional helicopter overview is missing
+- **WHEN** only optional overview helicopter signals are missing and all mandatory protocol guardrails are present
+- **THEN** the gap stays visible, the unrelated hypothesis may proceed on its approved rule, and the gap is never rendered as zero/green
 
 #### Scenario: Per-PC helicopter guardrails
 - **WHEN** a shared hypothesis runs on several PCs
@@ -655,11 +659,11 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 - **THEN** exactly one label follows precedence: active safety hold/state conflict/explicit pause/unverified rollback maps to paused first; otherwise terminal/recorded outcome maps to its named label; otherwise `measuring` maps to live iff at least one PC has fresh confirmed active exposure, and to measuring otherwise
 
 #### Scenario: Partial known and unknown exposure
-- **WHEN** one PC has fresh confirmed active exposure and another is stale or unreachable while state is measuring
+- **WHEN** one PC has fresh confirmed active exposure and another is stale or unreachable while state is measuring and no higher-priority blocker applies
 - **THEN** the label is live, the card says `Тестируется на бою: да — 1 из 2 ПК подтверждено; 1 неизвестно`, and the unknown PC is not counted as confirmed active or treated as harmless
 
 #### Scenario: Unknown exposure is never live
-- **WHEN** no PC has fresh confirmed active exposure and one or more are unreadable or unconfirmed
+- **WHEN** no PC has fresh confirmed active exposure, one or more are unreadable or unconfirmed, and no active hold/conflict/pause/unverified rollback applies
 - **THEN** the issue is not labelled live and the status header MUST show `Тестируется на бою: неизвестно` while any exposure is unknown; `нет` is shown only when all required exposure is known inactive
 
 #### Scenario: Outcome before exposure stops
@@ -667,7 +671,7 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 - **THEN** with no higher-priority hold/conflict/pause/unverified rollback the status label is the named evidence outcome, but the card's live-test line still shows active/paused/unknown exposure and unfinished dispositions; it does not claim testing stopped. With an unverified rollback or hold the label is paused and the recorded outcome remains separately visible
 
 #### Scenario: Blocked measurement is not paused by itself
-- **WHEN** a refactoring candidate waits for gate 2 or an accepted Change is blocked by another gate and no safety hold exists
+- **WHEN** a refactoring candidate waits for gate 2 or an accepted Change is blocked by another gate and no safety hold/state conflict/explicit pause/unverified rollback exists
 - **THEN** its label stays accepted/implementing, the card says no live test and names the waiting gate
 
 #### Scenario: Late hold or rollback failure
@@ -683,8 +687,12 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 - **THEN** no transition occurs and the next reconciliation restores the label derived from the canonical state
 
 #### Scenario: Live projection spans old-revision obligations
-- **WHEN** a PC exposed under an earlier protocol revision still has a fresh active exposure receipt after a new revision excludes it while the new cohort has not started
+- **WHEN** a PC exposed under an earlier protocol revision still has a fresh active exposure receipt after a new revision excludes it while the new cohort has not started, with no higher-priority hold/conflict/pause/unverified rollback
 - **THEN** the label is live; the card shows the current cohort count (0 active) and the legacy obligation (1 active); the old PC still counts for live, not for the new effect calculation
+
+#### Scenario: Blockers outrank live and recorded outcome
+- **WHEN** an old-revision or current participant remains active but an active hold/state conflict/explicit pause/unverified rollback exists; or an evidence outcome is recorded while such a blocker exists; or gate wait and state conflict coexist
+- **THEN** the label is paused; the header says `приостановлено` with the blocker, preserves any recorded outcome separately and still shows active/unknown exposure counts; gate conflict does not masquerade as accepted/implementing or live
 
 #### Scenario: Legacy exposure becomes stale
 - **WHEN** a PC excluded from the current cohort but still under an old exposure obligation stops sending fresh exposure status
@@ -702,7 +710,7 @@ The issue body SHALL show a concise summary and four impact parameters, followed
 - **THEN** the summary, four impact parameters and status card show whether it is proposed, accepted, implementing, live-testing, paused or ended, and why
 
 #### Scenario: Live test is visible
-- **WHEN** testing is active on two of three PCs
+- **WHEN** testing is active on two of three PCs in canonical measuring state and no higher-priority blocker applies
 - **THEN** the issue has `retro:status-live` and the card says `Тестируется на бою: да — 2 из 3 ПК`, with exceptions/paused participants and next review visible
 
 #### Scenario: Paused or not live is explicit
