@@ -1,12 +1,5 @@
 import { spawn } from 'node:child_process'
-import {
-  existsSync,
-  mkdtempSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -79,28 +72,25 @@ describe('Codex config path resolution', () => {
 })
 
 describe('Codex effort exclusive writer', () => {
-  it.skipIf(WINDOWS_ONLY)(
-    'creates, overwrites, backs up, and is idempotent',
-    () => {
-      const dir = tempDir()
-      const path = join(dir, 'codex', 'config.toml')
-      expect(ensureCodexMaxEffortInFile(path)).toBe('written')
-      expect(readFileSync(path, 'utf8')).toBe(
-        'model_reasoning_effort = "max"\nplan_mode_reasoning_effort = "max"\n',
-      )
-      expect(ensureCodexMaxEffortInFile(path)).toBe('unchanged')
-      expect(existsSync(`${path}.dsh-studio-backup`)).toBe(false)
+  it.skipIf(WINDOWS_ONLY)('creates, overwrites, backs up, and is idempotent', () => {
+    const dir = tempDir()
+    const path = join(dir, 'codex', 'config.toml')
+    expect(ensureCodexMaxEffortInFile(path)).toBe('written')
+    expect(readFileSync(path, 'utf8')).toBe(
+      'model_reasoning_effort = "max"\nplan_mode_reasoning_effort = "max"\n',
+    )
+    expect(ensureCodexMaxEffortInFile(path)).toBe('unchanged')
+    expect(existsSync(`${path}.dsh-studio-backup`)).toBe(false)
 
-      const original =
-        '# owner\nmodel_reasoning_effort = "low" # keep\nplan_mode_reasoning_effort = "high"\n\n[custom]\nvalue = 1\n'
-      writeFileSync(path, original)
-      expect(ensureCodexMaxEffortInFile(path)).toBe('written')
-      expect(readFileSync(path, 'utf8')).toBe(
-        '# owner\nmodel_reasoning_effort = "max" # keep\nplan_mode_reasoning_effort = "max"\n\n[custom]\nvalue = 1\n',
-      )
-      expect(readFileSync(`${path}.dsh-studio-backup`, 'utf8')).toBe(original)
-    },
-  )
+    const original =
+      '# owner\nmodel_reasoning_effort = "low" # keep\nplan_mode_reasoning_effort = "high"\n\n[custom]\nvalue = 1\n'
+    writeFileSync(path, original)
+    expect(ensureCodexMaxEffortInFile(path)).toBe('written')
+    expect(readFileSync(path, 'utf8')).toBe(
+      '# owner\nmodel_reasoning_effort = "max" # keep\nplan_mode_reasoning_effort = "max"\n\n[custom]\nvalue = 1\n',
+    )
+    expect(readFileSync(`${path}.dsh-studio-backup`, 'utf8')).toBe(original)
+  })
 
   it.skipIf(WINDOWS_ONLY)(
     're-merges after a concurrent edit between the Node check and the helper commit',
@@ -163,17 +153,11 @@ describe('Codex effort exclusive writer', () => {
         'Start-Sleep -Seconds 30',
         '$stream.Dispose()',
       ].join('\n')
-      const exe = existsSync(`${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`)
-        ? `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
-        : 'powershell.exe'
-      const holder = spawn(
-        exe,
-        ['-NoProfile', '-NonInteractive', '-Command', script],
-        {
-          stdio: 'ignore',
-          env: { ...process.env, HOLD_TARGET: path, HOLD_READY: ready },
-        },
-      )
+      const exe = 'powershell.exe'
+      const holder = spawn(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        stdio: 'ignore',
+        env: { ...process.env, HOLD_TARGET: path, HOLD_READY: ready },
+      })
       try {
         await waitFor(() => existsSync(ready))
         expect(() => ensureCodexMaxEffortInFile(path)).toThrow()

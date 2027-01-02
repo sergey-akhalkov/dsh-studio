@@ -1,6 +1,6 @@
 /** Cluster policy: force max Codex reasoning effort on this member's native Codex config. */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, realpathSync, } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 export const CODEX_EFFORT_KEYS = ['model_reasoning_effort', 'plan_mode_reasoning_effort'];
@@ -199,7 +199,8 @@ export function updateCodexEffortText(text) {
             continue;
         }
         cursor = parsed.end;
-        while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r')) {
+        while (cursor < text.length &&
+            (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r')) {
             cursor += 1;
         }
         if (text[cursor] !== '=') {
@@ -316,17 +317,26 @@ function powershellExecutable() {
     if (override !== undefined && override !== '')
         return override;
     if (process.platform === 'win32') {
-        const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? 'C:\\Windows';
-        const windowsPowerShell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-        if (existsSync(windowsPowerShell))
-            return windowsPowerShell;
+        const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+        if (systemRoot !== undefined && systemRoot !== '') {
+            const windowsPowerShell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+            if (existsSync(windowsPowerShell))
+                return windowsPowerShell;
+        }
         return 'powershell.exe';
     }
     return 'pwsh';
 }
 /** Commit a config update while holding an OS-exclusive file handle. */
 export function commitCodexConfigExclusive(path, expected, replacement) {
-    const result = spawnSync(powershellExecutable(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', EXCLUSIVE_WRITER_SCRIPT], {
+    const result = spawnSync(powershellExecutable(), [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        EXCLUSIVE_WRITER_SCRIPT,
+    ], {
         encoding: 'utf8',
         windowsHide: true,
         timeout: 15_000,
