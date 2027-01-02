@@ -420,6 +420,16 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
   })
 
+  it('accepts the retired issue-triage row when it disappears or stays absent', () => {
+    const ids = ['dsh-studio-issue-triage']
+    const issueTriageRow =
+      "- id: dsh-studio-issue-triage\n  name: '@dsh-studio/plugin-issue-triage'\n  disabled: true\n"
+    expect(checkOwnerRowsPreserved(ids, issueTriageRow, '', new Set(), RETIRED_OWNER_ROWS)).toEqual(
+      [],
+    )
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+  })
+
   it('still fails when a non-retired owner-patched row disappears', () => {
     expect(checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_OWNER_ROWS)).toEqual([
       'owner row "ui-theme" disappeared after installation',

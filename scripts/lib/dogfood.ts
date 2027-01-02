@@ -64,6 +64,8 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   // The Lazy MCP plugin was removed; overrides for its row are inert.
   'dsh-setup-mcp-lazy',
   'dsh-studio-mcp-lazy',
+  // The Issue Triage plugin was removed; overrides for its row are inert.
+  'dsh-studio-issue-triage',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */

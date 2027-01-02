@@ -91,3 +91,12 @@ reviews; no code changed after the lane reviews.
   `DSH_SKIP_UPDATE=1`) reran the full gate on the merged tree: 363 passed files / 1 skipped, 4597
   passed tests / 5 skipped, 1032 generated files match, `validate:repo` clean, and
   `node scripts/check-hindsight-acceptance.ts` reported a verified pass report.
+
+## Post-release dogfood follow-up
+
+`pnpm dogfood` after the `v11.1.1-rc.2` release found that the live owner patch still carries a
+`dsh-studio-issue-triage` disabled override, and the removed row is missing from both dumps. The
+retired owner-row set in `scripts/lib/dogfood.ts` now includes `dsh-studio-issue-triage`, covered by
+the `scripts/test/dogfood.test.ts` test "accepts the retired issue-triage row when it disappears or
+stays absent" (76 tests passed). The rerun of `pnpm dogfood` passed the full install.ps1
+round-trip against a copy of the desktop profile. The fix ships in the next RC `v11.1.1-rc.3`.
