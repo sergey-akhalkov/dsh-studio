@@ -100,7 +100,7 @@ Each hypothesis SHALL have one issue with a schema-versioned state block contain
 - **THEN** automation reports it as invalid and does not treat it as an active experiment
 
 #### Scenario: Proposed or terminal issue is due by text
-- **WHEN** an open `retro` issue is in state `proposed`, `accepted`, `rejected`, `adopted`, `ineffective` or `rolled_back` and contains a due date in free text
+- **WHEN** an open `retro` issue is in state `proposed`, `accepted`, `rejected`, `adopted`, `ineffective`, `mixed` or `rolled_back` and contains a due date in free text
 - **THEN** automation does not add it to due analysis
 
 #### Scenario: Inconclusive continuation
@@ -115,8 +115,125 @@ Each hypothesis SHALL have one issue with a schema-versioned state block contain
 - **WHEN** an issue is closed externally or its state block becomes invalid or missing while local exposure is active
 - **THEN** automation records a state conflict, stops new exposure and automatic decisions while preserving measurements; a safety guardrail stop and pre-approved reversible rollback may still execute until the responsible writer or owner resolves it
 
+### Requirement: Multi-PC hypothesis state
+A hypothesis enrolled on multiple PCs SHALL record in its issue state block the designated aggregator, approved protocol revision, expected opaque participant ids, evaluation round, reporting deadline and global outcome. Per-PC outcomes live in issue receipts. `mixed` and `inconclusive` outcomes MUST NOT be due for automatic review; continuation requires explicit owner action and transition to `measuring` with a new `review_after`.
+
+#### Scenario: Multi-PC fields are missing
+- **WHEN** a multi-PC hypothesis lacks the aggregator, expected participant ids, protocol revision, round or deadline
+- **THEN** multi-PC exposure and aggregation are blocked with a validation error
+
+#### Scenario: Mixed outcome is recorded
+- **WHEN** the responsible writer records `mixed`
+- **THEN** automation does not schedule due analysis or treat the hypothesis as adopted, and only the owner decides on scope, rollback or an explicit new round
+
+#### Scenario: Only the aggregator changes global outcome
+- **WHEN** a participating PC finishes its round while another aggregator is designated
+- **THEN** the PC appends its receipt only, and the designated aggregator alone updates the global state block
+
+### Requirement: Federated result receipts
+Each participating PC SHALL publish at most one compact, schema-versioned aggregate result receipt per hypothesis, protocol revision, participant id and round to the issue. Receipts MUST use a stable opaque participant id and protocol-defined aggregates, coverage, guardrails, local outcome and action. Raw sessions, quotes, secrets, absolute paths and unrelated project names MUST NOT be published.
+
+#### Scenario: Several PCs report local outcomes
+- **WHEN** three participating PCs complete the same round
+- **THEN** each appends its own aggregate receipt to the issue while raw measurements stay local
+
+#### Scenario: PC is enrolled before exposure
+- **WHEN** the owner prepares a multi-PC protocol for a new PC
+- **THEN** the PC shows a stable opaque participant id generated once, the owner lists it among expected participants before exposure, and a PC not listed cannot begin exposure
+
+#### Scenario: Receipt names an unregistered PC or old revision
+- **WHEN** a receipt names an unregistered participant id or a protocol revision other than the approved one
+- **THEN** the aggregator reports it and does not count it in the round
+
+#### Scenario: Receipt contains private content
+- **WHEN** a draft receipt contains a raw session, quote, secret or absolute path
+- **THEN** publication is blocked and the local receipt remains queued without a public write
+
+### Requirement: Single aggregator and receipt identity
+Only the designated responsible writer SHALL aggregate receipts and update the global issue body, state block and summary; other PCs MUST append only their own receipts. The aggregator MUST validate each receipt, count identical duplicates once and flag conflicting duplicates as an integrity gap.
+
+#### Scenario: PCs append while the aggregator updates
+- **WHEN** several PCs publish receipts concurrently and the responsible writer updates the state block
+- **THEN** each receipt remains append-only and only the writer changes the global state without lost or duplicated local results
+
+#### Scenario: Duplicate key has conflicting content
+- **WHEN** two receipts share the same hypothesis, revision, participant id and round but disagree on metrics or outcome
+- **THEN** the aggregator flags an integrity gap and blocks adoption until the conflict is resolved
+
+#### Scenario: Aggregator is reassigned
+- **WHEN** the owner reassigns the writer through the claim process while receipts are queued
+- **THEN** the new aggregator validates and processes the existing receipts without creating duplicate results
+
+### Requirement: Receipt submission identity
+An ambiguous receipt post SHALL keep a pending local record and read back by canonical key. The PC MUST NOT post again under any key until the previous outcome is proven non-posting or a verified idempotency contract makes a same-key retry safe.
+
+#### Scenario: Receipt response is lost or repeated
+- **WHEN** a receipt post times out and the same result is read back or appears twice
+- **THEN** the pending record stays blocked until read-back or proof resolves it, no new post is sent, and the aggregator counts any identical receipt once
+
+### Requirement: Preapproved multi-PC decision rule
+Before exposure, the approved protocol SHALL fix protocol revision, expected participant ids, unit of analysis, metric, sample and coverage, round window and cutoffs, reporting deadline, guardrail thresholds and decision rule for benefit, regression, heterogeneity and missing data. Sessions on one PC MUST NOT count as independent PCs. The rule MUST NOT be chosen after results, and receipts from different revisions MUST NOT be combined.
+
+#### Scenario: Protocol omits decision fields
+- **WHEN** a multi-PC protocol lacks expected participants, a decision rule, coverage or a reporting deadline
+- **THEN** exposure and multi-PC evaluation are blocked until the owner approves a complete protocol
+
+#### Scenario: Subgroup is proposed after results
+- **WHEN** results show benefit on only some PCs and the proposed subgroup was not defined before exposure
+- **THEN** the aggregator does not record conditional adoption and records `mixed` or `inconclusive` unless a revised protocol is approved
+
+#### Scenario: Protocol revision changes mid-trial
+- **WHEN** a protocol revision changes during measurement
+- **THEN** new receipts carry the new revision, receipts from older revisions are not combined with them, and Change planning-input review gates apply when the protocol lives in a Change
+
+### Requirement: Required receipts and coverage
+The aggregator SHALL record an adopted, ineffective, inconclusive or mixed outcome only after every required exposed participant has a valid receipt or the reporting deadline has passed. Safety rollback MAY start earlier; `rolled_back` requires verified rollback on every exposed PC. Missing participants MUST be coverage gaps, never benefit, zero effect or safety. Missing receipts MUST block adoption, and a late receipt MUST NOT silently change a recorded outcome.
+
+#### Scenario: Participant is offline at the deadline
+- **WHEN** a required exposed PC has not reported by the reporting deadline
+- **THEN** the aggregator records a coverage gap and blocks adoption instead of counting the PC as unaffected
+
+#### Scenario: Receipt arrives late
+- **WHEN** an offline PC publishes a valid receipt after a global outcome was recorded
+- **THEN** the receipt is appended and reported without silently changing that outcome
+
+#### Scenario: Late receipt reports guardrail harm
+- **WHEN** a late receipt reports a guardrail violation after an outcome was recorded
+- **THEN** the PC performs its approved local safety stop or rollback and the aggregator and owner review the violation without silently rewriting the recorded outcome
+
+#### Scenario: Owner reopens after a gap
+- **WHEN** the owner decides to continue after `inconclusive`
+- **THEN** a new review round and `review_after` are explicitly recorded before new receipts count
+
+### Requirement: Mixed outcomes and guardrail safety
+A guardrail violation on any PC SHALL stop local exposure, allow only pre-approved local rollback and block global adoption. The aggregator SHALL set a global safety hold until resolved. Heterogeneous results MUST NOT be decided by majority: the global outcome SHALL be `mixed` or a preapproved conditional adoption. Global rollback SHALL require verified rollback on every exposed PC.
+
+#### Scenario: Guardrail regresses on one PC
+- **WHEN** one PC reports a guardrail violation
+- **THEN** that PC stops and performs only the approved local rollback, the aggregator sets the global safety hold, and other PCs suspend new exposure and global adoption when they next read the issue
+
+#### Scenario: Majority improves but one PC is harmed
+- **WHEN** two PCs improve and one reports a guardrail violation
+- **THEN** the hypothesis is not `adopted`, the safety hold remains until resolved, and majority results never override the violation
+
+#### Scenario: Some PCs improve and another does not
+- **WHEN** valid receipts show benefit on some participants and no effect or regression on another, with no preapproved applicability group
+- **THEN** the outcome is `mixed`, not `adopted`, and per-PC dispositions remain visible
+
+#### Scenario: Preapproved applicability group succeeds
+- **WHEN** the protocol pre-defined an applicability group and the rule is met for that group with no unresolved guardrail violation
+- **THEN** adoption is recorded only for that scope and exposure stays disabled for PCs outside it
+
+#### Scenario: Primary metric regresses without guardrail violation
+- **WHEN** a PC's primary metric materially regresses within guardrails
+- **THEN** global adoption is blocked; that PC rolls back only under a pre-approved local rule, otherwise it stops new exposure and asks the owner
+
+#### Scenario: Rollback is not verified everywhere
+- **WHEN** global rollback is attempted but a PC cannot verify its rollback
+- **THEN** `rollback_failed` is recorded, the hypothesis remains non-terminal and it is not marked `rolled_back` or closed
+
 ### Requirement: Hindsight provenance
-Hindsight evidence SHALL be used only when its served writer or configured local store is on this PC, and each candidate case MUST resolve to this PC, workspace, ordinary local root session and evidence reference. Foreign-PC, unknown-origin, subagent, Codex and retrospective service sessions MUST be excluded. If local ownership or source provenance cannot be established, discovery SHALL be skipped and reported as a coverage gap.
+Hindsight evidence SHALL be used only when its served writer or configured local store is on this PC, and each candidate case MUST resolve to this PC, workspace, ordinary local root session and evidence reference. Foreign-PC, unknown-origin, subagent, Codex and retrospective service sessions MUST be excluded. Unverifiable provenance skips discovery and reports a coverage gap. Shared experiment receipts MUST NOT enter Hindsight candidate evidence.
 
 #### Scenario: Active Hindsight writer is another PC
 - **WHEN** the local gateway serves Hindsight from a remote PC writer
@@ -125,6 +242,10 @@ Hindsight evidence SHALL be used only when its served writer or configured local
 #### Scenario: Unknown or excluded source
 - **WHEN** a candidate document references an unknown origin, a foreign PC, a DSH subagent, Codex or a retrospective service session
 - **THEN** that case is excluded from pattern validation
+
+#### Scenario: Shared experiment receipt is not local session evidence
+- **WHEN** Hindsight ingest encounters a result receipt published for a shared hypothesis by another PC
+- **THEN** it is excluded from local Hindsight candidate evidence
 
 ### Requirement: Theme and confidence labels
 Every hypothesis issue SHALL carry `retro`, at least one theme label from the controlled set `performance`, `quality`, `economics`, `reliability`, `sdlc`, `tooling`, `architecture`, `developer-experience`, and exactly one `retro:confidence-*` label. Multiple theme labels MUST be allowed; missing, unknown or legacy `retro:repeat` and `retro:hot` labels MUST block publication. Status, dates, priority and outcomes MUST be state fields, not labels.
@@ -345,7 +466,7 @@ Each PC SHALL generate its own `docs/retro-dashboard.html` from a local aggregat
 - **THEN** the data carries a schema version, is validated and atomically written, and can be extracted without executing JavaScript
 
 ### Requirement: Source-of-truth boundaries and no extra ledger
-The capability SHALL keep one canonical home per fact: the local run `tasks.md` and plugin state for run phases, gaps and recovery, the issue for public hypothesis status and owner decisions, the Change for approved protocol and implementation or rollback, local plugin state for assignment, exposure, cursors and measurements, the dashboard for a derived view, and Hindsight for memory. Separate Pattern, RCA, Hypothesis, Experiment, Snapshot or Outcome ledger files MUST NOT exist.
+The capability SHALL keep one canonical home per fact: run `tasks.md` and local plugin state for phases, gaps, recovery, assignment, exposure, cursors and measurements; the issue for public status, per-PC receipts, global outcome and owner decisions; the Change for protocol and implementation or rollback; the dashboard as a derived view; and Hindsight for memory. Separate Pattern, RCA, Hypothesis, Experiment, Snapshot or Outcome ledger files MUST NOT exist.
 
 #### Scenario: Status is updated
 - **WHEN** a hypothesis moves from `proposed` to `accepted` or `measuring`
