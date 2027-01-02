@@ -87,3 +87,7 @@ reviews; no code changed after the lane reviews.
 - Targeted Vitest (`scripts/test/design-mockups.test.ts`,
   `scripts/test/validate-composition-defaults.test.ts`, `scripts/test/generate.test.ts`,
   `packages/plugin-session-retro/test/skill-content.test.ts`) — 4 files, 93 tests passed.
+- Release preparation at `a382701b3` (`pnpm release:prepare --version 11.1.1-rc.2` with
+  `DSH_SKIP_UPDATE=1`) reran the full gate on the merged tree: 363 passed files / 1 skipped, 4597
+  passed tests / 5 skipped, 1032 generated files match, `validate:repo` clean, and
+  `node scripts/check-hindsight-acceptance.ts` reported a verified pass report.

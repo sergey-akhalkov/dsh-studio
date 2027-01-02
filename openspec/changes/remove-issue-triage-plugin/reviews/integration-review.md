@@ -24,6 +24,15 @@ Both were repaired in `a6cf561d`: the conformance file now maps all 12 scenarios
 
 Verdict: PASS, no findings. Both round 1 findings are closed.
 
+## Round 3 — reviewer `integration-reviewer-3`, commit `a382701b38530ec5202593f0bc21d39e6e09e28d`
+
+Verdict: PASS, no findings. This review covers the final release tree after merging `origin/main`
+(`94e0fa1de` MP4-only motion evidence guidance, `f2d2ba7cb` release `v11.1.1-rc.1`) in `5c146e5cc`
+and preparing `v11.1.1-rc.2` in `a382701b3`: the plugin and all live references remain removed,
+the conflict resolution kept deletion and dropped the plugin from the merged setup manifest, the
+delta/conformance mapping still covers all 8 removed requirements and 12 scenarios, and the
+Hindsight gate reports a verified pass report.
+
 ## Coverage
 
 - All 8 removed requirements and all 12 removed scenarios have `met (retired)` evidence in
