@@ -23,7 +23,8 @@ unset. A TOML-aware top-level scanner honors bare and quoted keys, comments, bas
 strings and their multi-line forms, and multi-line arrays or inline tables. It replaces only
 the value token of an existing target key (or inserts missing keys before the first table, or
 appends them when there is no table). Other bytes, comments, tables, line endings, and a
-missing trailing newline are preserved. Writes use a sibling temporary file and atomic rename.
+missing trailing newline are preserved. Writes use the exclusive compare-and-write protocol
+below rather than an atomic rename.
 
 ## Higher-precedence native layers
 
@@ -37,20 +38,26 @@ override remains a transient user choice outside persistent configuration.
 
 ## Concurrent edits
 
-Each config file has a `<path>.dsh-studio.lock` exclusive lock so policy checks from
-different DSH processes or profiles cannot overlap; a stale lock older than the lease is
-removed and retried. When both target keys already exist, the writer replaces only their
-value-token byte spans in place (padding `"max"` with trailing spaces to the original span
-length when shorter), after verifying the span bytes still match the snapshot. Unrelated
-bytes are never rewritten, so an edit to another setting made even after the last check is
-preserved. If a span moved or changed, the snapshot is discarded and re-read.
+Every write goes through a small PowerShell/.NET helper (embedded in the Host module, run
+non-interactively) that opens the destination with `FileShare.None`, reads it, compares it
+with the exact snapshot the Node writer read, and only then truncates and writes the new
+text while the exclusive handle is still held. An external editor cannot open the file for
+writing during that check-and-write section: its save fails with a sharing violation instead
+of being overwritten by stale bytes. If the snapshot does not match, the helper closes the
+handle and returns conflict without writing; Node re-reads, recomputes, and retries up to
+three times, then skips with a log. Checks are synchronous and serialized in the Host event
+loop.
 
-When keys must be inserted, or an existing value token is shorter than `"max"`, the writer
-uses a sibling temporary file: it re-reads and compares the destination immediately before
-the atomic replace, discards the temporary file and retries up to three times when the
-destination changed, and skips with a log when it keeps changing. The deterministic tests
-inject an unrelated edit after the last check on the in-place path and a destination change
-before replacement on the rewrite path, plus exhaustion leaving the concurrent edit intact.
+Before truncation the helper copies the previous bytes to
+`<path>.dsh-studio-backup`. A write failure attempts to restore the previous bytes in the
+same handle and reports an error; the backup remains for manual recovery if the process is
+terminated mid-write. The policy never claims atomic rename: while the helper runs, readers
+are blocked by the exclusive handle, and a process crash may leave the backup plus a
+partially written file for the next activation/manual recovery. Deterministic tests cover a
+conflict injected after the Node check and before the helper commit, an unrelated edit made
+under the held exclusive lock failing while the original bytes stay intact, three-attempt
+exhaustion with the concurrent edit preserved, and a failed commit being logged without
+stopping the Host.
 
 ## Automatic re-application
 

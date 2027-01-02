@@ -25,3 +25,14 @@ Reviewer `spec-reviewer-codex-4` reviewed commit
 gap: a compare and a subsequent rename are separate operations, so an external editor can
 save between them; the plan must define an implementable commit protocol (or safe refusal)
 and test an edit after the final comparison plus exhaustion with three attempts.
+
+## Round 3
+
+Reviewer `spec-reviewer-codex-5` reviewed commit
+`a3824401f46df9d88ece6aef9696582806fbca71` and returned FINDINGS: the whole-file rewrite
+still had a compare-then-replace window, targeted span writes could be shifted by a
+length-changing edit before them, and the atomicity promise contradicted in-place writes.
+The revised plan now uses an OS-exclusive `FileShare.None` helper for the entire
+read-compare-truncate-write section, documents the previous-bytes backup and possible crash
+state instead of claiming atomic rename, and tests the injected conflict, refused concurrent
+save, exhaustion, and write failure.

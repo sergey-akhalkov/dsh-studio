@@ -12,13 +12,15 @@ so later local edits are corrected. The policy MUST also update every existing
 `$CODEX_HOME/*.config.toml` profile file and every existing `.codex/config.toml` under a
 configured Remote agents workspace root, never creating new project/profile files. Detection
 MUST honor TOML syntax, including quoted keys, comments, multi-line strings, arrays, and
-inline tables; unrelated bytes, tables, comments, and line endings MUST be preserved. Policy
-checks MUST be serialized by a per-file lock. Updating existing target keys MUST write only
-the target value byte spans so a concurrent unrelated edit is preserved even after the last
-check; whole-file insertion/rewrite MUST re-read and compare immediately before atomic
-replace, retrying or skipping on change. A write failure MUST be logged without stopping the
-cluster service. No installer run, owner proof, new row, or manual per-machine action is
-required after the member receives the updated setup code.
+inline tables; unrelated bytes, tables, comments, and line endings MUST be preserved. Every
+write MUST hold an OS-exclusive file handle, re-read and compare the exact Node snapshot
+inside that handle, and write only on match; a mismatch MUST retry up to three times or skip
+with a log, and an external writer during the held section MUST fail with a sharing violation
+rather than be overwritten. The previous bytes MUST be copied to
+`<path>.dsh-studio-backup` before truncation; a write failure MUST attempt restoration and be
+logged without stopping the cluster service; a process termination mid-write may leave that
+backup and a partially written file. No installer run, owner proof, new row, or manual
+per-machine action is required after the member receives the updated setup code.
 
 #### Scenario: Explicit lower values are overwritten
 
@@ -57,12 +59,11 @@ required after the member receives the updated setup code.
 
 #### Scenario: Concurrent local edit
 
-- **WHEN** an unrelated setting is saved after the last check but before an existing-target-key
-  update writes
-- **THEN** the targeted write preserves that edit
-- **WHEN** the destination changes during a whole-file insertion/rewrite before replacement
-- **THEN** the policy re-reads and retries up to three times, or skips with a log after
-  exhaustion while leaving the concurrent edit intact
+- **WHEN** the file changes after the Node check and before the exclusive helper opens it
+- **THEN** the helper returns conflict without writing and the policy retries with the latest
+  content up to three times, or skips with a log after exhaustion while preserving the edit
+- **WHEN** another process tries to save while the helper holds the exclusive handle
+- **THEN** that save fails with a sharing violation and the original bytes stay intact
 
 #### Scenario: Write failure does not stop the cluster
 

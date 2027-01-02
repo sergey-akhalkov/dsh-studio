@@ -16,8 +16,9 @@ Host already runs on every node and can own this local policy.
   edit is corrected automatically. No installer run, profile patch, new plugin row, owner
   approval, or manual per-machine action is required after updating the setup bundle.
 - Resolve the config through `CODEX_HOME` or `$HOME/.codex`, preserve unrelated TOML bytes,
-  comments, tables, and line endings, and write atomically. Log and continue on config write
-  errors so the cluster service still starts.
+  comments, tables, and line endings, and commit changes through an OS-exclusive handle with a
+  previous-bytes backup. Log and continue on config write errors so the cluster service still
+  starts.
 
 ## Capabilities
 
