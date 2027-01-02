@@ -4,10 +4,10 @@
 - **Plan author**: `lead`
 - **Base**: `7c770ee7a1413958fd7bb0f972e2b54ecaa451aa` (`origin/main`, `release: v11.1.0`)
 - **Reviewer**: Codex (`subagent_codex`); configured route used for every round, preferred and actual reviewer Codex, no fallback used.
-- **Session**: `retro-plan-federation-review-4` (round 9, final PASS); earlier sessions `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`, `retro-plan-review-5`, `retro-plan-federation-review`, `retro-plan-federation-rereview`, `retro-plan-federation-review-3`.
-- **Reviewed commit**: b6e959f2893e8af53e422f6684f4cfcec6b5c586
+- **Session**: `retro-plan-codex-label-review` (round 12, final PASS); earlier sessions `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`, `retro-plan-review-5`, `retro-plan-federation-review`, `retro-plan-federation-rereview`, `retro-plan-federation-review-3`, `retro-plan-federation-review-4`, `retro-plan-lanes-review`, `retro-plan-lanes-rereview`.
+- **Reviewed commit**: 4751195950af8a72a1f0ebfafac783b1e7657d6b
 - **Verdict**: PASS
-- **Current status**: PASS applies to the revised federated plan at `b6e959f28`. Earlier rounds, including the round 5 PASS at `38ca87d5c`, are historical for their recorded commits only because the plan inputs changed. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
+- **Current status**: PASS applies to the current plan at `475119595`. Earlier rounds, including the federation PASS at `b6e959f28`, are historical for their recorded commits only because the plan inputs changed. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
 
 ## Scope and method
 
@@ -112,3 +112,40 @@ Verdict: **PASS**. The reviewer confirmed:
 - All five plan files, the prior diff, internal references and existing paths were checked. `openspec validate redesign-session-retrospective --strict --json` returned valid with no issues; `git diff --check` passed and the tree was clean at the reviewed commit.
 
 This is a plan-only PASS for the revised federated contract. Implementation, future tests, real tracker operations and concrete per-protocol thresholds were not exercised. The plan requires tracker access control as the receipt trust boundary and keeps unverified tracker capabilities optional or blocked; no live GitHub/OneDev publication, profile change or implementation was performed.
+
+## Improvement lanes, refactoring consolidation and Codex revision — rounds 10–12
+
+After round 9 the owner added three scope extensions: integrate the refactoring method as a gated lane in every RetroRun and remove the separate refactoring plugin; add economics and quality lanes with transparent formulas and expected-impact estimates across savings, speed and quality plus implementation cost in the issue header; and require Codex participation in hypothesis formation, mandatory joint RCA and selection, with hypothesis formation treated like `openspec-explore` but publishing reviewed issues directly with `openspec-explore-review`.
+
+### Round 10 — reviewer `retro-plan-lanes-review`, commit `78ef3926f9c8c557f4beb3ea82e31adcdaf0d98d`
+
+Verdict: **FINDINGS**. Three must-fix items and one optional item. The review covered the integrated refactoring/economics/quality plan before the uncommitted follow-up repairs and before the owner's implementation-cost and Codex additions.
+
+Must-fix findings and repairs in `affb5dd68`:
+
+1. **Refactoring candidate issue could close prematurely when its Change existed.** The scenario said the public record closes with the Change, which contradicts the shared lifecycle that keeps the issue open until the final result and excludes non-measuring issues from due review. Repaired by closing only the local audit phase, moving the issue to accepted/implementing and keeping it open through gate 2, implementation and verification; rejection records `rejected`. Scenarios and tasks 7.3/7.4 cover the issue remaining open while gate 2 is pending.
+2. **Per-repository WIP was local while runs are independent across PCs.** Two PCs could both see idle WIP, select different candidates and both start audits. Repaired by a repository-scoped WIP claim ref acquired atomically in the canonical target repository, holder-only audit/advance rights, compare-and-swap updates, stale-holder rejection, owner transfer after the prior holder stops and pending intents resolve, and blocking by an active candidate/Change without a claim. Shared WIP requirement/scenarios and tasks 7.2/7.5 cover two PCs racing and recovery.
+3. **Bundle-selection migration mixed standalone and full-setup profiles.** A full setup already supplies the retro row; adding an individual retro bundle selection violates the composition rule. Repaired by separating standalone replacement selection from full-setup meta-bundle migration (receiving the retro row without an individual selection and removing duplicate standalone refactoring selection), idempotent rerun, explicit-disabled preservation and fixture tests in design §14, task 7.7 and the new `Plugin migration and disabled override` requirement in the refactoring delta.
+
+Optional item:
+
+- **Concrete economics/quality anchors were not illustrative enough.** Addressed in `affb5dd68` with default F/S/E/M/R anchors and lane-specific economics/quality I anchors, missing-anchor rejection, scenarios and tasks 7.8/7.9.
+
+### Round 11 — reviewer `retro-plan-lanes-rereview`, commit `affb5dd68eddccff8d7c583266d6927af16d8665`
+
+Verdict: **FINDINGS** with **no must-fix**; two optional items. The reviewer confirmed the lifecycle, shared WIP admission and migration routes were corrected, and anchors, four-parameter header and portfolio order were consistent. Optional findings:
+
+1. Migration routes were in design/tasks but absent from delta scenarios. Repaired in `475119595` by adding the `Plugin migration and disabled override` requirement with standalone, full-setup, rerun and explicit-disabled scenarios.
+2. The removed requirement reason for `Writes stay within the retrospective` still said the capability must not implement changes, contradicting approved refactoring execution after gates. Repaired in `475119595` by limiting that prohibition to unapproved changes/publisher behavior while preserving the rule that approved refactoring tasks execute only after both owner gates and Change gates.
+
+### Round 12 — reviewer `retro-plan-codex-label-review`, commit `4751195950af8a72a1f0ebfafac783b1e7657d6b`
+
+Verdict: **PASS**. The reviewer confirmed:
+
+- Hypothesis formation is described as Explore-equivalent: independent lead and Codex drafts, joint RCA, evidence/feasibility, alternatives and no implementation during exploration; the output is one or more issues in the repositories that own the changes, not a chat-only report or literal rerun of the upstream Explore skill.
+- The required `openspec-explore-review` marker is compatible with `plugin-openspec-issues`: it is a bot-owned review/status label and does not start a phase without an OpenSpec intent label. The plan forbids adding `openspec-explore` or other intent labels, includes label provisioning/blocking and repair behavior, and records that a later owner intent hands phase-label management to the existing workflow while the retro state block remains retro authority.
+- Mandatory Codex participation covers all hypothesis sources and refactoring path replacement: independent formation/RCA before publication, selection review of the unified register, resolution of material challenges, re-review after revision changes, persisted structured receipts bound to evidence/prompt/candidate/response hashes, verified successful `subagent_codex` invocation, and blocking without fallback/self-approval when Codex is missing, unavailable, malformed or unverifiable. Missing runtime invocation evidence is an explicit prerequisite gap.
+- Codex receives sanitized minimum evidence with redaction; full local response stays local and only a sanitized public summary is published. Codex is excluded from measured metrics, coverage, dashboard aggregates and Hindsight cases, and is not required for due evaluation, keep/rollback/safety, receipt operations, owner gates or approved refactoring execution.
+- Prior guarantees in the current plan remain intact across federation receipts/fencing/settlement, lifecycle, WIP/migration, ROI and lane rules, owner gates, safety net, ratchet, impact/cost header and portfolio priority. `openspec validate redesign-session-retrospective --strict --json` and `git diff --check` passed; the working tree was clean at the reviewed commit. Biome excludes `openspec/**` and did not check these Markdown files.
+
+This PASS covers the plan contract at `475119595` only. Future implementation, tests, real tracker/Codex integration facts and runtime metrics were not exercised; the plan requires explicit blocking gaps where those capabilities are unavailable.
