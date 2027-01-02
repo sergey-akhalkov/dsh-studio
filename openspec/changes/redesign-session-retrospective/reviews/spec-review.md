@@ -3,8 +3,10 @@
 - **Change**: `redesign-session-retrospective`
 - **Plan author**: `lead`
 - **Base**: `7c770ee7a1413958fd7bb0f972e2b54ecaa451aa` (`origin/main`, `release: v11.1.0`)
-- **Reviewer route**: configured Codex route used for every round; preferred and actual reviewer Codex (`subagent_codex`, fresh read-only sessions), no fallback used.
-- **Final verdict**: **PASS** — round 5, reviewer `retro-plan-review-5`, reviewed commit `38ca87d5c626348fed29e58c8bc77a603c8ce41a`.
+- **Reviewer**: Codex (`subagent_codex`); configured route used for every round, preferred and actual reviewer Codex, no fallback used.
+- **Session**: `retro-plan-review-5` (round 5, final PASS); earlier sessions `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`.
+- **Reviewed commit**: 38ca87d5c626348fed29e58c8bc77a603c8ce41a
+- **Verdict**: PASS
 - **Current status**: PASS applies to the plan at `38ca87d5c`. Earlier rounds are historical for their recorded commits only. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
 
 ## Scope and method
