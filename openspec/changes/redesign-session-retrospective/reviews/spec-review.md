@@ -4,10 +4,10 @@
 - **Plan author**: `lead`
 - **Base**: `7c770ee7a1413958fd7bb0f972e2b54ecaa451aa` (`origin/main`, `release: v11.1.0`)
 - **Reviewer**: Codex (`subagent_codex`); configured route used for every round, preferred and actual reviewer Codex, no fallback used.
-- **Session**: `retro-plan-codex-label-review` (round 12, final PASS); earlier sessions `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`, `retro-plan-review-5`, `retro-plan-federation-review`, `retro-plan-federation-rereview`, `retro-plan-federation-review-3`, `retro-plan-federation-review-4`, `retro-plan-lanes-review`, `retro-plan-lanes-rereview`.
-- **Reviewed commit**: 4751195950af8a72a1f0ebfafac783b1e7657d6b
+- **Session**: `retro-plan-heli-final` (round 17, final PASS); earlier sessions include `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`, `retro-plan-review-5`, `retro-plan-federation-review`, `retro-plan-federation-rereview`, `retro-plan-federation-review-3`, `retro-plan-federation-review-4`, `retro-plan-lanes-review`, `retro-plan-lanes-rereview`, `retro-plan-codex-label-review`, `retro-plan-status-closure-review`, `retro-plan-heli-review`, `retro-plan-heli-rereview`, `retro-plan-heli-review-2`.
+- **Reviewed commit**: 62ccc6c41cda3ac76e174609ab0843ceafd233af
 - **Verdict**: PASS
-- **Current status**: PASS applies to the current plan at `475119595`. Earlier rounds, including the federation PASS at `b6e959f28`, are historical for their recorded commits only because the plan inputs changed. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
+- **Current status**: PASS applies to the current plan at `62ccc6c41`. Earlier rounds, including the PASS at `475119595`, are historical for their recorded commits only because the plan inputs changed. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
 
 ## Scope and method
 
@@ -149,3 +149,54 @@ Verdict: **PASS**. The reviewer confirmed:
 - Prior guarantees in the current plan remain intact across federation receipts/fencing/settlement, lifecycle, WIP/migration, ROI and lane rules, owner gates, safety net, ratchet, impact/cost header and portfolio priority. `openspec validate redesign-session-retrospective --strict --json` and `git diff --check` passed; the working tree was clean at the reviewed commit. Biome excludes `openspec/**` and did not check these Markdown files.
 
 This PASS covers the plan contract at `475119595` only. Future implementation, tests, real tracker/Codex integration facts and runtime metrics were not exercised; the plan requires explicit blocking gaps where those capabilities are unavailable.
+
+## Status transparency, release protection and helicopter view — rounds 13–17
+
+After round 12 the owner added requirements for user-visible hypothesis status, live-test visibility, reasons for outcomes, protection from accidental CI/release closure, and a whole-SDLC helicopter view used for both generation and validation of hypotheses. The following rounds covered these additions.
+
+### Round 13 — reviewer `retro-plan-status-closure-review`, commit `447b82d6ffb18febcdf20dea30cc85b4186c23ab`
+
+Verdict: **FINDINGS**. Five must-fix items and one optional item.
+
+1. **Outcome implied exposure had stopped.** `ineffective`, `inconclusive` and `mixed` were shown with `Тестируется на бою: нет` even while exposure could continue or dispositions were unverified. Repaired in `4511b0a9b` by computing the live line independently from recorded outcome, adding bounded `exposure` status receipts and showing active/paused/unknown exposure and unfinished dispositions; adopted is shown as ended/retained use.
+2. **Single status-label rules contradicted each other.** Fixed precedence: active safety hold/state conflict/explicit pause/unverified or failed rollback -> paused first; otherwise terminal/recorded outcome label; otherwise measuring -> live iff at least one fresh confirmed active exposure, else measuring. Partial known/unknown counts, gate waits, late holds and `rollback_failed` are explicit; scenarios/tasks updated.
+3. **Multi-PC live status source was undefined.** Added `exposure` receipts (`active`/`paused`/`stopped`/`not_exposed`) with participant/protocol/revision identity, sequence, timestamps, confirmed start, `valid_until` freshness and reason; refresh each daily run, stale/missing becomes unknown, never live; exposure receipts do not count as round results. Added scenarios/tasks 4.5a.
+4. **Release guard could not prevent tracker-native merge auto-close.** Repaired by limiting the guarantee explicitly: controlled templates use `Refs #N`/plain links and never closing directives; stable release closeout skips protected `retro` issues; native GitHub auto-close from a hand-authored closing keyword/Development link is external behavior and becomes a state conflict, with negative scenarios.
+5. **Retro exception was not in the change-authoring contract.** Added MODIFIED `The change names the issues it fixes` in issue-tracking, updated openspec/config rules task, and planned ordinary/retro closeout paths; later round 15 added the missing openspec-issue-workflow delta.
+6. **Optional closeout regression checks.** Added scenarios/tasks for retro label after closeout comment, mixed ordinary+retro batch, protected skip preserving successful release status, and pinned release-note exclusions during recovery.
+
+### Round 14 — reviewer `retro-plan-heli-review`, commit `4511b0a9bd70322944811dcc731a4992acb328c9`
+
+Verdict: **FINDINGS**. Three must-fix and two optional items. This review also evaluated the new helicopter-view requirement.
+
+1. **Status scenarios still contradicted precedence.** Repaired in `280f9289f`: unknown exposure cannot display `нет`; recorded-outcome scenario only applies when no blocker is present; unverified rollback outranks recorded outcome with paused label and separately visible outcome; tests cover combinations.
+2. **Live projection omitted old-revision exposure obligations.** Repaired in `280f9289f`: live uses all unresolved exposure obligations, including PCs excluded from the current expected cohort; header separates current-cohort and legacy counts; late old-revision exposure updates exposure/rollback projection but not new effect calculation; scenarios added.
+3. **openspec-issue-workflow still said release closeout was the only automatic closure path and required closing fixed issues.** Repaired in `280f9289f`: added MODIFIED `Release closeout and issue state stay independent` with ordinary/retro distinction, phase completion never closes a retro issue, release closeout leaves retro open, and task 5.6 updated.
+4. **Optional refactoring helicopter gate.** Added scenario `Refactoring reaches verification without measuring` and task 7.4 rule: oracles/ratchet pass with regressed approved helicopter guardrail or missing mandatory coverage cannot yield `adopted`.
+5. **Optional helicopter signal provenance.** Added signal-to-source/time/event mapping, gap when absent, and mandatory adoption coverage versus optional overview signals in design §18 and task 2.3a.
+
+### Round 15 — reviewer `retro-plan-heli-rereview`, commit `280f9289f6df25f41001083b1c7036b81f5a711f`
+
+Verdict: **FINDINGS**. Two must-fix items.
+
+1. **Status scenarios still had unconditional precedence conflicts.** Repaired in `389a6e771`: added absence-of-blocker conditions to partial/unknown/live/gate scenarios and a scenario `Blockers outrank live and recorded outcome`; tests cover legacy active + hold, unknown + hold and gate wait + conflict.
+2. **Optional helicopter gaps vetoed adoption unconditionally.** Repaired in `389a6e771`: adoption veto is limited to missing mandatory protocol coverage; optional overview gaps remain visible without vetoing an unrelated hypothesis; paired scenarios/design/task/risks updated.
+
+### Round 16 — reviewer `retro-plan-heli-review-2`, commit `389a6e771`
+
+Verdict: **FINDINGS**. Two must-fix items.
+
+1. **Legacy-active still overrode recorded outcome.** Repaired in `62ccc6c41`: `Live projection spans old-revision obligations` now requires canonical `measuring` and no higher-priority blocker; separate scenario keeps recorded outcome label while showing still-active exposure; task 1.3 splits outcome-without-blocker from outcome-with-hold.
+2. **Gate-wait exclusions were still unconditional.** Repaired in `62ccc6c41` in session-retro/refactoring scenarios, design §17 and task 1.3: gate wait keeps accepted/implementing and shows no live test only without a higher-priority blocker; coexisting conflict/hold/pause/unverified rollback yields paused/`приостановлено`.
+
+### Round 17 — reviewer `retro-plan-heli-final`, commit `62ccc6c41cda3ac76e174609ab0843ceafd233af`
+
+Verdict: **PASS**.
+
+- Both round-16 must-fix findings are closed consistently across session-retro/refactoring, design §17 and task 1.3: live requires canonical measuring without blockers; recorded outcome keeps its label while exposure is shown separately; gate wait stays accepted/implementing only without higher-priority blockers, otherwise paused/`приостановлено`.
+- Prior federation, fencing, settlement, rollback, owner gates and review-admission guarantees remain intact.
+- Helicopter remains an auxiliary view: mandatory coverage gap blocks adoption; optional gaps do not block an unrelated hypothesis.
+- Issue-workflow and closeout are consistent: `Refs`, `retro` protection from automatic closure, and closure by responsible writer/owner after the final decision and required confirmations.
+- All five delta specs are structurally consistent with main specs; `openspec validate redesign-session-retrospective --strict --json` passed 1/0 with no issues and `git diff --check` passed.
+
+This PASS is for the plan at `62ccc6c41` only. Implementation, live integrations and runtime validation were not performed; tasks remain unchecked.
