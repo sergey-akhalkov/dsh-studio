@@ -225,7 +225,7 @@ The aggregator SHALL record an adopted, ineffective, inconclusive or mixed outco
 - **THEN** a new review round and `review_after` are explicitly recorded before new receipts count
 
 ### Requirement: Event reconciliation outside due review
-The daily run SHALL reconcile participant events for every bound shared hypothesis with open exposure, safety, rollback or pending receipt obligations, including `inconclusive`, `mixed`, final-state and closed issues. Reconciliation MUST NOT recompute or silently change a recorded evidence outcome. If comments are unavailable, events stay queued locally; local safety actions MUST execute.
+The daily run SHALL reconcile participant events for every bound shared hypothesis with a receipt, recorded outcome, safety hold or rollback obligation, including `inconclusive`, `mixed`, final-state and closed issues. Reconciliation MUST NOT recompute or silently change a recorded evidence outcome. Closed or locked comments leave events queued locally while local safety executes.
 
 #### Scenario: Late receipt after a recorded outcome
 - **WHEN** a valid result receipt arrives after `inconclusive`, `mixed`, `adopted`, `ineffective` or `rolled_back` was recorded
@@ -242,6 +242,29 @@ The daily run SHALL reconcile participant events for every bound shared hypothes
 #### Scenario: Non-due hypothesis has a pending event
 - **WHEN** the daily run finds a queued receipt for a hypothesis not due for effectiveness review
 - **THEN** reconciliation processes the receipt or safety obligation without adding that hypothesis to due analysis
+
+### Requirement: Event intake and settlement
+The aggregator SHALL keep intake active until every exposed participant has a settled receipt covering all received events for the terminal generation or the owner records an unreachable intake gap. A PC MUST NOT settle while an earlier local event is pending or unresolved. A later delivered event MUST reopen intake and MAY set a hold or rollback obligation without changing the recorded evidence outcome.
+
+#### Scenario: Last rollback arrives before delayed safety
+- **WHEN** a rollback confirmation arrives before a still-pending safety event from the same PC
+- **THEN** the PC has not settled because its local safety event is unresolved, the aggregator keeps intake open after `rolled_back`, and a later run processes the safety event without recomputing the recorded evidence outcome
+
+#### Scenario: Next run after a terminal state or closure
+- **WHEN** intake remains active for a hypothesis in `rolled_back`, `adopted`, `mixed` or a closed issue
+- **THEN** the next daily run reconciles its events without adding it to due effectiveness review
+
+#### Scenario: All participants settle
+- **WHEN** every exposed participant has a settled receipt whose `through_seq` covers its highest received event and confirms the current terminal generation
+- **THEN** the intake obligation ends until a later event reopens it
+
+#### Scenario: Settlement conflicts with a pending event
+- **WHEN** a settled receipt claims a sequence lower than an unresolved or pending local event
+- **THEN** settlement is invalid, the intake remains open and the unresolved event must be published or otherwise resolved
+
+#### Scenario: Owner records unreachable participant
+- **WHEN** the owner records an explicit intake gap for an unreachable exposed participant after review
+- **THEN** the gap remains visible, enables closure only together with a valid exposure disposition, never verifies rollback, and a later delivered event still reopens intake
 
 ### Requirement: Protocol revisions preserve exposure obligations
 A protocol revision SHALL change effect calculation only. Exposures, safety holds and rollback obligations from earlier revisions MUST remain tracked until verified rollback or recorded verified non-exposure. Removing a PC from a new expected set MUST NOT discharge an old obligation. Late safety from an earlier revision MUST remain actionable against the current revision.
@@ -270,7 +293,7 @@ An unresolved safety hold or pending rollback MUST dominate evidence outcomes. W
 - **THEN** the global outcome remains non-terminal under the safety hold rather than being finalized as `inconclusive`, `mixed` or `adopted`
 
 ### Requirement: Owner authority limits
-The owner MAY order or retry rollback, revise scope or protocol, reopen measurement and reassign a fenced writer. The owner MUST NOT declare unverified rollback complete, record `rolled_back` or closure while exposure lacks verified rollback, or override a guardrail or missing-evidence veto. An unresolved failed rollback remains non-terminal after owner review.
+The owner MAY order or retry rollback, revise scope or protocol, reopen measurement, record an unreachable intake gap and reassign a fenced writer. The owner MUST NOT declare unverified rollback complete, adopt against a guardrail or missing-evidence veto, or choose a rule after results. An unresolved failed rollback remains non-terminal after owner review.
 
 #### Scenario: Owner reviews a failed rollback
 - **WHEN** the owner reviews an unresolved `rollback_failed` disposition
@@ -279,6 +302,25 @@ The owner MAY order or retry rollback, revise scope or protocol, reopen measurem
 #### Scenario: Owner attempts adoption against a veto
 - **WHEN** a guardrail violation is unresolved or required receipts are missing
 - **THEN** the owner cannot record `adopted` or waive the veto and must roll back, resolve the safety hold or reopen an approved round
+
+### Requirement: Exposure disposition and trial closure
+The trial SHALL close only after every exposed PC has a verified disposition for the final decision: retained use for `adopted` or an approved scope, or verified rollback or recorded non-exposure for withdrawal. Successful `adopted` requires no rollback. Any unresolved safety hold or pending rollback MUST block adoption and closure. An intake gap MUST NOT substitute for a verified exposure disposition.
+
+#### Scenario: Successful adoption closes without rollback
+- **WHEN** the pre-approved rule succeeds for the scope, no safety hold or pending rollback exists, and every exposed PC has a verified retained disposition and settled intake or recorded intake gap
+- **THEN** the trial may close as `adopted` without any rollback
+
+#### Scenario: Adoption with an open safety or rollback obligation
+- **WHEN** an exposed PC still has an unresolved safety hold or pending rollback
+- **THEN** adoption and closure are refused even when primary metrics improve
+
+#### Scenario: Inconclusive trial closure
+- **WHEN** the owner stops an inconclusive trial after every exposed PC has verified rollback or recorded non-exposure
+- **THEN** the issue may close as inconclusive without being relabeled `adopted`, `ineffective` or `rolled_back`, subject to settled intake or a recorded intake gap
+
+#### Scenario: Failed rollback blocks closure
+- **WHEN** an exposed PC lacks a verified exposure disposition because its rollback failed or remains unverified
+- **THEN** trial closure is refused and the issue remains non-terminal
 
 ### Requirement: Mixed outcomes and guardrail safety
 A guardrail violation on any PC SHALL stop local exposure, allow only pre-approved local rollback and block global adoption. The aggregator SHALL set a global safety hold until resolved. Heterogeneous results with complete valid receipts MUST NOT be decided by majority: the global outcome SHALL be `mixed` or a preapproved conditional adoption. Global rollback SHALL require verified rollback on every exposed PC.
