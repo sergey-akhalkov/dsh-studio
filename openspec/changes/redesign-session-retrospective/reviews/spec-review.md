@@ -4,10 +4,10 @@
 - **Plan author**: `lead`
 - **Base**: `7c770ee7a1413958fd7bb0f972e2b54ecaa451aa` (`origin/main`, `release: v11.1.0`)
 - **Reviewer**: Codex (`subagent_codex`); configured route used for every round, preferred and actual reviewer Codex, no fallback used.
-- **Session**: `retro-plan-review-5` (round 5, final PASS); earlier sessions `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`.
-- **Reviewed commit**: 38ca87d5c626348fed29e58c8bc77a603c8ce41a
+- **Session**: `retro-plan-federation-review-4` (round 9, final PASS); earlier sessions `retro-plan-spec-review`, `retro-plan-rereview`, `retro-plan-final-rereview`, `retro-plan-review-4`, `retro-plan-review-5`, `retro-plan-federation-review`, `retro-plan-federation-rereview`, `retro-plan-federation-review-3`.
+- **Reviewed commit**: b6e959f2893e8af53e422f6684f4cfcec6b5c586
 - **Verdict**: PASS
-- **Current status**: PASS applies to the plan at `38ca87d5c`. Earlier rounds are historical for their recorded commits only. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
+- **Current status**: PASS applies to the revised federated plan at `b6e959f28`. Earlier rounds, including the round 5 PASS at `38ca87d5c`, are historical for their recorded commits only because the plan inputs changed. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
 
 ## Scope and method
 
@@ -65,3 +65,50 @@ Reviewer verification recorded in the verdict:
 - `openspec validate redesign-session-retrospective --strict --json` passed (1 passed, 0 failed); `git diff --check` was clean and the working tree was clean at the reviewed commit.
 
 Residual limitations recorded by reviewers: the new behaviors have no implementation yet; live GitHub/OneDev permissions, transport and idempotency were not confirmed, and the plan leaves them optional or blocked until verified. The existing machine-state safety rules and the requirement for no live profile or public tracker mutation in implementation tests remain unchanged.
+
+## Federation revision — rounds 6–9
+
+After round 5 the owner approved a new design decision: a shared hypothesis evaluated on several PCs needs a common synthesis, not independent local conclusions. The federated revision was committed in `f638b20b0` and reviewed in four fresh read-only sessions.
+
+### Round 6 — reviewer `retro-plan-federation-review`, commit `f638b20b0dbf7ebd9d01cbae83923e14cac1938c`
+
+Verdict: **FINDINGS**. Six must-fix items and one optional item. Earlier local-only guarantees were confirmed preserved.
+
+Must-fix findings and repairs in `bf91d6d03`:
+
+1. **Publication rules contradicted participant rights.** Design §11 exempted receipts from the publication claim and full inventory while delta specs required inventory before any comment and limited all issue modifications to the claim holder; task 4.2 kept the old restriction. Closed by separate requirements for the participant receipt boundary: receipts append only to the already bound issue after marker verification without the claim or repository-wide inventory, while the claim holder alone changes global body/state/labels/rationale; incomplete inventory blocks global writes but never local safety or queued receipts. Tasks 4.2, 4.4 and 4.5 cover non-aggregator refusal, incomplete inventory with a bound issue, mismatched markers and local safety.
+2. **One immutable receipt could not report later safety or rollback.** Closed by distinct append-only `result`, `safety` and `rollback` receipts with canonical keys and sequence rules; a result is one per participant/revision/round, safety events may repeat and rollback attempts carry order and attempt ids. Unknown submission blocks only its event key; local safety never waits for receipt publication and independent event keys may proceed. Tasks 4.5 and 5.5 cover result → rollback → confirmation, failed-then-verified attempts and safety while a result post is `receipt_unknown`.
+3. **A protocol revision could hide old exposure and late harm.** Closed by restricting revision separation to effect calculation: exposures, safety holds and rollback obligations persist across revisions and removed expected participants; an old-revision late guardrail violation remains actionable and can block current adoption; `rolled_back` needs verified rollback on every exposed PC across revisions. Scenarios and tasks 5.4/5.5 cover excluded-PC late harm and unverified rollback on an excluded participant.
+4. **Late receipts had no path outside due review.** Closed by making event publication/reconciliation an ordered daily-run phase independent of due-review eligibility, including non-measuring, `inconclusive`, `mixed`, final and closed hypotheses. Reconciliation does not recompute or silently change recorded evidence outcomes; closed or locked issues keep events queued locally while local safety executes. Updated design §2/§13, tasks 2.1/2.4/5.5 and the reconciliation requirement.
+5. **Reassignment did not fence an in-flight global update.** Closed by durable pending-write intents in the claim ref, persisted by compare-and-swap before every global issue/state/label/rationale mutation; only one may be pending, and an unresolved intent blocks further global writes and claim handoff until verified application, proven non-application or a verified conditional/idempotent contract resolves it. The old in-flight request cannot land after handoff because handoff waits for resolution; stale holders fail nonce checks. New fencing requirement and task 4.6 cover the lost-response scenario and handoff refusal.
+6. **Outcome precedence and owner override were ambiguous.** Closed by fixed precedence: unresolved safety hold or pending rollback dominates evidence; without them, missing/invalid/conflicting/integrity-gapped required receipts at the deadline yield `inconclusive` over partial positive or mixed signals; complete valid receipts alone yield `adopted`, `ineffective`, `mixed` or `inconclusive`. Owner limits state the owner cannot declare unverified rollback complete or adopt against guardrail or missing-evidence veto. Requirements `Outcome precedence` and `Owner authority limits`, scenarios and task 5.5 cover mixed partial with one missing PC, guardrail violation with missing receipt, failed rollback and adoption against a veto.
+
+Optional item:
+
+- **Hindsight receipt exclusion lacked a test task.** Addressed in task 3.1: exclude another PC's receipts, the local PC's own receipts and restatements in ordinary local root sessions from Hindsight candidate evidence.
+
+### Round 7 — reviewer `retro-plan-federation-rereview`, commit `bf91d6d0368d3669593d186066163f85154b0d3d`
+
+Verdict: **FINDINGS**. Two must-fix items and one optional item; findings 1–3 from round 6 were confirmed closed.
+
+1. **Reconciliation could end before delivery of safety events.** A last rollback received before a still-pending safety event could close all obligations, so the next run after `rolled_back` or closure would not read the delayed safety. Repaired in `b92486218`: the aggregator has a durable intake obligation for every hypothesis with a receipt, outcome, safety hold or rollback order; it remains active after terminal or closed states and ends only when each exposed participant has a current `settled` receipt covering all received events and the terminal generation, or an owner-recorded intake gap. A participant settles only when no earlier local event is pending or unresolved; a later event reopens intake. New `Event intake and settlement` requirement, design §13 and tasks 2.4/5.5 cover the last-rollback-before-pending-safety scenario, next run after closure and invalid settlement.
+2. **Successful adoption could not close without rollback.** The owner-limit wording forbade closure while exposure lacked verified rollback for every outcome, including `adopted`. Repaired in `b92486218` by separating exposure dispositions: retained use for `adopted`/approved scope, verified rollback or recorded non-exposure for withdrawal; successful adoption closes without rollback when all exposed PCs have verified retained disposition and settled intake or recorded gap, while unresolved safety holds or pending rollback block adoption and closure. `Exposure disposition and trial closure` requirement, design §13 and tasks 5.1/5.5 cover successful adoption and refusal with open obligations.
+3. **Optional handoff wording in design §11.** Repaired in `b92486218` by separating normal reassignment (only after resolving all pending intents) from defensive inspection of an invalid/inherited unresolved claim; pending intents are never accepted as a handoff path.
+
+### Round 8 — reviewer `retro-plan-federation-review-3`, commit `b9248621839052fd762ade02a5eacd3bfd1cab7f`
+
+Verdict: **FINDINGS**. One must-fix item and one optional item.
+
+1. **Intake gap for one participant could complete everyone's intake.** The condition allowed all participants to settle “or” one owner-recorded gap; unreachable A with a gap could end intake while reachable B had rollback delivered but safety still pending. Repaired in `b6e959f28`: the condition applies separately to every exposed participant, requiring that participant's own valid settlement or an owner-recorded gap naming that same participant. A gap never waives another participant's intake or substitutes for any verified exposure disposition. Design §13, `Event intake and settlement`, `Exposure disposition and trial closure`, scenario `One participant has a gap while another has pending safety`, and tasks 2.4/5.5 cover the A-gap/B-pending-safety negative case.
+2. **Optional handoff wording in design §12.** Repaired in `b6e959f28` to state resolution of all create/receipt/global-write intents before normal reassignment, preservation only of resolved state, defensive inspection of inherited unresolved claims, and matching tests in tasks 4.6/5.5.
+
+### Round 9 — reviewer `retro-plan-federation-review-4`, commit `b6e959f2893e8af53e422f6684f4cfcec6b5c586`
+
+Verdict: **PASS**. The reviewer confirmed:
+
+- The per-participant intake rule is consistent across design §13, delta spec lines around `Event intake and settlement` and `Exposure disposition and trial closure`, and tasks 2.4/5.5; the A-gap/B-pending-safety scenario keeps intake open and a gap cannot substitute for verified exposure disposition.
+- Design §12 and tasks 4.6/5.5 now match §11: normal handoff occurs only after intents resolve; inherited unresolved claims allow inspection/reporting only.
+- Guardrail veto, no majority adoption, missing-as-coverage-gap, cross-revision obligations, rollback verification on every exposed PC, adoption without forced rollback, Hindsight provenance, dedup/create_unknown and checkbox-only review admission remain intact.
+- All five plan files, the prior diff, internal references and existing paths were checked. `openspec validate redesign-session-retrospective --strict --json` returned valid with no issues; `git diff --check` passed and the tree was clean at the reviewed commit.
+
+This is a plan-only PASS for the revised federated contract. Implementation, future tests, real tracker operations and concrete per-protocol thresholds were not exercised. The plan requires tracker access control as the receipt trust boundary and keeps unverified tracker capabilities optional or blocked; no live GitHub/OneDev publication, profile change or implementation was performed.
