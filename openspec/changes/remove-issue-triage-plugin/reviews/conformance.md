@@ -47,11 +47,21 @@ reviews; no code changed after the lane reviews.
 
 ## Full gate evidence
 
-Recorded after the gate runs; updated in place as each command finishes.
-
-- `DSH_SKIP_UPDATE=1 pnpm verify:changed` — pending.
-- `pnpm build` — pending.
-- `pnpm gen:check` — pending.
-- `pnpm validate:repo` — pending.
-- `pnpm validate:composition` — pending.
-- `pnpm validate:installer` — pending.
+- `DSH_SKIP_UPDATE=1 pnpm verify:changed` — exit 0 on rerun: typecheck, lint (1010 files), build
+  (27 workspace packages, DSH 0.4.0-rc.2, 12 client bundles), `gen:check` (1032 generated files
+  match for 27 plugins and 1 library), `validate:repo` (2592 files scanned, 27 plugin packages, no
+  problems), and affected Vitest (363 passed files / 1 skipped, 4597 passed tests / 5 skipped). The
+  first run hit one unrelated timing failure in
+  `packages/plugin-telegram/test/mesh-emergency-hub.test.ts` ("not the active Hub"); that test
+  passed in isolation (9/9) and the full rerun passed.
+- `pnpm build` — exit 0: 27 workspace packages, DSH 0.4.0-rc.2, 12 client bundles written.
+- `pnpm gen:check` — exit 0: 1032 generated files match (27 plugins, 1 library).
+- `pnpm validate:repo` — exit 0: 2592 files scanned, 27 plugin packages, no problems.
+- `pnpm validate:composition` — exit 0: setup composes on DSH pnpm dlx
+  `@deepseek-ai/dsh@0.4.0-rc.2`; the "ship no removed workflow, delegation, codex-subagent, or
+  issue-triage row" step passed.
+- `pnpm validate:installer` — exit 0: `install.ps1` enables the setup on DSH 0.4.0-rc.2.
+- `openspec validate remove-issue-triage-plugin` — valid.
+- Targeted Vitest (`scripts/test/design-mockups.test.ts`,
+  `scripts/test/validate-composition-defaults.test.ts`, `scripts/test/generate.test.ts`,
+  `packages/plugin-session-retro/test/skill-content.test.ts`) — 4 files, 93 tests passed.
