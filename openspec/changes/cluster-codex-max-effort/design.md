@@ -25,6 +25,24 @@ the value token of an existing target key (or inserts missing keys before the fi
 appends them when there is no table). Other bytes, comments, tables, line endings, and a
 missing trailing newline are preserved. Writes use a sibling temporary file and atomic rename.
 
+## Higher-precedence native layers
+
+Codex also reads a selected profile from `$CODEX_HOME/<name>.config.toml` and a trusted
+project's `.codex/config.toml`. The policy therefore updates every existing
+`$CODEX_HOME/*.config.toml` profile file and every existing `.codex/config.toml` under a
+workspace root configured for this Remote agents Host (`allowedWorkspaceRoots`, falling back
+to configured workspace paths). It never creates new project or profile files; the base
+config is the only file created when absent. An explicit per-invocation `-c` command-line
+override remains a transient user choice outside persistent configuration.
+
+## Concurrent edits
+
+The writer re-reads the file after computing the new text and immediately before replacing
+it. If the bytes changed, it re-merges from the latest content and retries up to three
+times; if the file keeps changing it skips that cycle and logs, never overwriting a
+concurrent edit with stale text. Synchronous checks are serialized by the single Host event
+loop, and a deterministic test edit between read and write verifies the re-merge.
+
 ## Automatic re-application
 
 The Host checks the config at activation and then on a one-second interval (unref'd so it
