@@ -11,5 +11,5 @@
 
 - [x] 2.1 Record the requirement in the `portable-setup` delta, sync it into `openspec/specs/portable-setup/spec.md`, validate with `openspec validate installer-codex-max-effort`, and archive the change.
 - [x] 2.2 Run static checks (`pnpm typecheck`, `pnpm lint`, `pnpm build`, `pnpm gen:check`, `pnpm validate:repo`) and affected tests (`pnpm verify:changed`) with fresh inputs.
-- [ ] 2.3 Prepare and publish the next RC release with `pnpm release:prepare --version <next>`, push `main`, wait for green CI and the published GitHub release.
-- [ ] 2.4 After release run `pnpm dogfood`, back up live profile files, apply the released setup via `plugin_manager` in-process, and verify the installed version and bundle.
+- [x] 2.3 Prepare and publish the next RC release with `pnpm release:prepare --version <next>`, push `main`, wait for green CI and the published GitHub release.
+- [x] 2.4 After release run `pnpm dogfood`, back up live profile files, apply the released setup via `plugin_manager` in-process, and verify the installed version and bundle.
