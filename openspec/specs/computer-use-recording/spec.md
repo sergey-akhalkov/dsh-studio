@@ -1,7 +1,7 @@
 # computer-use-recording Specification
 
 ## Purpose
-Enable agents to save continuous, smooth recordings of their session's visible DSH preview, including interaction feedback, as bounded local GIF evidence for review and separately authorized publication.
+Enable agents to save continuous, smooth recordings of their session's visible DSH preview, including interaction feedback, as bounded local MP4/H.264 motion evidence for review and separately authorized publication.
 
 Prepared by Codex as a design-only delta. Its requirements describe future behavior and do not claim implementation or verification.
 
