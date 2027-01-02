@@ -77,6 +77,144 @@ At most one RetroRun SHALL be active per PC. A new firing SHALL resume the unfin
 - **WHEN** the retry budget is exhausted for unreadable evidence
 - **THEN** the run becomes `incomplete` with a gap recorded, and the following firing covers the next window from its terminal cutoff without blocking future runs
 
+### Requirement: Refactoring lane in the retrospective run
+Every RetroRun plan SHALL include a distinct refactoring lane after hypothesis discovery. The lane SHALL reconcile refactoring state for the target repository and, when WIP rules allow, run a read-only audit and advance approved refactoring work. It MUST record no-path, wait and skip outcomes, use the shared issue, Change and local-state model, and MUST NOT create a separate audit change, per-candidate ledger or refactoring plugin.
+
+#### Scenario: Run plan contains the refactoring lane
+- **WHEN** the run generates its `tasks.md` from the versioned template
+- **THEN** the plan has a distinct ordered refactoring lane, and a no-path, WIP-blocked or owner-gate wait is recorded so the run can complete without forcing work
+
+#### Scenario: No justified refactor candidate
+- **WHEN** the read-only code audit finds no candidate with a justified evidence-backed gap
+- **THEN** the lane records the no-path decision in local refactoring state and creates no issue or OpenSpec Change
+
+#### Scenario: Refactoring candidate is ready
+- **WHEN** the audit selects a justified candidate and WIP allows a new audit
+- **THEN** the lane publishes one `proposed` refactoring candidate issue and creates no Change or production edit before owner path approval
+
+#### Scenario: Approved refactor has gates pending
+- **WHEN** the owner approved a refactoring path but safety-net approval or a Change review/merge gate is not recorded
+- **THEN** the lane records the wait and does not edit production code
+
+#### Scenario: Active refactor work blocks a new audit
+- **WHEN** a refactoring candidate awaits a decision or an accepted refactor Change is active for the repository
+- **THEN** the lane starts no second audit and only advances permitted work or records the wait
+
+#### Scenario: Approved refactor advances within the Change
+- **WHEN** the path gate, safety-net gate and normal Change gates are satisfied
+- **THEN** the lane executes the next permitted behavior-preserving Change task or verification, records receipts, updates Change checkboxes and may leave remaining tasks for a later run
+
+#### Scenario: Separate refactoring artifacts are absent
+- **WHEN** setup, a run or a refactoring candidate is inspected
+- **THEN** no separate refactoring plugin, audit OpenSpec change or per-candidate Markdown ledger is required; the issue, conditional Change and local state carry the workflow
+
+### Requirement: Economics improvement lane
+Every RetroRun SHALL have an economics lane after pattern discovery. It SHALL audit local cost evidence, apply the shared lane scoring rule, select and publish the highest-priority eligible candidate through the shared hypothesis issue and HTML path, record rejected candidates and create no separate ledger.
+
+#### Scenario: Cost candidate is scored
+- **WHEN** a cost candidate has six evidence-backed values
+- **THEN** the lane records value, cost and priority and selects the highest-priority eligible candidate
+
+#### Scenario: Selected cost candidate is published
+- **WHEN** the economics lane selects a candidate
+- **THEN** the issue state block records lane kind, factors, score, rejected-candidate summary and expected impact, and the HTML rationale carries the full register
+
+#### Scenario: Missing cost evidence
+- **WHEN** a candidate's frequency, cost impact, scope or another factor lacks evidence
+- **THEN** the candidate is ineligible and the gap is recorded
+
+#### Scenario: Cost saving has a tradeoff
+- **WHEN** a cost-reduction candidate is expected to make work more expensive in another axis or lower quality or speed
+- **THEN** the negative expected impact remains visible and the standard owner decision and experiment guardrails apply
+
+#### Scenario: Safety overrides cost score
+- **WHEN** an active P0/P1 or security defect exists alongside cost candidates
+- **THEN** that safety path outranks ordinary cost score selection
+
+#### Scenario: No cost candidate
+- **WHEN** no candidate has a justified cost gap
+- **THEN** the lane records the no-path decision and creates no issue or Change
+
+#### Scenario: Cost lane creates no ledger
+- **WHEN** the economics lane finishes
+- **THEN** raw cost evidence and history stay in local state and the public record uses the shared issue, HTML rationale and conditional Change
+
+### Requirement: Shared lane scoring rule
+Economics and quality lanes SHALL score candidates 0-3 for F frequency, I impact per occurrence, S scope, E evidence strength, M effort and R verification risk, each with evidence. `value = (F + 1) * (I + 1) * (S + 1) * (E + 1)`; `cost = (M + 1) * (R + 1)`; `priority = value / cost`. Missing evidence makes a candidate ineligible; the score is a ranking aid.
+
+#### Scenario: Complete scoring
+- **WHEN** a lane candidate has six evidence-backed values
+- **THEN** the lane records value, cost and priority for selection
+
+#### Scenario: Incomplete scoring
+- **WHEN** any factor lacks an evidence reference
+- **THEN** the candidate is ineligible and the gap is recorded
+
+### Requirement: Quality improvement lane
+Every RetroRun SHALL have a quality lane after pattern discovery. It SHALL audit local correctness, review, rework, test and rollback evidence, apply the shared scoring rule with quality-specific anchors, select and publish the highest-priority eligible candidate through the shared issue and HTML path, record rejected candidates and create no separate ledger. Active P0/P1, security or reliability defects override ordinary score selection.
+
+#### Scenario: Quality candidate is scored
+- **WHEN** a quality candidate has six evidence-backed values
+- **THEN** the lane records value, cost and priority and selects the highest-priority eligible candidate
+
+#### Scenario: Selected quality candidate is published
+- **WHEN** the quality lane selects a candidate
+- **THEN** the issue state block records lane kind, factors, score, rejected-candidate summary and expected impact, and the HTML rationale carries the full register
+
+#### Scenario: Active quality defect overrides score
+- **WHEN** an active P0/P1, security or reliability defect exists
+- **THEN** that quality path is surfaced before ordinary score-based candidates
+
+#### Scenario: Quality gain has a tradeoff
+- **WHEN** a quality candidate is expected to increase cost or slow work
+- **THEN** the cost or speed impact remains visible and the standard owner decision and experiment guardrails apply
+
+#### Scenario: Missing quality evidence
+- **WHEN** a candidate's frequency, severity, scope or another factor lacks evidence
+- **THEN** the candidate is ineligible and the gap is recorded
+
+### Requirement: Expected impact estimate
+Every published hypothesis and refactoring candidate SHALL carry a pre-implementation expected impact estimate for economics/savings, speed and quality. Each state-block axis MUST be -3..+3 or unknown with a basis and overall evidence grade; missing axis or basis blocks publication. Zero is neutral and distinct from unknown. Issue and HTML rationale MUST show symbols; estimates MUST NOT be rewritten after measurement.
+
+#### Scenario: Mixed impact is shown
+- **WHEN** a hypothesis is expected to speed work, cost more and leave quality neutral
+- **THEN** the issue and rationale show `Скорость: +++`, `Экономия: --` (more expensive) and `Качество: 0`, and the state block stores signed values
+
+#### Scenario: Neutral differs from unknown
+- **WHEN** an axis is expected to have no material change or has insufficient basis for a direction
+- **THEN** neutral displays `0` and unknown displays `?`; unknown is not counted as neutral or positive
+
+#### Scenario: Missing impact field blocks publication
+- **WHEN** a draft hypothesis lacks one of the three axes or its basis
+- **THEN** publication is blocked and the issue is not created partially
+
+#### Scenario: Estimate is not observed evidence
+- **WHEN** an experiment observes an outcome different from the original estimate
+- **THEN** the original expected estimate remains in revision history and observed results are recorded separately in the issue state and rationale
+
+### Requirement: Multi-axis portfolio priority
+After safety and hard overrides, cross-lane ordering SHALL prefer candidates with no material negative axis (`<= -2`) over candidates with one, then more positive axes (`>= +1`), higher signed net impact over known axes, fewer unknown axes, lane score/evidence and lower effort. Negative and unknown axes MUST remain visible. Portfolio priority MUST NOT replace a lane's own rule, override a guardrail or decide for the owner.
+
+#### Scenario: Multi-axis candidate is preferred
+- **WHEN** two otherwise comparable eligible candidates differ only in expected impact
+- **THEN** the candidate improving two axes is surfaced before the single-axis candidate
+
+#### Scenario: Large single-axis gain still matters
+- **WHEN** a single-axis candidate has much stronger lane evidence or score than a weak multi-axis candidate
+- **THEN** both are shown with lane scores and the owner can choose the stronger single-axis candidate
+
+#### Scenario: Negative tradeoff stays visible
+- **WHEN** speed is `+3`, economics is `-2` and quality is `0`
+- **THEN** the candidate has one positive axis, the higher cost is shown, and it is not presented as multi-axis improvement
+
+#### Scenario: Unknown is not a benefit
+- **WHEN** economics is unknown, speed is `+1` and quality is `0`
+- **THEN** only speed counts as positive, unknown remains visible, and it is not treated as neutral or as a benefit
+
+#### Scenario: Hard override remains first
+- **WHEN** a P0/P1 or security hard override exists
+- **THEN** it outranks portfolio preference, and a refactoring lane still selects its highest-ROI eligible path under its own rule
+
 ### Requirement: Fresh local metrics before hypothesis review
 Before evaluating active hypotheses, the run SHALL collect fresh local metric aggregates up to a fixed cutoff, persist them in the local aggregate store and regenerate the PC dashboard. Metrics MUST come from the local Observability/Statistics data and `sessionQuery`; service retro sessions, DSH subagents and Codex MUST be excluded. Missing, stale or partial data MUST be reported and MUST NOT be treated as proof of effectiveness or absence.
 
