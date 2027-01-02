@@ -10,5 +10,5 @@
 
 - [x] 2.1 Record the requirement in the `remote-agents` delta, sync it into `openspec/specs/remote-agents/spec.md`, validate with `openspec validate cluster-codex-max-effort`, and archive the change.
 - [x] 2.2 Run static checks (`pnpm verify:changed`) and the affected plugin suites with fresh inputs.
-- [ ] 2.3 Prepare and publish the next RC, push `main`, wait for green CI and the published GitHub release.
-- [ ] 2.4 Run `pnpm dogfood`, back up live profile files, apply the released setup via `plugin_manager`, and verify the installed version, Codex max config, and automatic overwrite behavior.
+- [x] 2.3 Prepare and publish the next RC, push `main`, wait for green CI and the published GitHub release.
+- [x] 2.4 Run `pnpm dogfood`, back up live profile files, apply the released setup via `plugin_manager`, and verify the installed version, Codex max config, and automatic overwrite behavior.
