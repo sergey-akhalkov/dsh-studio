@@ -230,6 +230,25 @@ Before any create or comment, publication SHALL inventory open and closed issues
 - **WHEN** two PCs attempt to publish the same canonical hypothesis concurrently
 - **THEN** the first verified canonical marker is reused by the other PC and only one issue exists
 
+### Requirement: Exclusive publication claim
+Before creating a hypothesis issue, the publisher SHALL acquire an exclusive claim for its canonical key by atomically creating a dedicated ref in the canonical target repository. Only the current holder MAY create or modify it; others MUST reuse it. Updates MUST compare-and-swap the prior ref state. Only the owner MAY reassign an unreachable claim after stopping its holder. Ambiguous creates MUST be read back under the same claim before retry.
+
+#### Scenario: Both PCs complete inventory before any issue exists
+- **WHEN** two PCs both find no matching issue and attempt to claim and create the same hypothesis
+- **THEN** exactly one atomic ref creation succeeds, only that holder creates the issue, and the other PC does not create
+
+#### Scenario: Create response is lost
+- **WHEN** the claim holder created the issue but received no response
+- **THEN** it keeps the claim, reads back the canonical marker under the same nonce, records the issue and retries without creating a duplicate
+
+#### Scenario: Unreachable holder is replaced
+- **WHEN** the owner confirms the former holder process stopped and reassigns its claim to a recovery writer
+- **THEN** the former holder fails ownership verification before any later write, and the recovery writer binds an existing marked issue or creates exactly one
+
+#### Scenario: Stale holder attempts a write
+- **WHEN** a holder's compare-and-swap uses a ref object ID that another claim update already replaced
+- **THEN** the update fails and the stale holder cannot create or update the issue
+
 ### Requirement: Conditional OpenSpec Change after acceptance
 An OpenSpec Change SHALL be created only after the owner accepts the hypothesis and only when a tracked change to code, specifications, documentation, instructions or configuration is required. A pure observation without a planned repository change MUST remain in the issue. The Change MUST record the approved protocol, baseline, exposure, observation, evaluation and rollback plan.
 
@@ -253,19 +272,23 @@ The Change SHALL stay active through observation, MUST NOT be archived at merge,
 - **THEN** the final Change deltas reflect the behavior actually present and the archive is prepared only after that reconciliation
 
 ### Requirement: Final planning changes and review gates
-After implementation merge, observation and decision tasks MAY remain open while the Change stays active; change-list labels and checked tasks MUST NOT be treated as effectiveness or completion. If the final decision changes planning inputs such as proposal, design or final delta specs, a fresh independent spec review and owner-approved updated plan SHALL be required before apply or archive. Review and owner-merge gates MUST NOT be bypassed.
+After merge, observation and decision tasks MAY remain open while the Change stays active; change-list labels and checked tasks MUST NOT be treated as effectiveness or completion. Checkbox-only toggles do not stale review. Any other change to review-admission inputs, including task wording or structure, SHALL require fresh independent spec review and owner-approved updated plan before apply or archive. Review and owner-merge gates MUST NOT be bypassed.
 
 #### Scenario: Merged implementation still measuring
 - **WHEN** implementation is merged while observation tasks remain open
 - **THEN** the Change stays active, automation uses issue state and local measurements for lifecycle decisions, and does not infer effectiveness from the change-list label or checked tasks
 
 #### Scenario: Rollback requires changed final deltas
-- **WHEN** rollback or non-adoption requires changing proposal, design or final delta specs
+- **WHEN** rollback or non-adoption requires changing proposal, design, final delta specs or task content beyond checkboxes
 - **THEN** a fresh independent spec review and owner-approved updated plan are required before apply or archive
 
 #### Scenario: Results do not change planning inputs
-- **WHEN** observation records results or completes tasks without changing proposal, design or final delta specs
+- **WHEN** observation records results outside planning inputs and only toggles task checkboxes
 - **THEN** the current review remains valid and normal delivery gates proceed after required owner actions
+
+#### Scenario: Task wording changes
+- **WHEN** observation recording edits task text or adds or removes task lines in `tasks.md`
+- **THEN** the review-admission digest changes, the current review is stale and existing fresh-review and owner-plan-approval gates apply before apply or archive
 
 ### Requirement: Automatic evaluation and bounded decisions
 The run SHALL evaluate each due hypothesis separately against its approved protocol using fresh metrics, confirmed exposure and guardrails. Automation MAY pause exposure or perform a pre-approved reversible rollback on guardrail violation; a metric improvement SHALL produce a keep recommendation unless a pre-approved rule authorizes retention. Missing, confounded or insufficient data MUST produce `Inconclusive`, not retention or `Ineffective`.
