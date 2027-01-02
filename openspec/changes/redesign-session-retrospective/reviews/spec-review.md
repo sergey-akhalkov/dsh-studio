@@ -1,0 +1,65 @@
+# Spec review
+
+- **Change**: `redesign-session-retrospective`
+- **Plan author**: `lead`
+- **Base**: `7c770ee7a1413958fd7bb0f972e2b54ecaa451aa` (`origin/main`, `release: v11.1.0`)
+- **Reviewer route**: configured Codex route used for every round; preferred and actual reviewer Codex (`subagent_codex`, fresh read-only sessions), no fallback used.
+- **Final verdict**: **PASS** — round 5, reviewer `retro-plan-review-5`, reviewed commit `38ca87d5c626348fed29e58c8bc77a603c8ce41a`.
+- **Current status**: PASS applies to the plan at `38ca87d5c`. Earlier rounds are historical for their recorded commits only. OpenSpec planning artifacts are complete; tasks remain unchecked and no implementation has started.
+
+## Scope and method
+
+Each round was a fresh, read-only non-author Codex session. Reviewers checked `proposal.md`, `design.md`, `specs/session-retro/spec.md`, `tasks.md`, `.openspec.yaml`, the relevant diffs and the existing repository contracts (publisher, Hindsight gateway, OpenSpec review admission and delivery, setup generation, Git ref update semantics). Reviewers made no edits, started no implementation or live publication, and did not require runtime reproduction of not-yet-built behavior.
+
+This is a PASS of the plan contract only, not implementation approval and not confirmation that live GitHub/OneDev permissions, transports or tracker idempotency are available. The plan does not assume an unverified capability: native HTML attachment is optional and an unknown create outcome stays blocked without verified proof or an idempotency contract.
+
+## Round 1 — reviewer `retro-plan-spec-review`, commit `6e0f488ecd40530312ca32609be48807aa2d97bb`
+
+Verdict: **FINDINGS**. Six must-fix items and two optional items.
+
+Must-fix findings and repairs in `7dff3c63f`:
+
+1. **Local Hindsight provenance was not guaranteed.** The gateway can serve a remote writer, and the plan allowed cluster-shared filtering; provenance, independent-case, coverage and RCA checks were missing from tasks. Closed by design §1 and §5: only a writer or configured store on this PC is eligible, each candidate case must resolve to this PC, workspace, ordinary local root session and evidence reference, and unavailable provenance skips discovery as a reported coverage gap. Delta requirements and tasks 3.1–3.3 cover provenance, case independence, coverage and mandatory RCA.
+2. **Versioned HTML rationale had no verified transport.** Closed by design §6, the HTML rationale requirements and task 4.1: the canonical rationale is a verified committed file at `docs/retro-hypotheses/<hypothesis-id>/<revision>.html` on a retained target-repository branch, verified before issue creation; missing checkout, credential or verification blocks publication; native attachment is optional only where its transport is verified and is never the sole copy.
+3. **Active discovery lifecycle contradicted itself.** Closed by design §8 and §10, the active hypothesis index requirement and tasks 1.2, 5.1, 5.3: only open `retro` issues in `measuring` with an empty decision and reached `review_after` are due; continuation from `inconclusive` requires an explicit transition with a new date; invalid or closed state with active exposure is a state conflict that suspends new exposure and automatic decisions while preserving measurements and allowing safety stop and pre-approved rollback; failed rollback is `rollback_failed` and stays non-terminal.
+4. **Unfinished run against fresh daily metrics was undefined.** Closed by design §2, the single-active-run requirement and task 2.1: one active run per PC resumes the same fixed-cutoff run, reuses a complete snapshot or collects up to that cutoff before due evaluation, retries within a bounded budget and becomes terminal `incomplete` with recorded gaps; the next run covers from that terminal cutoff and records missed occurrences.
+5. **Deduplication guarantees were weakened.** Closed by design §11, the publication inventory requirement and tasks 4.2–4.4: inventory open and closed issues, their comments, semantic and hidden keys and active Changes by both `Fixes` and `Refs`; incomplete inventory blocks creation and comments; pending receipts repair partial writes. The concurrent-first-create residual gap is recorded in rounds 2–5 below.
+6. **Final delta reconciliation versus review gates was missing.** Closed by design §9, the final-planning and OpenSpec lifecycle requirements and tasks 5.2: the Change stays active through observation, is not archived at merge, uses `Refs #N` until final closure, and final deltas must reflect the behavior actually left in the repository. The task-only exemption was refined after round 2 below.
+
+Optional items:
+
+- **7 — replace conflicting legacy test assertions while preserving sanitizer, idempotency, deduplication and safety guarantees.** Addressed in task 6.2.
+- **8 — add the new template asset to publishable plugin files and vendored setup generation.** Addressed in task 6.3.
+
+## Round 2 — reviewer `retro-plan-rereview`, commit `7dff3c63f7402c58143b8335b2d55e3c4a84daa4`
+
+Verdict: **FINDINGS**. Two must-fix items. Round 1 findings 1–6 were accepted as closed at plan level; optional 7–8 confirmed as planned in tasks 6.2–6.3.
+
+1. **Concurrent first issue creation was still unprotected.** A canonical marker helps find an existing issue, but two PCs can both complete inventory before any issue exists and each create one; the existing local checkout lock does not prevent this. Repaired in `cc61c700a` by an exclusive publication claim acquired through atomic creation of a dedicated ref in the canonical target repository (`refs/heads/retro-claims/<hypothesis-id>`), held by one writer, updated by compare-and-swap, with stale-holder rejection. Tasks 4.3–4.4 cover the race where both PCs completed inventory first. The unknown-outcome residual gap is recorded in rounds 3–5 below.
+2. **The task-only review exemption contradicted the planning-input contract.** Review admission digests `tasks.md` and normalizes only checkboxes; adding result text or editing task wording invalidates the review. Repaired in `cc61c700a` across design §9, the final-planning requirement and task 5.2: results are recorded outside planning inputs; only checkbox toggles leave the review valid; any other task text or structure change, like proposal, design or delta changes, requires a fresh independent spec review and owner-approved updated plan.
+
+## Round 3 — reviewer `retro-plan-final-rereview`, commit `cc61c700a1d3e2d8506b4f4831e713bb8615b6e5`
+
+Verdict: **FINDINGS**. One must-fix item.
+
+- **Checkbox-only review scope confirmed closed**, and the atomic claim mechanism was confirmed feasible.
+- **Ambiguous create could still duplicate.** With a delayed first create, a timeout and an empty read-back, the holder could retry create; stopping the process before claim reassignment does not cancel an already submitted request. Repaired in `0694977b8` by design §11, the exclusive-claim requirement and task 4.3: a create-intent receipt with a unique marker and outgoing request identity is persisted and confirmed before submission; a timeout, dropped connection or generic server error leaves `create_unknown`; while it exists no holder, process or reassigned writer may send another create, and an empty read-back never authorizes a retry. Binding the delayed issue and the terminal outcomes were refined in round 4.
+
+## Round 4 — reviewer `retro-plan-review-4`, commit `0694977b8aa3e5bf31889f9bcc88ae34c74b5e33`
+
+Verdict: **FINDINGS**. One must-fix item; the claim mechanism and checkbox-only review scope remained closed.
+
+- **Terminal resolution of `create_unknown` mixed distinct outcomes.** Design §11 allowed a new receipt after binding an existing issue, while the preceding paragraph required proof that the prior request cannot create. Repaired in `38ca87d5c` across proposal, design §11, delta scenarios and task 4.3: `bound` permanently ends the create phase and permits only updates or repairs, including after reassignment; a new receipt requires proof that the prior request finished without creating and cannot create later; present absence of the issue while a request may still complete never clears the receipt; a retry under a verified tracker idempotency contract must reuse the same key without clearing the receipt. Task 4.3 requires tests for no create after `bound`, no clearing from present absence, delayed completion under a reassigned holder, and same-key idempotent retry.
+
+## Round 5 — reviewer `retro-plan-review-5`, commit `38ca87d5c626348fed29e58c8bc77a603c8ce41a`
+
+Verdict: **PASS** — the terminal-outcome finding is closed, the atomic claim, unknown-outcome protection and checkbox-only review scope remain closed, and no new must-fix finding was reported.
+
+Reviewer verification recorded in the verdict:
+
+- Design §11, the exclusive-claim delta requirement and task 4.3 separate `bound`, proven no-issue completion and verified idempotent retry consistently across proposal, specs and tasks.
+- `design.md` §9, the final-planning requirement and task 5.2 match `review-admission.ts` and `delivery-record.ts`: only checkboxes are normalized and task-text changes stale the review.
+- The atomic claim, compare-and-swap and no-retry-while-unknown rules were checked against Git ref update semantics and the existing publisher. The existing lost-response test makes the issue visible immediately and does not cover delayed completion; task 4.3 now requires that scenario.
+- `openspec validate redesign-session-retrospective --strict --json` passed (1 passed, 0 failed); `git diff --check` was clean and the working tree was clean at the reviewed commit.
+
+Residual limitations recorded by reviewers: the new behaviors have no implementation yet; live GitHub/OneDev permissions, transport and idempotency were not confirmed, and the plan leaves them optional or blocked until verified. The existing machine-state safety rules and the requirement for no live profile or public tracker mutation in implementation tests remain unchanged.
