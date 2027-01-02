@@ -185,8 +185,8 @@ When an audit selects a justified path, the method SHALL publish one self-contai
 - **THEN** the local audit phase closes and local refactoring state is updated without an `audit-*` change, while a `proposed` candidate issue leaves proposed state only by the lifecycle: accepted path moves to `accepted`/`implementing` and stays open until the refactor result; rejection records `rejected`
 
 #### Scenario: Change exists but gate 2 is pending
-- **WHEN** the refactor Change was created after path approval but safety-net approval is still pending
-- **THEN** the candidate issue stays open, its status label/card show accepted/implementing and `Тестируется на бою: нет`, gate 2 prevents production edits, and the issue is not closed merely because the Change exists
+- **WHEN** the refactor Change was created after path approval but safety-net approval is still pending, with no higher-priority safety hold, state conflict, explicit pause or unverified rollback
+- **THEN** the candidate issue stays open, its status label/card show accepted/implementing and `Тестируется на бою: нет`, gate 2 prevents production edits, and the issue is not closed merely because the Change exists; with a higher-priority blocker the label/card show paused/`приостановлено` instead
 
 #### Scenario: Review-round evidence is available at path approval
 - **WHEN** the auditor proposes a path under the review-round override

@@ -687,8 +687,12 @@ Exactly one `retro:status-*` label SHALL be derived from canonical state and tes
 - **THEN** no transition occurs and the next reconciliation restores the label derived from the canonical state
 
 #### Scenario: Live projection spans old-revision obligations
-- **WHEN** a PC exposed under an earlier protocol revision still has a fresh active exposure receipt after a new revision excludes it while the new cohort has not started, with no higher-priority hold/conflict/pause/unverified rollback
+- **WHEN** canonical state is `measuring`, a higher-priority hold/conflict/pause/unverified rollback is absent, and a PC exposed under an earlier protocol revision still has a fresh active exposure receipt after a new revision excludes it while the new cohort has not started
 - **THEN** the label is live; the card shows the current cohort count (0 active) and the legacy obligation (1 active); the old PC still counts for live, not for the new effect calculation
+
+#### Scenario: Recorded outcome with still-active legacy exposure
+- **WHEN** canonical state is `inconclusive`, `mixed` or `ineffective`, a higher-priority blocker is absent, and an old-revision or current PC still has fresh confirmed active exposure
+- **THEN** the status label remains the recorded outcome, while the card still shows active/unknown exposure and the unfinished disposition; it is not relabelled live
 
 #### Scenario: Blockers outrank live and recorded outcome
 - **WHEN** an old-revision or current participant remains active but an active hold/state conflict/explicit pause/unverified rollback exists; or an evidence outcome is recorded while such a blocker exists; or gate wait and state conflict coexist
@@ -715,7 +719,7 @@ The issue body SHALL show a concise summary and four impact parameters, followed
 
 #### Scenario: Paused or not live is explicit
 - **WHEN** a safety hold, state conflict, gate wait or missing exposure confirmation blocks testing
-- **THEN** the card says `Тестируется на бою: нет`, `неизвестно` or `приостановлено` with the reason and the label follows the precedence rule; a gate wait keeps accepted/implementing, never paused
+- **THEN** the card says `Тестируется на бою: нет`, `неизвестно` or `приостановлено` with the reason and the label follows precedence; with no higher-priority blocker a gate wait keeps accepted/implementing, while a coexisting hold/conflict/pause/unverified rollback makes it paused
 
 #### Scenario: Final outcome shows why
 - **WHEN** a hypothesis is adopted, rejected, ineffective, inconclusive, mixed or rolled back
