@@ -244,7 +244,7 @@ The daily run SHALL reconcile participant events for every bound shared hypothes
 - **THEN** reconciliation processes the receipt or safety obligation without adding that hypothesis to due analysis
 
 ### Requirement: Event intake and settlement
-The aggregator SHALL keep intake active until every exposed participant has a settled receipt covering all received events for the terminal generation or the owner records an unreachable intake gap. A PC MUST NOT settle while an earlier local event is pending or unresolved. A later delivered event MUST reopen intake and MAY set a hold or rollback obligation without changing the recorded evidence outcome.
+The aggregator SHALL keep intake active until each exposed participant individually has a settled receipt covering all received events for the terminal generation or an owner-recorded intake gap naming that same participant. A PC MUST NOT settle while an earlier local event is pending or unresolved. A late delivery MUST reopen intake for its participant and MAY set a hold or rollback obligation without changing the recorded evidence outcome.
 
 #### Scenario: Last rollback arrives before delayed safety
 - **WHEN** a rollback confirmation arrives before a still-pending safety event from the same PC
@@ -264,7 +264,11 @@ The aggregator SHALL keep intake active until every exposed participant has a se
 
 #### Scenario: Owner records unreachable participant
 - **WHEN** the owner records an explicit intake gap for an unreachable exposed participant after review
-- **THEN** the gap remains visible, enables closure only together with a valid exposure disposition, never verifies rollback, and a later delivered event still reopens intake
+- **THEN** the gap remains visible, applies only to that named participant, never verifies rollback or an exposure disposition, and a later delivered event reopens intake for that participant
+
+#### Scenario: One participant has a gap while another has pending safety
+- **WHEN** the owner records an intake gap for unreachable PC A while reachable PC B has a rollback delivered and a safety event still pending
+- **THEN** intake remains active for B, whose safety must still be delivered and processed before closure; the gap for A does not complete or waive B's settlement obligation
 
 ### Requirement: Protocol revisions preserve exposure obligations
 A protocol revision SHALL change effect calculation only. Exposures, safety holds and rollback obligations from earlier revisions MUST remain tracked until verified rollback or recorded verified non-exposure. Removing a PC from a new expected set MUST NOT discharge an old obligation. Late safety from an earlier revision MUST remain actionable against the current revision.
@@ -304,7 +308,7 @@ The owner MAY order or retry rollback, revise scope or protocol, reopen measurem
 - **THEN** the owner cannot record `adopted` or waive the veto and must roll back, resolve the safety hold or reopen an approved round
 
 ### Requirement: Exposure disposition and trial closure
-The trial SHALL close only after every exposed PC has a verified disposition for the final decision: retained use for `adopted` or an approved scope, or verified rollback or recorded non-exposure for withdrawal. Successful `adopted` requires no rollback. Any unresolved safety hold or pending rollback MUST block adoption and closure. An intake gap MUST NOT substitute for a verified exposure disposition.
+The trial SHALL close only after every exposed PC has a verified disposition for the final decision: retained use for `adopted` or an approved scope, or verified rollback or recorded non-exposure for withdrawal. Successful `adopted` requires no rollback. Unresolved safety holds or pending rollbacks MUST block adoption and closure. An intake gap covers only its named participant's intake and MUST NOT substitute for that participant's or another's verified exposure disposition.
 
 #### Scenario: Successful adoption closes without rollback
 - **WHEN** the pre-approved rule succeeds for the scope, no safety hold or pending rollback exists, and every exposed PC has a verified retained disposition and settled intake or recorded intake gap
