@@ -131,6 +131,21 @@ At close, the method SHALL update the local refactoring state used by the next a
 
 ## ADDED Requirements
 
+### Requirement: Shared WIP admission
+Before starting an audit, a PC SHALL atomically create a repository-scoped WIP claim ref in the canonical target repository after inventory. At most one active pipeline MAY exist per repository; only its holder MAY audit or advance the lane. Claims MUST compare-and-swap. Only the owner MAY transfer a lost claim after the holder stops and pending intents resolve. An active candidate/Change without a claim MUST still block admission.
+
+#### Scenario: Two PCs audit the same repository
+- **WHEN** two PCs both see no active refactoring pipeline and try to start audits for different candidates
+- **THEN** exactly one atomic WIP ref creation succeeds, only that PC audits or publishes a candidate, and the other records a WIP wait
+
+#### Scenario: Holder stops before publishing
+- **WHEN** the owner confirms the audit holder stopped and resolves pending writes
+- **THEN** a reassigned holder resumes the same audit state without starting a competing audit or duplicate candidate
+
+#### Scenario: Active issue exists without a WIP ref
+- **WHEN** a candidate issue awaits a decision or a refactor Change is active but the WIP ref is missing
+- **THEN** admission still blocks a new audit until the state is reconciled
+
 ### Requirement: Refactoring candidate record
 When an audit selects a justified path, the method SHALL publish one self-contained refactoring candidate issue and a versioned HTML rationale. It MUST NOT create an `audit-*` change or per-candidate ledger files. The issue SHALL record the ROI register summary, selected path, rejected candidates, target, risk, safety-net plan and gate 1 decision; for a review-round override it MUST also record the effective threshold/source, qualifying rounds and structural class-removal target.
 
@@ -146,9 +161,13 @@ When an audit selects a justified path, the method SHALL publish one self-contai
 - **WHEN** the owner approves the path
 - **THEN** the issue records gate 1 acceptance and only then may the conditional standard Change for exactly one path be created or linked
 
-#### Scenario: Candidate record closes with its Change
+#### Scenario: Audit phase closes while issue stays active
 - **WHEN** the accepted refactor Change exists or the owner rejects the path and no justified alternate remains
-- **THEN** the candidate record closes with that decision and local refactoring state is updated without retaining an `audit-*` change
+- **THEN** the local audit phase closes and local refactoring state is updated without an `audit-*` change, while a `proposed` candidate issue leaves proposed state only by the lifecycle: accepted path moves to `accepted`/`implementing` and stays open until the refactor result; rejection records `rejected`
+
+#### Scenario: Change exists but gate 2 is pending
+- **WHEN** the refactor Change was created after path approval but safety-net approval is still pending
+- **THEN** the candidate issue stays open in the accepted/implementing lifecycle, gate 2 prevents production edits, and the issue is not closed merely because the Change exists
 
 #### Scenario: Review-round evidence is available at path approval
 - **WHEN** the auditor proposes a path under the review-round override
@@ -160,6 +179,10 @@ The accepted Change SHALL hold the target structure, class-removal target, Mikad
 #### Scenario: Proof results arrive
 - **WHEN** safety-net proofs or verification evidence are recorded
 - **THEN** they are appended to the issue/local state or HTML evidence and the approved Change planning digest stays unchanged
+
+#### Scenario: End-to-end candidate lifecycle
+- **WHEN** a refactoring candidate moves through path approval, Change creation, safety-net gate 2, implementation, verification and close
+- **THEN** its issue stays open through implementation and closes only at the final result, with `Refs #N` while active and no audit or per-candidate ledger files
 
 #### Scenario: Gate 2 is decided
 - **WHEN** the owner approves or refuses the safety net

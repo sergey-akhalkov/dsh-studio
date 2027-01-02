@@ -100,6 +100,10 @@ Every RetroRun plan SHALL include a distinct refactoring lane after hypothesis d
 - **WHEN** a refactoring candidate awaits a decision or an accepted refactor Change is active for the repository
 - **THEN** the lane starts no second audit and only advances permitted work or records the wait
 
+#### Scenario: Two PCs compete for the repository WIP
+- **WHEN** two PCs try to start refactoring audits for the same repository with different candidates
+- **THEN** only the holder of the atomically created repository WIP claim audits or advances the refactoring lane, and the other records a WIP wait
+
 #### Scenario: Approved refactor advances within the Change
 - **WHEN** the path gate, safety-net gate and normal Change gates are satisfied
 - **THEN** the lane executes the next permitted behavior-preserving Change task or verification, records receipts, updates Change checkboxes and may leave remaining tasks for a later run
@@ -145,6 +149,10 @@ Economics and quality lanes SHALL score candidates 0-3 for F frequency, I impact
 #### Scenario: Complete scoring
 - **WHEN** a lane candidate has six evidence-backed values
 - **THEN** the lane records value, cost and priority for selection
+
+#### Scenario: Lane protocol lacks anchors
+- **WHEN** the economics or quality lane protocol does not fix its factor anchors before scoring
+- **THEN** scoring and selection are blocked with a protocol error
 
 #### Scenario: Incomplete scoring
 - **WHEN** any factor lacks an evidence reference
@@ -214,6 +222,29 @@ After safety and hard overrides, cross-lane ordering SHALL prefer candidates wit
 #### Scenario: Hard override remains first
 - **WHEN** a P0/P1 or security hard override exists
 - **THEN** it outranks portfolio preference, and a refactoring lane still selects its highest-ROI eligible path under its own rule
+
+### Requirement: Implementation cost estimate and issue header
+Every published hypothesis or refactoring candidate SHALL carry an implementation-cost estimate on a three-level ordinal scale: low `$`, medium `$$`, high `$$$`, or unknown `?`, with a short basis. The issue body SHALL start with a concise summary followed immediately by all four visible parameters: `Скорость`, `Экономия`, `Качество` and `Стоимость реализации`, rendered with the defined symbols. The state block stores the canonical values; a missing parameter or basis MUST block publication.
+
+#### Scenario: Four parameters are in the issue header
+- **WHEN** the owner opens a hypothesis issue
+- **THEN** immediately after the concise summary they see `Скорость: +++`, `Экономия: --`, `Качество: 0` and `Стоимость реализации: $$` (or the values for that hypothesis) before the detailed sections
+
+#### Scenario: Implementation cost uses three levels
+- **WHEN** the estimate is low, medium or high
+- **THEN** the issue and rationale display `$`, `$$` or `$$$`; an inadequate basis displays `?` and remains visibly different from a known level
+
+#### Scenario: Cost is separate from savings
+- **WHEN** expected economics is negative (`--`, more expensive) and implementation cost is medium
+- **THEN** both `Экономия: --` and `Стоимость реализации: $$` appear, and the cost estimate is not treated as the savings axis
+
+#### Scenario: Missing header estimate
+- **WHEN** the draft issue lacks the implementation-cost value or any required basis
+- **THEN** publication is blocked and no partial issue is created
+
+#### Scenario: Header is readable without the rationale
+- **WHEN** the owner reads only the issue body
+- **THEN** the first summary and the four-parameter header identify the expected stakes and implementation cost before detailed evidence
 
 ### Requirement: Fresh local metrics before hypothesis review
 Before evaluating active hypotheses, the run SHALL collect fresh local metric aggregates up to a fixed cutoff, persist them in the local aggregate store and regenerate the PC dashboard. Metrics MUST come from the local Observability/Statistics data and `sessionQuery`; service retro sessions, DSH subagents and Codex MUST be excluded. Missing, stale or partial data MUST be reported and MUST NOT be treated as proof of effectiveness or absence.
