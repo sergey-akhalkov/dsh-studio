@@ -141,7 +141,13 @@ function createCase(): {
   write(join(stubs, 'uv.cmd'), `@echo off\r\necho uv-called>>"%UV_MARKER%"\r\nexit /b 0\r\n`)
   const stub = writeStubCli(root)
   const baseEnv = { ...process.env }
-  for (const key of ['DEEPSEEK_API_KEY', 'HINDSIGHT_API_URL', 'DSH_SESSION_ID', 'DSH_SHELL']) {
+  for (const key of [
+    'DEEPSEEK_API_KEY',
+    'HINDSIGHT_API_URL',
+    'DSH_SESSION_ID',
+    'DSH_SHELL',
+    'CODEX_HOME',
+  ]) {
     delete baseEnv[key]
   }
   const env: NodeJS.ProcessEnv = {

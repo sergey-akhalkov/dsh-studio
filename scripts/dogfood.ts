@@ -252,6 +252,7 @@ function main(): number {
     ...process.env,
     DSH_HOME: home,
     DSH_TELEMETRY_DISABLED: '1',
+    CODEX_HOME: join(home, 'codex'),
   }
   for (const key of [
     'DSH_PROFILE',

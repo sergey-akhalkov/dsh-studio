@@ -16,6 +16,7 @@ const SETUP_TESTS = [
   'scripts/test/fragments.test.ts',
   'scripts/test/generate.test.ts',
   'scripts/test/install-bundles.test.ts',
+  'scripts/test/installer-codex-effort.test.ts',
   'scripts/test/manifest.test.ts',
   'scripts/test/setup-release.test.ts',
   'scripts/test/setup-vendored-import.test.ts',

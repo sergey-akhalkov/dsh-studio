@@ -265,6 +265,91 @@ function Save-JsonFile([string]$Path, $Object) {
   }
 }
 
+# The native Codex provider has no effort option and inherits ~/.codex/config.toml.
+# Native Codex settings stay authoritative: only missing top-level keys are added.
+function Get-CodexConfigPath {
+  if (-not [string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
+    return (Join-Path $env:CODEX_HOME 'config.toml')
+  }
+  return (Join-Path $HOME '.codex/config.toml')
+}
+
+function Get-CodexReasoningEffortUpdate([string]$Text) {
+  $keys = @('model_reasoning_effort', 'plan_mode_reasoning_effort')
+  $newline = if ($Text.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $lines = New-Object 'System.Collections.Generic.List[string]'
+  if ($Text.Length -gt 0) {
+    foreach ($line in ($Text -split "`r?`n")) { $lines.Add($line) }
+    if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
+      $lines.RemoveAt($lines.Count - 1)
+    }
+  }
+  $firstTable = $lines.Count
+  for ($index = 0; $index -lt $lines.Count; $index++) {
+    if ($lines[$index] -match '^\s*\[') {
+      $firstTable = $index
+      break
+    }
+  }
+  $missing = @()
+  foreach ($key in $keys) {
+    $pattern = '^\s*' + [regex]::Escape($key) + '\s*='
+    $present = $false
+    for ($index = 0; $index -lt $firstTable; $index++) {
+      if ($lines[$index] -match $pattern) {
+        $present = $true
+        break
+      }
+    }
+    if (-not $present) { $missing += $key }
+  }
+  if ($missing.Count -eq 0) {
+    return [pscustomobject]@{ Text = $Text; Keys = @() }
+  }
+  $added = @($missing | ForEach-Object { "$_ = `"max`"" })
+  if ($firstTable -eq $lines.Count) {
+    if ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim() -ne '') { $lines.Add('') }
+    foreach ($line in $added) { $lines.Add($line) }
+  } else {
+    $insertAt = $firstTable
+    while ($insertAt -gt 0 -and $lines[$insertAt - 1].Trim() -eq '') { $insertAt-- }
+    $block = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in $added) { $block.Add($line) }
+    if ($insertAt -eq $firstTable) { $block.Add('') }
+    $lines.InsertRange($insertAt, $block)
+  }
+  return [pscustomobject]@{
+    Text = (($lines -join $newline) + $newline)
+    Keys = $missing
+  }
+}
+
+function Write-CodexConfigText([string]$Path, [string]$Text) {
+  $directory = Split-Path -Parent $Path
+  if (-not (Test-Path -LiteralPath $directory)) {
+    New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  }
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
+  $temporary = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+  $replaced = "$temporary.bak"
+  try {
+    [System.IO.File]::WriteAllText($temporary, $Text, $utf8)
+    if (Test-Path -LiteralPath $Path) {
+      [System.IO.File]::Replace($temporary, $Path, $replaced)
+      if (Test-Path -LiteralPath $replaced) { Remove-Item -LiteralPath $replaced -Force }
+    } else {
+      Move-Item -LiteralPath $temporary -Destination $Path
+    }
+  } finally {
+    if (Test-Path -LiteralPath $temporary) {
+      Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $replaced) {
+      Remove-Item -LiteralPath $replaced -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function ConvertTo-YamlSingleQuoted([string]$Value) {
   if ($Value -match '[\r\n]') { throw 'Telegram mesh profile values must be single-line strings' }
   return "'" + $Value.Replace("'", "''") + "'"
@@ -1256,6 +1341,7 @@ $appPath = $null
 $backupPath = $null
 $patchBackupPath = $null
 $cordisBackupPath = $null
+$codexBackupPath = $null
 
 try {
   Write-Step "Reading the DeepSeek Harness installation"
@@ -1308,6 +1394,13 @@ try {
   $resolvedSetup = Resolve-SetupSource -ProfileDirectory $profileDirectory -Retain:(-not $DryRun)
   $setupSpec = [string]$resolvedSetup.Spec
   $SetupVersion = [string]$resolvedSetup.Version
+  $codexConfigPath = Get-CodexConfigPath
+  $codexConfigText = if (Test-Path -LiteralPath $codexConfigPath) {
+    [System.IO.File]::ReadAllText($codexConfigPath)
+  } else {
+    ''
+  }
+  $codexUpdate = Get-CodexReasoningEffortUpdate $codexConfigText
   Write-Step "Plan"
   Write-Host "    profile: $profileDirectory"
   Write-Host "    setup:   $setupSpec"
@@ -1339,6 +1432,11 @@ try {
   }
   if ($NoDesktopShortcut) { Write-Host '    shortcut: skip' }
   else { Write-Host '    shortcut: create DeepSeek Harness (Administrator).lnk on the Desktop' }
+  if ($codexUpdate.Keys.Count -gt 0) {
+    Write-Host "    codex:   set $($codexUpdate.Keys -join ', ') = max in $codexConfigPath"
+  } else {
+    Write-Host "    codex:   keep reasoning effort in $codexConfigPath"
+  }
   if ($DryRun) {
     Write-Step "Dry run: no changes were made"
     return
@@ -1553,6 +1651,18 @@ try {
     Write-Ok "telegram mesh node '$($meshProvision.NodeId)': TLS identity installed and profile configured"
   }
 
+  if ($codexUpdate.Keys.Count -gt 0) {
+    if (Test-Path -LiteralPath $codexConfigPath) {
+      $codexBackupPath = Join-Path $backupDirectory "codex.config.toml.$timestamp.bak"
+      Copy-Item -LiteralPath $codexConfigPath -Destination $codexBackupPath -Force
+      Write-Skip "backup: $codexBackupPath"
+    }
+    Write-CodexConfigText $codexConfigPath $codexUpdate.Text
+    Write-Ok "codex reasoning effort max: $($codexUpdate.Keys -join ', ') in $codexConfigPath"
+  } else {
+    Write-Ok "codex reasoning effort already set in $codexConfigPath"
+  }
+
   if ($NoDesktopShortcut) {
     Write-Skip 'desktop administrator shortcut skipped'
   } else {
@@ -1634,6 +1744,7 @@ try {
     if ($backupPath) { $backupSummary += "manifest: $backupPath" }
     if ($patchBackupPath) { $backupSummary += "patch: $patchBackupPath" }
     if ($cordisBackupPath) { $backupSummary += "root: $cordisBackupPath" }
+    if ($codexBackupPath) { $backupSummary += "codex: $codexBackupPath" }
     foreach ($problem in $problems) { Write-Warn $problem }
     throw "$($problems.Count) verification problem(s). Backups: $($backupSummary -join '; ')"
   }
@@ -1649,6 +1760,7 @@ try {
   if ($backupPath) { Write-Host "The profile manifest backup is at $backupPath" }
   if ($patchBackupPath) { Write-Host "The profile patch backup is at $patchBackupPath" }
   if ($cordisBackupPath) { Write-Host "The profile root backup is at $cordisBackupPath" }
+  if ($codexBackupPath) { Write-Host "The Codex config backup is at $codexBackupPath" }
   # The script also runs through Invoke-Expression: a terminating error keeps the
   # caller's window alive and still reports a non-zero exit for `pwsh -File`.
   throw
