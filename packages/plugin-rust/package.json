@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-rust",
-  "version": "11.1.1-rc.3",
+  "version": "11.1.1-rc.4",
   "description": "Rust playbook: on-demand guidance for safe Rust edits, MSRV-aware APIs, focused Cargo checks, and build/test/disk diagnosis",
   "license": "MIT",
   "icon": "./icon.svg",

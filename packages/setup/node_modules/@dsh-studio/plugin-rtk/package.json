@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-rtk",
-  "version": "11.1.1-rc.3",
+  "version": "11.1.1-rc.4",
   "description": "RTK token workflow: a managed fresh rtk CLI plus automatic output compression before shell results enter context",
   "license": "MIT",
   "icon": "./icon.svg",
